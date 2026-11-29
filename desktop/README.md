@@ -84,6 +84,13 @@ with native support verified before enabling their build-specific UI flags.
 Rust retains compile-time backend selection in `src-tauri/src/platform/mod.rs`;
 native command authorization remains independent of frontend flags.
 
+Windows and macOS both capture through `start_native_capture`. The original PCM
+stays in Rust (`pcm_buffer`). The page receives input levels, then one in-memory
+WAV for playback, Download WAV, and final transcription. Live upload pulls
+24 kHz PCM16 slices from that buffer. The WebView AudioWorklet remains only on
+the unsupported build. A physical Windows microphone is not covered by the
+automated tests.
+
 Both windows use React 19 and TypeScript, built with Vite. `index.html` and `overlay.html` mount separate React roots; their existing CSS and native Tauri capabilities remain in place.
 
 - `src/ui/App.tsx` composes the main window and owns Settings navigation and native dialog refs.

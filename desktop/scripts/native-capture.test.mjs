@@ -3,18 +3,22 @@ import { mock, test } from "node:test";
 import { microphoneErrorMessage } from "../src/audioCapture.ts";
 import { NativePcmRecorder } from "../src/nativeCapture.ts";
 
-function chunk(values) {
-  return Float32Array.from(values).buffer;
+function wavBytes() {
+  const bytes = new Uint8Array(48);
+  bytes.set([82, 73, 70, 70], 0);
+  return bytes;
 }
 
-function fakeTransport({ startError, sampleRate = 48_000 } = {}) {
-  const calls = { starts: [], stops: 0 };
+function fakeTransport({ startError, sampleRate = 48_000, frameCount = 4 } = {}) {
+  const calls = { starts: [], stops: 0, pulls: [], releases: 0 };
+  const live = [];
   let emit = () => {};
   let flushOnStop = true;
   const transport = {
     calls,
     emit: (event) => emit(event),
-    keepFlush: () => { flushOnStop = false; },
+    queueLive(...chunks) { live.push(...chunks); },
+    keepFlush() { flushOnStop = false; },
     async start(deviceName, onEvent) {
       calls.starts.push(deviceName);
       if (startError) throw startError;
@@ -24,69 +28,85 @@ function fakeTransport({ startError, sampleRate = 48_000 } = {}) {
     async stop() {
       calls.stops += 1;
       if (flushOnStop) emit({ type: "flushed", callbacks: 3 });
-      return { callbacks: 3 };
+      return { callbacks: 3, frameCount, sampleRate };
     },
+    async pullLive(flush) {
+      calls.pulls.push(Boolean(flush));
+      return live.shift() ?? new Uint8Array();
+    },
+    async wav() { return wavBytes(); },
+    async release() { calls.releases += 1; },
   };
   return transport;
 }
 
-test("native capture keeps chunks in order, previews them and drops audio after the flush", async () => {
+async function settle() {
+  for (let step = 0; step < 4; step += 1) await Promise.resolve();
+}
+
+test("native capture forwards levels and live slices without retaining samples", async () => {
   const transport = fakeTransport();
-  const levels = [], previews = [];
+  transport.queueLive(Uint8Array.of(1, 2), Uint8Array.of(3, 4));
+  const levels = [], live = [];
   const recorder = new NativePcmRecorder(() => {}, () => {}, (rms) => levels.push(rms),
-    (samples, rate) => previews.push([samples.length, rate]), transport);
+    (bytes) => live.push([...bytes]), transport);
   assert.match(await recorder.start(""), /MacBook Pro Microphone at 48,000 Hz/);
   assert.deepEqual(transport.calls.starts, [""]);
-  transport.emit(chunk([0.5, -0.5]));
-  transport.emit(Array.from(new Uint8Array(chunk([0.25]))));
+  await settle();
+  transport.emit({ type: "level", rms: 0.5 });
+  await settle();
   const recording = await recorder.stop();
-  transport.emit(chunk([0.9]));
-  assert.deepEqual(Array.from(recording.samples[0]), [0.5, -0.5, 0.25]);
-  assert.equal(recording.frameCount, 3);
+  transport.emit({ type: "level", rms: 0.9 });
+  await settle();
+  assert.deepEqual(live, [[1, 2], [3, 4]]);
+  assert.deepEqual(recording.samples, []);
+  assert.equal(recording.frameCount, 4);
   assert.equal(recording.sampleRate, 48_000);
   assert.equal(recording.workletProcessCalls, 3);
   assert.equal(recording.workletInputChannels, 2);
-  assert.deepEqual(previews, [[2, 48_000], [1, 48_000]]);
+  assert.equal(recording.encodedWav?.type, "audio/wav");
+  assert.deepEqual([...(new Uint8Array(await recording.encodedWav.arrayBuffer()))].slice(0, 4), [82, 73, 70, 70]);
   assert.ok(levels.some((level) => level > 0.4));
   assert.equal(recorder.hasPlayableRecording, true);
+  assert.ok(transport.calls.pulls.includes(true));
   await assert.rejects(recorder.start(""), /Clear the previous recording/);
   recorder.clear();
   assert.equal(recorder.hasRecording, false);
+  assert.equal(transport.calls.releases, 1);
 });
 
-test("chunks that arrive before native start resolves reach the preview with the real sample rate", async () => {
+test("audio that arrives before native start resolves is pulled for live upload", async () => {
   const transport = fakeTransport();
   const realStart = transport.start;
   transport.start = async (deviceName, onEvent) => {
     const started = await realStart(deviceName, onEvent);
-    onEvent(chunk([0.1, 0.2])); // The tap fires before the invoke response.
+    onEvent({ type: "level", rms: 0.2 });
     return started;
   };
-  const previews = [];
-  const recorder = new NativePcmRecorder(() => {}, () => {}, () => {},
-    (samples, rate) => previews.push([samples.length, rate]), transport);
+  transport.queueLive(Uint8Array.of(9, 8, 7, 6));
+  const levels = [], live = [];
+  const recorder = new NativePcmRecorder(() => {}, () => {}, (rms) => levels.push(rms),
+    (bytes) => live.push(bytes.byteLength), transport);
   await recorder.start("");
-  transport.emit(chunk([0.3]));
-  const recording = await recorder.stop();
-  assert.deepEqual(previews, [[2, 48_000], [1, 48_000]]);
-  assert.equal(recording.frameCount, 3);
+  await settle();
+  assert.deepEqual(live, [4]);
+  assert.ok(levels.includes(0.2));
+  await recorder.stop();
 });
 
 test("device loss stops native capture and reports the retained audio", async () => {
-  const transport = fakeTransport();
+  const transport = fakeTransport({ frameCount: 2 });
   let reported;
-  const stopped = new Promise((resolve) => {
-    reported = resolve;
-  });
+  const stopped = new Promise((resolve) => { reported = resolve; });
   const recorder = new NativePcmRecorder((recording, message) => reported({ recording, message }),
     () => {}, () => {}, undefined, transport);
   await recorder.start("");
-  transport.emit(chunk([0.1, 0.2]));
   transport.emit({ type: "ended" });
   const { recording, message } = await stopped;
   assert.match(message, /disconnected/);
   assert.equal(recording.frameCount, 2);
   assert.equal(recording.trackState, "ended");
+  assert.equal(recording.samples.length, 0);
   assert.equal(transport.calls.stops, 1);
   assert.equal(recorder.isRecording, false);
 });
@@ -132,16 +152,19 @@ test("a selected WebView device is opened by its label and a missing one is refu
 test("cancelled startup releases the native capture that opened late", async () => {
   const transport = fakeTransport();
   let release;
+  let entered;
   const opened = new Promise((resolve) => { release = resolve; });
+  const started = new Promise((resolve) => { entered = resolve; });
   const start = transport.start;
-  transport.start = async (...args) => { await opened; return start(...args); };
+  transport.start = async (...args) => { entered(); await opened; return start(...args); };
   const recorder = new NativePcmRecorder(() => {}, () => {}, () => {}, undefined, transport);
   const pending = recorder.start("");
-  await Promise.resolve();
+  await started;
   recorder.cancelStartup();
   release();
   await assert.rejects(pending, { name: "AbortError" });
   assert.equal(transport.calls.stops, 1);
+  assert.equal(transport.calls.releases, 1);
   assert.equal(recorder.isRecording, false);
 });
 
@@ -152,16 +175,29 @@ test("stop finishes after a bounded wait when the flush marker never arrives", a
     transport.keepFlush();
     const recorder = new NativePcmRecorder(() => {}, () => {}, () => {}, undefined, transport);
     await recorder.start("");
-    transport.emit(chunk([0.3]));
     const stopped = recorder.stop();
     assert.equal(recorder.isStopping, true);
     await Promise.resolve();
     await Promise.resolve();
     mock.timers.tick(1500);
     const recording = await stopped;
-    assert.equal(recording.frameCount, 1);
+    assert.equal(recording.frameCount, 4);
     assert.equal(recorder.isStopping, false);
   } finally {
     mock.timers.reset();
   }
+});
+
+test("an unusable live slice reports the live error and leaves capture running", async () => {
+  const transport = fakeTransport();
+  transport.pullLive = async () => { throw "live_audio_invalid"; };
+  const errors = [];
+  const recorder = new NativePcmRecorder(() => {}, () => {}, () => {}, undefined, transport,
+    (code) => errors.push(code));
+  await recorder.start("");
+  transport.emit({ type: "level", rms: 0.1 });
+  await settle();
+  assert.deepEqual(errors, ["live_audio_invalid"]);
+  assert.equal(recorder.isRecording, true);
+  await recorder.stop();
 });
