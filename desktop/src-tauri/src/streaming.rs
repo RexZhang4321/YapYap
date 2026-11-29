@@ -281,7 +281,7 @@ fn configuration() -> Message {
     Message::Text(
         json!({"type":"session.update","session":{"type":"transcription","audio":{"input":{
             "format":{"type":"audio/pcm","rate":24000},
-            "transcription":{"model":"gpt-live-transcribe","delay":"low"},"turn_detection":null
+            "transcription":{"model":crate::models::LIVE_STT,"delay":"low"},"turn_detection":null
         }}}})
         .to_string()
         .into(),
@@ -392,7 +392,7 @@ mod tests {
         let value: Value = serde_json::from_str(configuration().to_text().unwrap()).unwrap();
         assert_eq!(
             value["session"]["audio"]["input"]["transcription"]["model"],
-            "gpt-live-transcribe"
+            crate::models::LIVE_STT
         );
         assert_eq!(value["session"]["audio"]["input"]["format"]["rate"], 24_000);
         assert!(value["session"]["audio"]["input"]["turn_detection"].is_null());

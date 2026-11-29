@@ -9,6 +9,7 @@ mod cleanup;
 mod credentials;
 #[cfg(target_os = "macos")]
 mod macos_shortcuts;
+mod models;
 mod recording_export;
 use platform::insertion;
 mod openai;
