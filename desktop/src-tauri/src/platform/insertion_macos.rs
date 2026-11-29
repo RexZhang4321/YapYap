@@ -2,8 +2,8 @@
 //! dispatched to the main thread; modifier/consumer waits never block that thread.
 use crate::platform::clipboard_shared::{restore_if_owned, ClipboardAdapter};
 use crate::platform::insertion_shared::{
-    claim_paste, insertion_outcome, validate_text, DestinationAdapter, DictationTarget,
-    InsertionResult,
+    claim_paste, code, insertion_outcome, validate_text, with_restore_pending, DestinationAdapter,
+    DictationTarget, InsertionResult,
 };
 use core_foundation::{
     base::{CFEqual, CFGetTypeID, CFRelease, CFRetain, CFTypeRef, TCFType},
@@ -19,7 +19,6 @@ const MAX_CLIPBOARD_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ITEMS: usize = 128;
 const MAX_FORMATS: usize = 128;
 const MODIFIERS: u64 = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20); // Shift/Control/Option/Command
-const ACCESS_HELP: &str = "Allow YapYap in System Settings → Privacy & Security → Accessibility, then try again. No paste or clipboard change was made.";
 const AX_UNSUPPORTED: i32 = -25205;
 const AX_NO_VALUE: i32 = -25212;
 // A cold Electron tree took about 1.5 s to appear in manual checks, and Chrome
@@ -73,7 +72,7 @@ struct OwnedCf(usize);
 impl OwnedCf {
     unsafe fn new(value: CFTypeRef) -> Result<Self, String> {
         if value.is_null() {
-            Err("Native destination information is unavailable. Use Copy.".into())
+            Err(code::DESTINATION_INFO_UNAVAILABLE.into())
         } else {
             Ok(Self(value as usize))
         }
@@ -140,10 +139,10 @@ async fn on_main<T: Send + 'static>(
     app.run_on_main_thread(move || {
         let _ = send.send(autoreleasepool(|_| work(&handle)));
     })
-    .map_err(|_| "The app is unavailable.")?;
+    .map_err(|_| code::APP_UNAVAILABLE)?;
     receive
         .await
-        .map_err(|_| "The app is unavailable.".to_string())?
+        .map_err(|_| code::APP_UNAVAILABLE.to_string())?
 }
 
 fn copy_attribute(element: &OwnedCf, name: &str) -> Result<OwnedCf, i32> {
@@ -162,26 +161,11 @@ fn copy_attribute(element: &OwnedCf, name: &str) -> Result<OwnedCf, i32> {
     unsafe { OwnedCf::new(value) }.map_err(|_| AX_NO_VALUE)
 }
 fn attribute(element: &OwnedCf, name: &str) -> Result<OwnedCf, String> {
-    copy_attribute(element, name).map_err(|status| {
-        format!(
-            "The destination app did not report its focused input or text cursor ({name}: {}). Click into the text field and retry, or use Copy.",
-            ax_reason(status)
-        )
-    })
-}
-fn ax_reason(status: i32) -> String {
-    let reason = match status {
-        -25204 => "no response",
-        AX_UNSUPPORTED => "unsupported",
-        -25211 => "accessibility disabled",
-        AX_NO_VALUE => "no value",
-        _ => "error",
-    };
-    format!("{reason}, AX {status}")
+    copy_attribute(element, name).map_err(|_| code::ATTRIBUTE_UNAVAILABLE.into())
 }
 fn ax_element(value: OwnedCf) -> Result<OwnedCf, String> {
     if unsafe { CFGetTypeID(value.raw()) != AXUIElementGetTypeID() } {
-        return Err("The focused input cannot be identified. Use Copy.".into());
+        return Err(code::FOCUS_UNIDENTIFIABLE.into());
     }
     Ok(value)
 }
@@ -190,7 +174,7 @@ fn frontmost() -> Result<*mut AnyObject, String> {
         let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
         let application: *mut AnyObject = msg_send![workspace, frontmostApplication];
         if application.is_null() {
-            Err("No foreground application was found.".into())
+            Err(code::FOREGROUND_MISSING.into())
         } else {
             Ok(application)
         }
@@ -303,11 +287,11 @@ impl DestinationAdapter for NativeDestination {
 
 fn target() -> Result<Target, String> {
     if !unsafe { AXIsProcessTrusted() && CGPreflightPostEventAccess() } {
-        return Err(ACCESS_HELP.into());
+        return Err(code::ACCESSIBILITY_DENIED.into());
     }
     let pid: i32 = unsafe { msg_send![frontmost()?, processIdentifier] };
     if pid == std::process::id() as i32 {
-        return Err("Focus your intended text field before pressing the shortcut.".into());
+        return Err(code::SELF_FOCUSED.into());
     }
     let app = app_element(pid)?;
     let window = ax_element(attribute(&app, "AXFocusedWindow")?)?;
@@ -322,12 +306,12 @@ fn target() -> Result<Target, String> {
     } || selection.location < 0
         || selection.length < 0
     {
-        return Err("The destination app did not report a usable text cursor position. Click into the text field and retry, or use Copy.".into());
+        return Err(code::SELECTION_UNAVAILABLE.into());
     }
     let event = unsafe { OwnedCf::new(CGEventCreate(ptr::null()))? };
     let mouse = unsafe { CGEventGetLocation(event.raw()) };
     if !mouse.x.is_finite() || !mouse.y.is_finite() {
-        return Err("The pointer position could not be read.".into());
+        return Err(code::POINTER_UNREADABLE.into());
     }
     Ok(Target {
         pid,
@@ -346,13 +330,13 @@ fn guard_matches(
     original_mouse: Point,
 ) -> Result<(), String> {
     if !app || !input {
-        return Err("Focused application or input changed; text was kept for Copy.".into());
+        return Err(code::FOCUS_CHANGED.into());
     }
     if mouse != original_mouse {
-        return Err("Pointer moved; text was kept for Copy.".into());
+        return Err(code::POINTER_MOVED.into());
     }
     if selection != original_selection {
-        return Err("Text cursor moved; text was kept for Copy.".into());
+        return Err(code::CARET_MOVED.into());
     }
     Ok(())
 }
@@ -383,7 +367,7 @@ unsafe fn ns_string(text: &str) -> *mut AnyObject {
 }
 unsafe fn string_value(value: *mut AnyObject) -> Result<String, String> {
     if value.is_null() {
-        return Err("A clipboard format could not be read.".into());
+        return Err(code::CLIPBOARD_FORMAT_UNREADABLE.into());
     }
     let value = CFString::wrap_under_get_rule(value as _);
     Ok(value.to_string())
@@ -403,30 +387,18 @@ fn derived_text_type(name: &str) -> bool {
         "public.utf16-external-plain-text" | "public.utf16-plain-text"
     )
 }
-// Type names are app-chosen metadata, never contents; show only plain identifiers.
-fn display_type(name: &str) -> String {
-    if name.len() <= 80
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
-    {
-        name.into()
-    } else {
-        "(unnamed)".into()
-    }
-}
 // macOS 15.4+ withholds clipboard data from apps the user has not allowed.
-fn access_note() -> &'static str {
+fn clipboard_backup_failure() -> &'static str {
     unsafe {
         let responds: bool = msg_send![board(), respondsToSelector: objc2::sel!(accessBehavior)];
         if !responds {
-            return "";
+            return code::CLIPBOARD_FORMAT_BACKUP_FAILED;
         }
         let behavior: isize = msg_send![board(), accessBehavior];
         match behavior {
-            2 => "",
-            3 => " Clipboard access for YapYap is set to Deny in System Settings → Privacy & Security.",
-            _ => " macOS may be withholding clipboard data until YapYap's clipboard access is allowed.",
+            2 => code::CLIPBOARD_FORMAT_BACKUP_FAILED,
+            3 => code::CLIPBOARD_ACCESS_DENIED,
+            _ => code::CLIPBOARD_ACCESS_WITHHELD,
         }
     }
 }
@@ -442,10 +414,7 @@ fn read_clipboard() -> Result<ClipboardSnapshot, String> {
                 msg_send![types, count]
             };
             if count != 0 {
-                return Err(
-                    "Clipboard contents cannot be backed up. Use Replace clipboard explicitly."
-                        .into(),
-                );
+                return Err(code::CLIPBOARD_NOT_BACKUPABLE.into());
             }
             return Ok(ClipboardSnapshot::default());
         }
@@ -458,14 +427,11 @@ fn read_clipboard() -> Result<ClipboardSnapshot, String> {
                 msg_send![types, count]
             };
             if count != 0 {
-                return Err(
-                    "Clipboard contents cannot be backed up. Use Replace clipboard explicitly."
-                        .into(),
-                );
+                return Err(code::CLIPBOARD_NOT_BACKUPABLE.into());
             }
         }
         if count > MAX_ITEMS {
-            return Err("Clipboard has too many items to back up.".into());
+            return Err(code::CLIPBOARD_TOO_MANY_ITEMS.into());
         }
         let mut snapshot = Vec::new();
         let mut total = 0usize;
@@ -476,7 +442,7 @@ fn read_clipboard() -> Result<ClipboardSnapshot, String> {
             let count: usize = msg_send![types, count];
             formats = formats.saturating_add(count);
             if count == 0 || formats > MAX_FORMATS {
-                return Err("Clipboard formats cannot be safely backed up.".into());
+                return Err(code::CLIPBOARD_FORMATS_UNSAFE.into());
             }
             let mut saved = Vec::new();
             for index in 0..count {
@@ -484,10 +450,7 @@ fn read_clipboard() -> Result<ClipboardSnapshot, String> {
                 let name = string_value(kind)?;
                 // File promises describe a provider operation, not durable data.
                 if unsupported_clipboard_type(&name) {
-                    return Err(
-                        "Clipboard contains promised files. Use Replace clipboard explicitly."
-                            .into(),
-                    );
+                    return Err(code::CLIPBOARD_FILE_PROMISE.into());
                 }
                 let data: *mut AnyObject = msg_send![item, dataForType: kind];
                 if data.is_null() && derived_text_type(&name) {
@@ -498,23 +461,19 @@ fn read_clipboard() -> Result<ClipboardSnapshot, String> {
                     }
                 }
                 if data.is_null() {
-                    return Err(format!(
-                        "Clipboard format {} could not be backed up.{} Use Replace clipboard explicitly.",
-                        display_type(&name),
-                        access_note()
-                    ));
+                    return Err(clipboard_backup_failure().into());
                 }
                 let length: usize = msg_send![data, length];
                 total = total.saturating_add(length);
                 if total > MAX_CLIPBOARD_BYTES {
-                    return Err("Clipboard exceeds the 64 MiB backup limit.".into());
+                    return Err(code::CLIPBOARD_TOO_LARGE.into());
                 }
                 let bytes: *const u8 = msg_send![data, bytes];
                 let content = if length == 0 {
                     Vec::new()
                 } else {
                     if bytes.is_null() {
-                        return Err("A clipboard format could not be backed up.".into());
+                        return Err(code::CLIPBOARD_FORMAT_BYTES_UNAVAILABLE.into());
                     }
                     std::slice::from_raw_parts(bytes, length).to_vec()
                 };
@@ -523,7 +482,7 @@ fn read_clipboard() -> Result<ClipboardSnapshot, String> {
             snapshot.push(saved);
         }
         if sequence() != before {
-            return Err("Clipboard changed during backup. Try again.".into());
+            return Err(code::CLIPBOARD_CHANGED_DURING_BACKUP.into());
         }
         Ok(ClipboardSnapshot(snapshot))
     }
@@ -548,23 +507,23 @@ fn write_clipboard_with_status(
                     msg_send![class!(NSData), dataWithBytes: bytes.as_ptr(), length: bytes.len()];
                 let ok: bool = msg_send![item, setData: data, forType: ns_string(name)];
                 if !ok {
-                    return Err("A clipboard format could not be prepared.".into());
+                    return Err(code::CLIPBOARD_FORMAT_PREPARE_FAILED.into());
                 }
             }
             let _: () = msg_send![objects, addObject: item];
         }
         if sequence() != expected {
-            return Err("Clipboard changed; newer contents were preserved.".into());
+            return Err(code::CLIPBOARD_CHANGED.into());
         }
         let changed: isize = msg_send![board(), clearContents];
         *cleared = true;
         if sequence() != changed {
-            return Err("Clipboard changed; newer contents were preserved.".into());
+            return Err(code::CLIPBOARD_CHANGED.into());
         }
         if !snapshot.0.is_empty() {
             let ok: bool = msg_send![board(), writeObjects: objects];
             if !ok {
-                return Err("Clipboard could not be written. Previous clipboard remains available for Restore.".into());
+                return Err(code::CLIPBOARD_WRITE_FAILED.into());
             }
         }
         Ok(sequence())
@@ -602,12 +561,9 @@ fn plain_text(text: &str) -> ClipboardSnapshot {
     )]])
 }
 fn put_text(state: &InsertionState, text: &str, without_backup: bool) -> Result<(), String> {
-    let mut data = state
-        .data
-        .lock()
-        .map_err(|_| "Insertion state is unavailable.")?;
+    let mut data = state.data.lock().map_err(|_| code::STATE_UNAVAILABLE)?;
     if data.recovery.is_some() {
-        return Err("Restore the previous clipboard before copying or inserting again.".into());
+        return Err(code::CLIPBOARD_RESTORE_BEFORE_COPY.into());
     }
     let before = sequence();
     let previous = if without_backup {
@@ -641,14 +597,11 @@ fn put_text(state: &InsertionState, text: &str, without_backup: bool) -> Result<
     }
 }
 fn restore_automatic(state: &InsertionState) -> Result<bool, String> {
-    let mut data = state
-        .data
-        .lock()
-        .map_err(|_| "Insertion state is unavailable.")?;
+    let mut data = state.data.lock().map_err(|_| code::STATE_UNAVAILABLE)?;
     let saved = data
         .recovery
         .as_ref()
-        .ok_or("No clipboard backup is pending.")?;
+        .ok_or(code::CLIPBOARD_BACKUP_MISSING)?;
     let restored =
         restore_if_owned::<NativeClipboard>(&saved.previous, saved.sequence, &saved.ours)?;
     data.recovery = None;
@@ -656,7 +609,7 @@ fn restore_automatic(state: &InsertionState) -> Result<bool, String> {
 }
 fn paste() -> Result<(), String> {
     if !unsafe { AXIsProcessTrusted() && CGPreflightPostEventAccess() } {
-        return Err(ACCESS_HELP.into());
+        return Err(code::ACCESSIBILITY_DENIED.into());
     }
     // Allocate both events before posting either. Posting is void: acceptance by
     // the destination is never claimed and the session latch prevents repeats.
@@ -682,7 +635,7 @@ async fn insert_text(
     let _operation = state
         .operation
         .try_lock()
-        .map_err(|_| "Clipboard operation is busy. Try again.")?;
+        .map_err(|_| code::CLIPBOARD_BUSY)?;
     let mut released = false;
     for _ in 0..75 {
         if unsafe { CGEventSourceFlagsState(1) } & MODIFIERS == 0 {
@@ -692,44 +645,36 @@ async fn insert_text(
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     if !released {
-        return Err("Modifier keys remained down; text was kept for Copy.".into());
+        return Err(code::MODIFIERS_HELD.into());
     }
     let result = on_main(app, move |app| {
         NativeDestination::verify(&original)?;
         let state = app.state::<InsertionState>();
         // Verify the session is still current before changing the clipboard.
         if let Some(id) = &session_id {
-            let data = state
-                .data
-                .lock()
-                .map_err(|_| "Insertion state is unavailable.")?;
+            let data = state.data.lock().map_err(|_| code::STATE_UNAVAILABLE)?;
             let captured = data
                 .dictation
                 .as_ref()
                 .filter(|item| &item.session_id == id)
-                .ok_or("This dictation destination is no longer available. Use Copy.")?;
+                .ok_or(code::DESTINATION_LOST)?;
             if captured.paste_attempted {
-                return Err(
-                    "Paste was already attempted. Use Copy to avoid duplicate insertion.".into(),
-                );
+                return Err(code::PASTE_ALREADY_ATTEMPTED.into());
             }
         }
         put_text(&state, &text, false)?;
         let preflight = (|| {
             NativeDestination::verify(&original)?;
             if unsafe { CGEventSourceFlagsState(1) } & MODIFIERS != 0 {
-                return Err("Modifier keys changed; text was kept for Copy.".into());
+                return Err(code::MODIFIERS_CHANGED.into());
             }
-            let mut data = state
-                .data
-                .lock()
-                .map_err(|_| "Insertion state is unavailable.")?;
+            let mut data = state.data.lock().map_err(|_| code::STATE_UNAVAILABLE)?;
             if data
                 .recovery
                 .as_ref()
                 .is_none_or(|saved| saved.sequence != sequence())
             {
-                return Err("Clipboard changed; newer contents were preserved.".into());
+                return Err(code::CLIPBOARD_CHANGED.into());
             }
             if !clipboard_contains_text(&text)
                 || data
@@ -737,7 +682,7 @@ async fn insert_text(
                     .as_ref()
                     .is_none_or(|saved| saved.sequence != sequence())
             {
-                return Err("Clipboard changed; newer contents were preserved.".into());
+                return Err(code::CLIPBOARD_CHANGED.into());
             }
             if let Some(id) = &session_id {
                 claim_paste(&mut data.dictation, id)?;
@@ -749,7 +694,7 @@ async fn insert_text(
             return Ok(Err(InsertionResult {
                 clipboard_restored: matches!(restored, Ok(true)),
                 message: if restored.is_err() {
-                    format!("{error} Clipboard restore is pending; use Restore previous clipboard.")
+                    with_restore_pending(&error)
                 } else {
                     error
                 },
@@ -776,17 +721,14 @@ pub async fn capture_target(app: AppHandle) -> Result<String, String> {
         let _operation = state
             .operation
             .try_lock()
-            .map_err(|_| "Clipboard operation is busy. Try again.")?;
-        let mut data = state
-            .data
-            .lock()
-            .map_err(|_| "Insertion state is unavailable.")?;
+            .map_err(|_| code::CLIPBOARD_BUSY)?;
+        let mut data = state.data.lock().map_err(|_| code::STATE_UNAVAILABLE)?;
         data.target = None;
         if data.recovery.is_some() {
-            return Err("Restore the previous clipboard before another insertion attempt.".into());
+            return Err(code::CLIPBOARD_RESTORE_BEFORE_ATTEMPT.into());
         }
         data.target = Some(NativeDestination::capture()?);
-        Ok("Target captured. Release the shortcut to insert the test text.".into())
+        Ok(code::TARGET_CAPTURED.into())
     })
     .await
 }
@@ -798,14 +740,11 @@ pub async fn capture_dictation_target(app: AppHandle, session_id: String) -> Res
         let _operation = state
             .operation
             .try_lock()
-            .map_err(|_| "Clipboard operation is busy. Try again.")?;
-        let mut data = state
-            .data
-            .lock()
-            .map_err(|_| "Insertion state is unavailable.")?;
+            .map_err(|_| code::CLIPBOARD_BUSY)?;
+        let mut data = state.data.lock().map_err(|_| code::STATE_UNAVAILABLE)?;
         data.dictation = None;
         if data.recovery.is_some() {
-            return Err("Restore the previous clipboard before another dictation.".into());
+            return Err(code::CLIPBOARD_RESTORE_BEFORE_DICTATION.into());
         }
         data.dictation = Some(DictationTarget {
             session_id,
@@ -820,10 +759,7 @@ pub async fn capture_dictation_target(app: AppHandle, session_id: String) -> Res
 pub async fn discard_dictation_target(app: AppHandle, session_id: String) -> Result<(), String> {
     on_main(&app, move |app| {
         let state = app.state::<InsertionState>();
-        let mut data = state
-            .data
-            .lock()
-            .map_err(|_| "Insertion state is unavailable.")?;
+        let mut data = state.data.lock().map_err(|_| code::STATE_UNAVAILABLE)?;
         if data
             .dictation
             .as_ref()
@@ -844,20 +780,16 @@ pub async fn insert_dictation_text(
     let id = session_id.clone();
     let original = on_main(&app, move |app| {
         let state = app.state::<InsertionState>();
-        let data = state
-            .data
-            .lock()
-            .map_err(|_| "Insertion state is unavailable.")?;
+        let data = state.data.lock().map_err(|_| code::STATE_UNAVAILABLE)?;
         let saved = data
             .dictation
             .as_ref()
             .filter(|item| item.session_id == id)
-            .ok_or("This dictation destination is unavailable. Use Copy.")?;
+            .ok_or(code::DESTINATION_UNAVAILABLE)?;
         if saved.paste_attempted {
             return Ok(Err(InsertionResult {
                 paste_attempted: true,
-                message: "Paste was already attempted. Use Copy to avoid duplicate insertion."
-                    .into(),
+                message: code::PASTE_ALREADY_ATTEMPTED.into(),
                 ..InsertionResult::refused("")
             }));
         }
@@ -878,10 +810,10 @@ pub async fn insert_test_text(app: AppHandle) -> Result<String, String> {
         app.state::<InsertionState>()
             .data
             .lock()
-            .map_err(|_| "Insertion state is unavailable.")?
+            .map_err(|_| code::STATE_UNAVAILABLE)?
             .target
             .take()
-            .ok_or("No captured target; text was kept for Copy.".into())
+            .ok_or(code::TARGET_MISSING.into())
     })
     .await?;
     let result = insert_text(&app, original, TEST_TEXT.into(), None).await?;
@@ -903,12 +835,12 @@ pub async fn copy_dictation_text(
         let _operation = state
             .operation
             .try_lock()
-            .map_err(|_| "Clipboard operation is busy. Try again.")?;
+            .map_err(|_| code::CLIPBOARD_BUSY)?;
         put_text(&state, &text, without_backup)?;
         Ok(if without_backup {
-            "Text copied without a backup; Restore is unavailable."
+            code::TEXT_COPIED_WITHOUT_BACKUP
         } else {
-            "Text copied; previous clipboard saved for Restore."
+            code::TEXT_COPIED
         }
         .into())
     })
@@ -929,20 +861,17 @@ pub async fn restore_previous_clipboard(app: AppHandle) -> Result<String, String
         let _operation = state
             .operation
             .try_lock()
-            .map_err(|_| "Clipboard operation is busy. Try again.")?;
-        let mut data = state
-            .data
-            .lock()
-            .map_err(|_| "Insertion state is unavailable.")?;
+            .map_err(|_| code::CLIPBOARD_BUSY)?;
+        let mut data = state.data.lock().map_err(|_| code::STATE_UNAVAILABLE)?;
         let saved = data
             .recovery
             .as_ref()
-            .ok_or("No clipboard backup is pending.")?;
+            .ok_or(code::CLIPBOARD_BACKUP_MISSING)?;
         // Explicit Restore intentionally replaces the current clipboard, just as
         // Windows does. Refuse a change that occurs while preparing the restore.
         write_clipboard(&saved.previous, sequence())?;
         data.recovery = None;
-        Ok("Previous clipboard restored.".into())
+        Ok(code::CLIPBOARD_RESTORED.into())
     })
     .await
 }
@@ -952,7 +881,7 @@ pub async fn has_clipboard_backup(app: AppHandle) -> Result<bool, String> {
     let result = state
         .data
         .lock()
-        .map_err(|_| "Insertion state is unavailable.")?
+        .map_err(|_| code::STATE_UNAVAILABLE)?
         .recovery
         .is_some();
     Ok(result)
@@ -995,11 +924,6 @@ mod tests {
         assert!(!chromium_bundle(&root.join("Native.app")));
         assert!(!chromium_bundle(&root.join("Missing.app")));
         std::fs::remove_dir_all(root).unwrap();
-    }
-    #[test]
-    fn ax_failures_name_the_attribute_and_code() {
-        assert_eq!(ax_reason(AX_NO_VALUE), "no value, AX -25212");
-        assert_eq!(ax_reason(-1), "error, AX -1");
     }
     #[test]
     fn only_converted_text_formats_may_be_skipped() {

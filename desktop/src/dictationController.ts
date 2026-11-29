@@ -16,6 +16,7 @@ import {
   TranscriptionSession,
   type InsertionResult,
 } from "./transcriptionSession";
+import { insertionMessage, isInsertionCode } from "./insertion";
 import { transcriptionError } from "./transcription";
 import { LiveTranscription } from "./liveTranscription";
 import { nativeStreamingSTT } from "./liveTransport";
@@ -35,6 +36,10 @@ import { application as app, preferencesKey } from "./applicationModel";
 import { preferencesSaveFailed, cancelShortcuts, openApp, formatShortcut, nativeMicrophoneCapture, supportsCredentialStorage, credentialHint, microphoneSettingsHelp, microphoneAccessHelp, noMicrophone, shortcutUseHint, shortcutCaptureHint, pasteShortcut } from "#platform";
 
 let initialized = false;
+
+function shownInsertion(value: unknown): string {
+  return typeof value === "string" ? insertionMessage(value) : String(value);
+}
 export function initializeDictation(ports: {
   playback: () => HTMLAudioElement;
   recoveryDialog: () => HTMLDialogElement;
@@ -206,7 +211,7 @@ export function initializeDictation(ports: {
     if (transcription.transcript && transcription.error === "insertion_target_unavailable")
       return `The destination could not be captured.${targetIssue()}`;
     if (transcription.transcript && transcription.insertion?.message)
-      return overlayNotice(transcription.insertion.message);
+      return overlayNotice(insertionMessage(transcription.insertion.message));
     if (app.recovery.captureInterruptionMessage) return overlayNotice(app.recovery.captureInterruptionMessage);
     if (transcription.stalled) return "OpenAI is taking longer than expected.";
     if (transcription.error) return overlayNotice(transcriptionError(transcription.error, liveFailureReason()));
@@ -378,7 +383,7 @@ export function initializeDictation(ports: {
     } else if (transcription.insertion) {
       transcriptionStatus.text =
         (transcription.state === "inserted" ? "Completed. " : "") +
-        transcription.insertion.message +
+        insertionMessage(transcription.insertion.message) +
         (transcription.canRetryInsertion
           ? " Focus your intended text field, then press and release your shortcut to paste the saved text there. You can also copy the text."
           : " Your original words remain here until you discard them or quit.");
@@ -592,7 +597,7 @@ export function initializeDictation(ports: {
               ? transcription.error === "insertion_target_unavailable"
                 ? `Your transcript is ready, but the destination could not be captured.${targetIssue()} Focus your intended text field, then press and release your shortcut to paste the saved text there. You can also copy your text below or discard this dictation.`
                 : transcription.canRetryInsertion
-                  ? `Text was not pasted. ${transcription.insertion?.message ?? ""} Focus your intended text field, then press and release your shortcut to paste the saved text there. You can also copy your text below or discard this dictation.`
+                  ? `Text was not pasted. ${insertionMessage(transcription.insertion?.message ?? "")} Focus your intended text field, then press and release your shortcut to paste the saved text there. You can also copy your text below or discard this dictation.`
                   : "The paste outcome is uncertain. Check the destination before pasting again. Copy your saved text below if needed, or discard this dictation."
               : app.recovery.captureInterruptionMessage ||
                 transcriptionError(
@@ -638,10 +643,12 @@ export function initializeDictation(ports: {
     showState();
     const resultStatus = ui.control("retained-copy-status");
     try {
-      resultStatus.text = await invoke<string>("copy_dictation_text", {
-        text,
-        withoutBackup,
-      });
+      resultStatus.text = insertionMessage(
+        await invoke<string>("copy_dictation_text", {
+          text,
+          withoutBackup,
+        }),
+      );
     } catch {
       resultStatus.text =
         "Copy failed. Restore the previous clipboard, or select and copy the original text above.";
@@ -808,8 +815,10 @@ export function initializeDictation(ports: {
 
   // The native refusal reason for a failed destination capture, if any.
   function targetIssue(): string {
-    return transcription.error === "insertion_target_unavailable" && transcription.targetIssue
-      ? ` ${transcription.targetIssue}` : "";
+    const code = transcription.targetIssue;
+    if (transcription.error !== "insertion_target_unavailable" || !code || !isInsertionCode(code))
+      return "";
+    return ` ${insertionMessage(code)}`;
   }
 
   const transcription = new TranscriptionSession(
@@ -1034,10 +1043,10 @@ export function initializeDictation(ports: {
         await pendingCapture;
         insertionStatus.text = "Checking target and clipboard…";
         const result = await invoke<string>("insert_test_text");
-        insertionStatus.text = result;
+        insertionStatus.text = insertionMessage(result);
         log(result);
       } catch (error) {
-        insertionStatus.text = String(error) + " Use Copy test text if needed.";
+        insertionStatus.text = shownInsertion(error) + " Use Copy test text if needed.";
         log("insertion unavailable: " + String(error));
       } finally {
         app.updateInteraction({ operationBusy: false });
@@ -1343,9 +1352,9 @@ export function initializeDictation(ports: {
 
   ui.on("copy-text", "click", async () => {
     try {
-      insertionStatus.text = await invoke<string>("copy_test_text");
+      insertionStatus.text = insertionMessage(await invoke<string>("copy_test_text"));
     } catch (error) {
-      insertionStatus.text = "Copy failed: " + String(error);
+      insertionStatus.text = "Copy failed: " + shownInsertion(error);
     } finally {
       await refreshRestoreButton();
     }
@@ -1353,11 +1362,11 @@ export function initializeDictation(ports: {
 
   ui.on("copy-without-backup", "click", async () => {
     try {
-      insertionStatus.text = await invoke<string>(
-        "copy_test_text_without_backup",
+      insertionStatus.text = insertionMessage(
+        await invoke<string>("copy_test_text_without_backup"),
       );
     } catch (error) {
-      insertionStatus.text = "Copy failed: " + String(error);
+      insertionStatus.text = "Copy failed: " + shownInsertion(error);
     } finally {
       await refreshRestoreButton();
     }
@@ -1373,11 +1382,13 @@ export function initializeDictation(ports: {
     app.updateInteraction({ operationBusy: true });
     showState();
     try {
-      insertionStatus.text = await invoke<string>("restore_previous_clipboard");
+      insertionStatus.text = insertionMessage(
+        await invoke<string>("restore_previous_clipboard"),
+      );
       if (transcription.insertion?.pasteSent)
         transcription.insertion.clipboardRestored = true;
     } catch (error) {
-      insertionStatus.text = "Restore failed: " + String(error);
+      insertionStatus.text = "Restore failed: " + shownInsertion(error);
     } finally {
       app.updateInteraction({ operationBusy: false });
       await refreshRestoreButton();
@@ -1661,7 +1672,7 @@ export function initializeDictation(ports: {
         withoutBackup,
       });
       resultStatus.text =
-        result +
+        insertionMessage(result) +
         ` Return to your intended text field and press ${pasteShortcut} to paste.`;
     } catch {
       resultStatus.text =

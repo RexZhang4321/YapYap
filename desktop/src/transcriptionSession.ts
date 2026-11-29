@@ -1,3 +1,4 @@
+import { isInsertionCode } from "./insertion.ts";
 import { ProcessingTimings } from "./processingTimings.ts";
 
 export const MAX_AUDIO_BYTES = 25_000_000;
@@ -40,11 +41,10 @@ function validCleanup(text: unknown): text is string {
     && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u.test(text);
 }
 
-// A native capture refusal is a short sentence the user can act on; internal
-// codes and anything else fall back to the generic destination message.
+// A native capture refusal is an insertion code. Session timeouts and anything
+// else stay off the alert; the view maps a stored code to its sentence.
 function refusalReason(error: unknown): string | null {
-  return typeof error === "string" && error.length <= 300 && /\s/.test(error)
-    && !/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/u.test(error) ? error : null;
+  return typeof error === "string" && isInsertionCode(error) ? error : null;
 }
 
 // Cancellation releases the local session immediately. Native responses can

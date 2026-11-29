@@ -4,6 +4,10 @@ All notable changes to YapYap are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Changed
+
+- Insertion, copy, and clipboard recovery report stable results. The guidance is unchanged, except that a failed accessibility lookup or clipboard format no longer includes the raw status code or format number.
+
 ## [0.1.0] — unreleased
 
 First public release.
