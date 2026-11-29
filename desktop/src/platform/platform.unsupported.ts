@@ -42,6 +42,9 @@ const credentialMessages = {
 export function credentialErrorMessage(code: string) {
   return knownMessage(credentialMessages, code);
 }
+export function insertionErrorMessage(code: string) {
+  return knownMessage({}, code);
+}
 export function formatShortcut(shortcut: string) {
   return shortcut;
 }
