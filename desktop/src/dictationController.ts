@@ -26,14 +26,14 @@ import {
   type OverlaySnapshot,
 } from "./overlayState";
 import { selectProvisionalText } from "./provisionalRecovery";
-import { shortcutFromKey, ShortcutBinding, ScopedShortcut } from "./shortcuts";
+import { startShortcuts } from "./shortcutController";
 import { confirmRecoveryCopy, type RecoveryCopyChoice } from "./recoveryCopy";
 import { processingStages } from "./processingTimings";
 import { NativePcmRecorder } from "./nativeCapture";
 
 import { application as app } from "./applicationModel";
 import { bindPreferences } from "./preferenceBinding";
-import { cancelShortcuts, openApp, formatShortcut, nativeMicrophoneCapture, supportsCredentialStorage, credentialHint, microphoneSettingsHelp, microphoneAccessHelp, noMicrophone, shortcutUseHint, shortcutCaptureHint, pasteShortcut } from "#platform";
+import { openApp, formatShortcut, nativeMicrophoneCapture, supportsCredentialStorage, credentialHint, microphoneSettingsHelp, microphoneAccessHelp, noMicrophone, pasteShortcut } from "#platform";
 
 let initialized = false;
 export function initializeDictation(ports: {
@@ -52,7 +52,6 @@ export function initializeDictation(ports: {
     cleanups.push(() => document.removeEventListener(type, listener, capture));
   };
   const shortcutInput = ui.control("shortcut");
-  const status = ui.control("status");
   const holdState = ui.control("hold-state");
   const insertionStatus = ui.control("insertion-status");
   const restoreButton = ui.control("restore-clipboard");
@@ -106,43 +105,27 @@ export function initializeDictation(ports: {
   const preferences = bindPreferences(ui, app, () => showState());
   const savePreferences = preferences.save;
 
-  const shortcutBinding = new ShortcutBinding(
-    (next) =>
-      register(next, (event) => {
-        if (shortcutBinding.available && shortcutBinding.active === next)
-          onShortcut(event);
-      }),
+  const shortcuts = startShortcuts({
+    ui,
+    app,
+    register,
     unregister,
-  );
-  let escapeShortcuts: string[] = [];
-  const escapeBinding = new ScopedShortcut(
-    async () => {
-      // Global shortcuts match modifiers too, including those still held to talk.
-      const shortcuts = cancelShortcuts(shortcutBinding.active);
-      try {
-        for (const shortcut of shortcuts) {
-          await register(shortcut, (event) => {
-            if (event.state === "Pressed" && canCancelDictation())
-              cancelDictation();
-          });
-          escapeShortcuts.push(shortcut);
-        }
-      } catch (error) {
-        // The plugin can register only part of a list before reporting a conflict.
-        await unregister(escapeShortcuts);
-        escapeShortcuts = [];
-        throw error;
-      }
-    },
-    async () => {
-      await unregister(escapeShortcuts);
-      escapeShortcuts = [];
-    },
-    (available) => {
-      app.updateReadiness({ escapeAvailable: available });
-      showHomeState();
-    },
-  );
+    onHold: (event) => onShortcut(event),
+    canCancel: () => canCancelDictation(),
+    cancel: () => cancelDictation(),
+    refresh: () => showState(),
+    showHome: () => showHomeState(),
+    showDraft: () => showConfiguration(),
+    save: savePreferences,
+    log: (message) => log(message),
+    occupied: () =>
+      app.interaction.held ||
+      app.interaction.operationBusy ||
+      transcription.busy,
+    listen: onDocument,
+  });
+  const shortcutBinding = shortcuts.shortcutBinding;
+  const escapeBinding = shortcuts.escapeBinding;
   let insertionCapture: Promise<string> | null = null;
   let recordingStart: Promise<string> | null = null;
   let playbackUrl: string | null = null;
@@ -1156,158 +1139,6 @@ export function initializeDictation(ports: {
     }
   }
 
-  async function applyShortcut(shortcut: string) {
-    if (
-      app.interaction.held ||
-      app.interaction.operationBusy ||
-      transcription.busy
-    )
-      return;
-    const next = shortcut.trim();
-    if (!next) {
-      status.text = "Choose Record shortcut, then press your keys.";
-      return;
-    }
-    if (
-      !/^(?:(?:Ctrl|Alt|Shift|Super)\+)+(?:[A-Z0-9]|F(?:[1-9]|1[0-9]|2[0-4])|Space|Up|Down|Left|Right|Home|End|PageUp|PageDown|Insert|Delete)$/.test(
-        next,
-      ) ||
-      !/(Ctrl|Alt|Super)\+/.test(next)
-    ) {
-      status.text = shortcutUseHint;
-      return;
-    }
-    app.updateInteraction({ shortcutBusy: true });
-    showState();
-
-    try {
-      if (!(await shortcutBinding.apply(next))) return;
-      app.updateInteraction({
-        held: false,
-        heldAction: null,
-        shortcutDraft: next,
-      });
-      status.text = "Shortcut saved: " + formatShortcut(next);
-      app.setPreferences({ shortcut: next });
-      savePreferences();
-      log("registered " + next);
-    } catch (error) {
-      app.updateInteraction({ shortcutDraft: shortcutBinding.active ?? "" });
-      status.text =
-        "That shortcut is unavailable. Try a different combination." +
-        (shortcutBinding.available
-          ? ` Your shortcut remains ${formatShortcut(shortcutBinding.active ?? "")}.`
-          : " Choose Record shortcut to set an available combination.");
-      log("shortcut registration unavailable");
-    } finally {
-      app.updateInteraction({ shortcutBusy: false });
-      showState();
-    }
-  }
-
-  async function stopShortcutRecording(message: string) {
-    app.updateInteraction({
-      recordingShortcut: false,
-      shortcutBusy: true,
-      shortcutDraft: shortcutBinding.active ?? "",
-    });
-    shortcutRecordButton.text = "Record shortcut";
-    try {
-      await shortcutBinding.resume();
-      status.text = message;
-    } catch {
-      status.text =
-        "Could not restore the shortcut. Choose Record shortcut to set it again.";
-    } finally {
-      app.updateInteraction({ shortcutBusy: false });
-    }
-    showState();
-  }
-  ui.on("shortcut-record", "click", async () => {
-    if (app.interaction.recordingShortcut) {
-      void stopShortcutRecording("Shortcut unchanged.");
-      return;
-    }
-    app.updateInteraction({ recordingShortcut: true, shortcutBusy: true });
-    showState();
-    try {
-      await shortcutBinding.suspend();
-    } catch {
-      app.updateInteraction({ recordingShortcut: false, shortcutBusy: false });
-      status.text = "Could not pause the current shortcut. Try again.";
-      showState();
-      return;
-    }
-    app.updateInteraction({ shortcutBusy: false });
-    shortcutRecordButton.text = "Cancel recording";
-    status.text = shortcutCaptureHint;
-    app.updateInteraction({ shortcutDraft: "Press your shortcut…" });
-    ui.focus("shortcut");
-    showState();
-  });
-  onDocument(
-    "keydown",
-    (event) => {
-      if (app.interaction.recordingShortcut) {
-        event.preventDefault();
-        event.stopPropagation();
-        if (app.interaction.shortcutBusy) return;
-        if (event.key === "Escape") {
-          void stopShortcutRecording("Shortcut unchanged.");
-          return;
-        }
-        const shortcut = shortcutFromKey(event);
-        if (!shortcut) {
-          if (!event.repeat && !/^(Control|Alt|Shift|Meta)/.test(event.code))
-            status.text = shortcutUseHint;
-          return;
-        }
-        // Wait for all keys to be released before enabling the global callback.
-        app.updateInteraction({ shortcutDraft: shortcut });
-        showConfiguration();
-        status.text = "Release your keys to save the shortcut.";
-        return;
-      }
-      if (event.key === "Escape" && canCancelDictation()) {
-        event.preventDefault();
-        cancelDictation();
-      }
-    },
-    true,
-  );
-  onDocument(
-    "keyup",
-    (event) => {
-      if (!app.interaction.recordingShortcut) return;
-      event.preventDefault();
-      if (app.interaction.shortcutBusy) return;
-      if (
-        event.ctrlKey ||
-        event.altKey ||
-        event.shiftKey ||
-        event.metaKey ||
-        app.interaction.shortcutDraft === "Press your shortcut…"
-      )
-        return;
-      const next = app.interaction.shortcutDraft;
-      app.updateInteraction({ recordingShortcut: false });
-      shortcutRecordButton.text = "Record shortcut";
-      void applyShortcut(next);
-    },
-    true,
-  );
-  ui.on("settings-dialog", "close", () => {
-    if (app.interaction.recordingShortcut)
-      void stopShortcutRecording("Shortcut unchanged.");
-  });
-
-  ui.on("shortcut-form", "submit", (event) => {
-    event.preventDefault();
-    // The input is read-only presentation; platform labels must never become
-    // the canonical accelerator stored in preferences or passed to the plugin.
-    void applyShortcut(app.interaction.shortcutDraft);
-  });
-
   ui.on("clear-log", "click", () => {
     ui.clearLog();
   });
@@ -1706,13 +1537,12 @@ export function initializeDictation(ports: {
   void refreshMicrophones().catch((error: unknown) => {
     recordingStatus.text = "Could not list microphones: " + String(error);
   });
-  void applyShortcut(app.interaction.shortcutDraft);
+  void shortcuts.applyInitial(app.interaction.shortcutDraft);
 
   // Fixture hook insertion point
   const dispose = () => {
     for (const cleanup of cleanups) cleanup();
-    void escapeBinding.setActive(false);
-    void shortcutBinding.suspend();
+    shortcuts.dispose();
     live.cancel();
     recorder.cancelStartup();
     void recorder
