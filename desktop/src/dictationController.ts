@@ -31,8 +31,9 @@ import { confirmRecoveryCopy, type RecoveryCopyChoice } from "./recoveryCopy";
 import { processingStages } from "./processingTimings";
 import { NativePcmRecorder } from "./nativeCapture";
 
-import { application as app, preferencesKey } from "./applicationModel";
-import { preferencesSaveFailed, cancelShortcuts, openApp, formatShortcut, nativeMicrophoneCapture, supportsCredentialStorage, credentialHint, microphoneSettingsHelp, microphoneAccessHelp, noMicrophone, shortcutUseHint, shortcutCaptureHint, pasteShortcut } from "#platform";
+import { application as app } from "./applicationModel";
+import { bindPreferences } from "./preferenceBinding";
+import { cancelShortcuts, openApp, formatShortcut, nativeMicrophoneCapture, supportsCredentialStorage, credentialHint, microphoneSettingsHelp, microphoneAccessHelp, noMicrophone, shortcutUseHint, shortcutCaptureHint, pasteShortcut } from "#platform";
 
 let initialized = false;
 export function initializeDictation(ports: {
@@ -102,18 +103,8 @@ export function initializeDictation(ports: {
   const cancelButton = ui.control("cancel-dictation");
   const dictationStatus = ui.control("dictation-status");
   const bypassButton = ui.control("bypass-processing");
-  try {
-    app.loadPreferences(localStorage.getItem(preferencesKey));
-  } catch {
-    app.loadPreferences(null);
-  }
-  function savePreferences() {
-    try {
-      localStorage.setItem(preferencesKey, app.serializePreferences());
-    } catch {
-      status.text = preferencesSaveFailed;
-    }
-  }
+  const preferences = bindPreferences(ui, app, () => showState());
+  const savePreferences = preferences.save;
 
   const shortcutBinding = new ShortcutBinding(
     (next) =>
@@ -702,26 +693,6 @@ export function initializeDictation(ports: {
       app.interaction.testMode === "insert"
         ? "Ready. The target will be captured on key-down."
         : "Choose Text insertion test to check a destination.";
-    showState();
-  });
-  ui.on("cleanup-enabled", "change", () => {
-    app.setPreferences({ cleanup: cleanupEnabled.checked });
-    savePreferences();
-    showState();
-  });
-  ui.on("main-cleanup-enabled", "change", () => {
-    app.setPreferences({ cleanup: mainCleanupEnabled.checked });
-    savePreferences();
-    showState();
-  });
-  ui.on("full-audio-enabled", "change", () => {
-    app.setPreferences({ fullAudio: fullAudioEnabled.checked });
-    savePreferences();
-    showState();
-  });
-  ui.on("live-enabled", "change", () => {
-    app.setPreferences({ live: liveEnabled.checked });
-    savePreferences();
     showState();
   });
   ui.on("live-reconnect", "click", () => {
@@ -1702,11 +1673,6 @@ export function initializeDictation(ports: {
     ),
   );
 
-  ui.on("microphone", "change", () => {
-    app.updateReadiness({ selectedMicrophone: microphoneSelect.value });
-    app.setPreferences({ microphone: microphoneSelect.value });
-    savePreferences();
-  });
   cleanups.push(
     app.onKeyState(() => {
       if (
