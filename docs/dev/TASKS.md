@@ -18,7 +18,7 @@ Status markers: `[ ]` not started, `[-]` in progress, `[x]` verified complete.
 
 - [-] **Task 10, combined Windows flow.** Verify on Windows that the overlay does not change the insertion target in the complete record → live overlay → transcribe → clean up → insert flow. Source and deterministic checks pass; the combined native run is pending.
 - [-] **UX checkpoint, native flow.** Verify the native recording and recovery interaction end to end. Rendered browser checks pass, but they have no Tauri IPC.
-- [ ] **UX checkpoint, physical Windows acceptance.** Confirm the tray and hotkey flow with a physical microphone, real application targets, restart readiness, permission denial and retry, shortcut conflicts, and cancellation during capture and finalization.
+- [ ] **UX checkpoint, physical Windows acceptance.** Confirm the tray and hotkey flow with a physical microphone, real application targets, restart readiness, permission denial and retry, shortcut conflicts, and cancellation during capture and finalization. Recording is now WASAPI: also confirm the chosen microphone, the desktop-app microphone privacy setting, unplugging the device, playback, and Download WAV. The checklist row that says Windows still records through WebView2 is historical.
 - [ ] **Windows native regression after the macOS port.** Work through the [Windows regression checklist](verification/windows-regression-verification.md).
 
 ## Milestone 3 — Full P0 processing pipeline
@@ -32,6 +32,13 @@ Status markers: `[ ]` not started, `[-]` in progress, `[x]` verified complete.
 - [ ] Save the whole-recording baseline for comparison with segmentation.
 
 Done when: the same corpus can measure speed, accuracy, cleanup safety and cost before and after optimization.
+
+### Capture ownership (prerequisite for 14 and 15)
+
+- [x] Windows and macOS record through one native interface. The original PCM stays in Rust. The webview receives levels; live upload and the final WAV are sliced from that buffer.
+- [ ] Confirm that path on a Windows machine with a physical microphone. This environment cannot open one. The macOS device-lifecycle test is still ignored and needs a Mac.
+
+Voice activity detection and incremental transcription are not started. They can read the Rust buffer next; transcription itself is unchanged.
 
 ### 14. Voice activity detection and segmentation
 

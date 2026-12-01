@@ -1,10 +1,13 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import type { CapturedPcm } from "./audioCapture";
 
-// Same contract as PcmRecorder, backed by native capture. The native side sends
-// raw mono Float32 chunks, then {"type":"ended"} on device loss and
-// {"type":"flushed"} after the last chunk when stopped.
-type NativeEvent = ArrayBuffer | number[] | { type: "ended" } | { type: "flushed"; callbacks?: number };
+// Levels and lifecycle only. PCM stays in Rust; live upload and the WAV are slices.
+type NativeEvent =
+  | { type: "level"; rms: number }
+  | { type: "ended" }
+  | { type: "flushed"; callbacks?: number };
+
+type CaptureBytes = ArrayBuffer | Uint8Array | number[];
 
 export interface NativeCaptureTransport {
   start(deviceName: string, onEvent: (event: NativeEvent) => void): Promise<{
@@ -12,13 +15,22 @@ export interface NativeCaptureTransport {
     channelCount: number;
     deviceName: string;
   }>;
-  stop(): Promise<{ callbacks: number }>;
+  stop(): Promise<{ callbacks: number; frameCount: number; sampleRate: number }>;
+  pullLive(flush: boolean): Promise<CaptureBytes>;
+  wav(): Promise<CaptureBytes>;
+  release(): Promise<void>;
 }
 
 const tauriTransport: NativeCaptureTransport = {
   start: (deviceName, onEvent) =>
-    invoke("start_native_capture", { deviceName: deviceName || null, events: new Channel<NativeEvent>(onEvent) }),
+    invoke("start_native_capture", {
+      deviceName: deviceName || null,
+      events: new Channel<NativeEvent>(onEvent),
+    }),
   stop: () => invoke("stop_native_capture"),
+  pullLive: (flush) => invoke("take_native_live_audio", { flush }),
+  wav: () => invoke("native_capture_wav"),
+  release: () => invoke("clear_native_capture"),
 };
 
 // Native failures map to the DOMException names microphoneErrorMessage handles.
@@ -33,6 +45,24 @@ function nativeError(error: unknown): Error {
   return new DOMException("The microphone could not be opened.", errorNames[code] ?? "NotReadableError");
 }
 
+function toBytes(value: CaptureBytes | undefined): Uint8Array<ArrayBufferLike> {
+  if (value instanceof Uint8Array) return new Uint8Array(value);
+  if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  if (Array.isArray(value)) return Uint8Array.from(value);
+  return new Uint8Array();
+}
+
+function toArrayBuffer(bytes: Uint8Array<ArrayBufferLike>): ArrayBuffer {
+  const copy = new ArrayBuffer(bytes.byteLength);
+  new Uint8Array(copy).set(bytes);
+  return copy;
+}
+
+function isWav(bytes: Uint8Array<ArrayBufferLike>): boolean {
+  return bytes.byteLength > 44
+    && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46;
+}
+
 async function deviceLabel(deviceId: string): Promise<string> {
   if (!deviceId) return "";
   const devices = await navigator.mediaDevices?.enumerateDevices?.() ?? [];
@@ -41,13 +71,17 @@ async function deviceLabel(deviceId: string): Promise<string> {
   return device.label;
 }
 
+async function recoverLeftover(transport: NativeCaptureTransport): Promise<void> {
+  await transport.stop().catch(() => undefined);
+  await transport.release().catch(() => undefined);
+}
+
 export class NativePcmRecorder {
-  private chunks: Float32Array[] = [];
-  private frameCount = 0;
   private active = false;
   private acceptingPcm = false;
   private ended = false;
   private pendingFlush: (() => void) | null = null;
+  private pulling: Promise<void> = Promise.resolve();
   private finishPromise: Promise<CapturedPcm> | null = null;
   private stopPending = false;
   private lastCaptured: CapturedPcm | null = null;
@@ -57,14 +91,22 @@ export class NativePcmRecorder {
   private deviceLabel = "";
   private startPending = false;
   private startGeneration = 0;
+  private liveFailed = false;
+  private released: Promise<void>;
+  private readonly transport: NativeCaptureTransport;
 
   constructor(
     private readonly onUnexpectedStop: (recording: CapturedPcm, message: string) => void,
     private readonly onUnexpectedError: (message: string) => void,
     private readonly onInputLevel: (rms: number) => void,
-    private readonly onPcmChunk?: (samples: Float32Array, sampleRate: number) => void,
-    private readonly transport: NativeCaptureTransport = tauriTransport,
-  ) {}
+    private readonly onLivePcm?: (bytes: Uint8Array) => void,
+    transport?: NativeCaptureTransport,
+    private readonly onLiveError: (code: string) => void = () => {},
+  ) {
+    // An explicit undefined still selects the app transport; only a fake skips recovery.
+    this.transport = transport ?? tauriTransport;
+    this.released = this.transport === tauriTransport ? recoverLeftover(this.transport) : Promise.resolve();
+  }
 
   get isRecording(): boolean { return this.active; }
   get isStopping(): boolean { return this.stopPending; }
@@ -84,12 +126,14 @@ export class NativePcmRecorder {
   cancelStartup() { this.startGeneration += 1; this.startPending = false; }
 
   private async startCapture(deviceId: string, generation: number): Promise<string> {
+    try { await this.released; }
+    catch (error) { throw nativeError(error); }
+    if (generation !== this.startGeneration) throw new DOMException("Recording cancelled.", "AbortError");
     if (this.active) throw new Error("A microphone recording is already active.");
     if (this.lastCaptured) throw new Error("Clear the previous recording before starting another.");
-    this.chunks = [];
-    this.frameCount = 0;
     this.finishPromise = null;
     this.ended = false;
+    this.liveFailed = false;
     this.sampleRate = 0;
     this.onInputLevel(0);
 
@@ -104,8 +148,7 @@ export class NativePcmRecorder {
       throw nativeError(error);
     }
     if (generation !== this.startGeneration) {
-      // Startup was cancelled while native capture was opening; release it.
-      await this.transport.stop().catch(() => undefined);
+      await this.releaseOpened();
       throw new DOMException("Recording cancelled.", "AbortError");
     }
     this.sampleRate = started.sampleRate;
@@ -113,28 +156,25 @@ export class NativePcmRecorder {
     this.deviceId = deviceId;
     this.deviceLabel = started.deviceName || label || "System default microphone";
     this.active = true;
-    // The native tap starts before start() returns, so early chunks arrive
-    // without a sample rate. Replay them to the preview now that it is known.
-    for (const samples of this.chunks) this.preview(samples);
+    // Samples captured before start() resolved are already in the Rust buffer.
+    void this.requestPull(false);
     return `Recording from ${this.deviceLabel} at ${this.sampleRate.toLocaleString()} Hz.`;
   }
 
   private receive(event: NativeEvent, generation: number) {
-    if (event instanceof ArrayBuffer || Array.isArray(event)) {
-      if (!this.acceptingPcm || generation !== this.startGeneration) return;
-      const bytes = event instanceof ArrayBuffer ? event : new Uint8Array(event).buffer;
-      const samples = new Float32Array(bytes.slice(0, bytes.byteLength - (bytes.byteLength % 4)));
-      this.chunks.push(samples);
-      this.frameCount += samples.length;
-      // Store original samples first. A failed preview cannot stop capture.
-      if (this.sampleRate > 0) this.preview(samples);
-      let sumSquares = 0;
-      for (const sample of samples) sumSquares += sample * sample;
-      this.onInputLevel(Math.sqrt(sumSquares / Math.max(1, samples.length)));
-    } else if (event.type === "flushed") {
+    if (generation !== this.startGeneration) return;
+    if (event.type === "level" && Number.isFinite(event.rms)) {
+      if (!this.acceptingPcm) return;
+      this.onInputLevel(Math.max(0, event.rms));
+      void this.requestPull(false);
+      return;
+    }
+    if (event.type === "flushed") {
       this.pendingFlush?.();
-    } else if (event.type === "ended") {
-      if (!this.active || generation !== this.startGeneration) return;
+      return;
+    }
+    if (event.type === "ended") {
+      if (!this.active) return;
       this.ended = true;
       const message = "The microphone disconnected. The audio captured so far is retained in memory.";
       void this.stop()
@@ -145,8 +185,34 @@ export class NativePcmRecorder {
     }
   }
 
-  private preview(samples: Float32Array) {
-    try { this.onPcmChunk?.(samples, this.sampleRate); } catch { /* Preview is optional. */ }
+  private requestPull(flush: boolean): Promise<void> {
+    const run = this.pulling.then(() => this.pullOnce(flush));
+    this.pulling = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  private async pullOnce(flush: boolean): Promise<void> {
+    if (!this.acceptingPcm && !flush) return;
+    let bytes: Uint8Array;
+    try {
+      bytes = toBytes(await this.transport.pullLive(flush));
+    } catch (error) {
+      const code = String(error);
+      if (code === "live_audio_invalid" && !this.liveFailed) {
+        this.liveFailed = true;
+        this.onLiveError(code);
+      }
+      return;
+    }
+    if (bytes.byteLength > 0) {
+      try { this.onLivePcm?.(bytes); } catch { /* Live preview cannot stop capture. */ }
+    }
+  }
+
+  private releaseOpened(): Promise<void> {
+    const release = this.transport.stop().catch(() => undefined).then(() => this.transport.release());
+    this.released = release.then(() => undefined, () => undefined);
+    return this.released;
   }
 
   stop(): Promise<CapturedPcm> {
@@ -163,32 +229,36 @@ export class NativePcmRecorder {
         function finish() { clearTimeout(timeout); resolve(); }
         this.pendingFlush = finish;
       });
-      let callbacks = 0;
-      try { callbacks = (await this.transport.stop()).callbacks; }
-      catch { this.pendingFlush?.(); }
+      let stats = { callbacks: 0, frameCount: 0, sampleRate: this.sampleRate };
+      let stopError: unknown;
+      try { stats = { ...stats, ...await this.transport.stop() }; }
+      catch (error) { stopError = error; this.pendingFlush?.(); }
       await flushed;
       this.pendingFlush = null;
       this.acceptingPcm = false;
+      await this.requestPull(true);
 
-      const samples = new Float32Array(this.frameCount);
-      let offset = 0;
-      for (const chunk of this.chunks) {
-        samples.set(chunk, offset);
-        offset += chunk.length;
+      const frameCount = Number.isFinite(stats.frameCount) ? Math.max(0, Math.floor(stats.frameCount)) : 0;
+      let wavBytes: Uint8Array<ArrayBufferLike> = new Uint8Array();
+      if (frameCount > 0) {
+        try { wavBytes = toBytes(await this.transport.wav()); }
+        catch (error) { if (stopError === undefined) stopError = error; }
       }
-      this.chunks = [];
+      if (frameCount === 0 && stopError) throw nativeError(stopError);
+      const sampleRate = Number.isFinite(stats.sampleRate) && stats.sampleRate > 0 ? stats.sampleRate : this.sampleRate;
       const recording: CapturedPcm = {
-        samples: [samples],
-        sampleRate: this.sampleRate,
+        samples: [],
+        encodedWav: isWav(wavBytes) ? new Blob([toArrayBuffer(wavBytes)], { type: "audio/wav" }) : undefined,
+        sampleRate,
         channelCount: 1,
-        frameCount: this.frameCount,
+        frameCount,
         deviceId: this.deviceId,
         deviceLabel: this.deviceLabel,
-        durationSeconds: this.sampleRate > 0 ? this.frameCount / this.sampleRate : 0,
+        durationSeconds: sampleRate > 0 ? frameCount / sampleRate : 0,
         audioContextState: "not used (native capture)",
         trackState: this.ended ? "ended" : "live",
         trackMuted: false,
-        workletProcessCalls: callbacks,
+        workletProcessCalls: Number.isFinite(stats.callbacks) ? stats.callbacks : 0,
         workletInputChannels: this.channelCount,
       };
       this.lastCaptured = recording;
@@ -204,12 +274,12 @@ export class NativePcmRecorder {
     this.finishPromise = null;
     this.acceptingPcm = false;
     this.pendingFlush = null;
-    this.chunks = [];
-    this.frameCount = 0;
     this.sampleRate = 0;
     this.channelCount = 0;
     this.deviceId = "";
     this.deviceLabel = "";
+    this.liveFailed = false;
     this.onInputLevel(0);
+    this.released = this.transport.release().then(() => undefined, () => undefined);
   }
 }

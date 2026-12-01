@@ -15,7 +15,7 @@ The rest of this guide covers each step in detail.
 
 1. Open **Settings** or choose **Set up dictation** from the readiness screen.
 2. Paste your OpenAI API key and choose **Save key**. The masked field clears immediately. The key stays in Windows Credential Manager or the macOS Keychain; the application reads only its presence on launch. **Check connection** is optional and makes no recording upload.
-3. Allow microphone access when prompted. The application checks readiness automatically after a key is saved. If access is blocked, Settings explains the problem and offers **Allow microphone** to retry. Choose a microphone or leave the system default selected.
+3. Allow microphone access when prompted. The application checks readiness automatically after a key is saved. If access is blocked, Settings explains the problem and offers **Allow microphone** to retry. On Windows, recording uses the system microphone, so desktop apps must be allowed to use it as well as the one-time prompt that fills the device list. Choose a microphone or leave the system default selected.
 4. Keep the default `Ctrl+Alt+F8`, or choose **Record shortcut**, then press and release your key combination to save it automatically. Esc cancels shortcut recording. A conflict leaves the previous shortcut available. Microphone selection, shortcut, live preview, and cleanup preferences are remembered on this user account.
 
 ## Dictate from the tray

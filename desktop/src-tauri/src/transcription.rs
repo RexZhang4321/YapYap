@@ -257,6 +257,16 @@ mod tests {
     }
 
     #[test]
+    fn captured_wav_passes_the_upload_checks() {
+        let mut buffer = crate::pcm_buffer::PcmBuffer::new();
+        buffer.set_rate(48_000).unwrap();
+        buffer.append(&[0.5, -1.0, 0.25, 0.0]).unwrap();
+        let wav = buffer.encode_wav().unwrap();
+        assert!(validate_audio(&wav).is_ok());
+        assert!(multipart(&wav).is_ok());
+    }
+
+    #[test]
     #[ignore = "Real OpenAI request with invalid fixture key and synthetic silence; reads no saved credential"]
     fn openai_rejects_invalid_transcription_key() {
         let body = multipart(&wav()).unwrap();

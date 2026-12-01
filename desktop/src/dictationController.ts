@@ -713,8 +713,9 @@ export function initializeDictation(ports: {
     clearRecordingButton.disabled =
       app.interaction.operationBusy || app.interaction.held;
 
-    if (recording.frameCount > 0) {
-      const wav = encodeWav(recording);
+    const wav = recording.encodedWav
+      ?? ((recording.samples[0]?.length ?? 0) > 0 ? encodeWav(recording) : null);
+    if (recording.frameCount > 0 && wav) {
       // A microphone interruption may display the same stopped capture again.
       if (!transcription.hasResult) transcription.capture(wav);
       playbackUrl = URL.createObjectURL(wav);
@@ -730,35 +731,46 @@ export function initializeDictation(ports: {
       ports.playback().removeAttribute("src");
       ports.playback().load();
       ui.control("recording-playback").hidden = true;
-      recordingStatus.text = `No audio frames were captured. AudioContext ${recording.audioContextState}; AudioWorklet callbacks ${recording.workletProcessCalls}; microphone input channels ${recording.workletInputChannels}; track ${recording.trackState}${recording.trackMuted ? " (muted)" : ""}.`;
+      recordingStatus.text = recording.frameCount > 0
+        ? "The recording could not be prepared for playback."
+        : `No audio frames were captured. AudioContext ${recording.audioContextState}; AudioWorklet callbacks ${recording.workletProcessCalls}; microphone input channels ${recording.workletInputChannels}; track ${recording.trackState}${recording.trackMuted ? " (muted)" : ""}.`;
       inputLevelStatus.text = "No audio samples received.";
     }
     showState();
   }
 
-  const recorder = new (nativeMicrophoneCapture ? NativePcmRecorder : PcmRecorder)(
-    (recording, message) => {
-      void live.finish();
-      if (transcription.discarded) {
-        releaseRecording();
-        return;
-      }
-      app.updateRecovery({ captureInterruptionMessage: message });
-      displayRecording(recording);
-      recordingStatus.text = message;
-      log("microphone disconnected; partial audio retained in memory");
-    },
-    (message) => {
-      void live.finish();
-      recordingStatus.text = `Microphone capture stopped: ${message}`;
-      log("microphone capture stopped unexpectedly");
-    },
-    (rms) => {
-      inputLevelMeter.value = String(Math.min(rms, 0.5));
-      inputLevelStatus.text = `Input level: ${(rms * 100).toFixed(1)}% RMS`;
-    },
-    (samples, sampleRate) => live.push(samples, sampleRate),
-  );
+  const onCaptureStop = (recording: CapturedPcm, message: string) => {
+    void live.finish();
+    if (transcription.discarded) {
+      releaseRecording();
+      return;
+    }
+    app.updateRecovery({ captureInterruptionMessage: message });
+    displayRecording(recording);
+    recordingStatus.text = message;
+    log("microphone disconnected; partial audio retained in memory");
+  };
+  const onCaptureError = (message: string) => {
+    void live.finish();
+    recordingStatus.text = `Microphone capture stopped: ${message}`;
+    log("microphone capture stopped unexpectedly");
+  };
+  const onInputLevel = (rms: number) => {
+    inputLevelMeter.value = String(Math.min(rms, 0.5));
+    inputLevelStatus.text = `Input level: ${(rms * 100).toFixed(1)}% RMS`;
+  };
+  const recorder = nativeMicrophoneCapture
+    ? new NativePcmRecorder(
+        onCaptureStop,
+        onCaptureError,
+        onInputLevel,
+        (bytes) => live.pushPcm16(bytes),
+        undefined,
+        (code) => live.noteLiveFailure(code),
+      )
+    : new PcmRecorder(onCaptureStop, onCaptureError, onInputLevel, (samples, sampleRate) =>
+        live.push(samples, sampleRate),
+      );
 
   // The native refusal reason for a failed destination capture, if any.
   function targetIssue(): string {

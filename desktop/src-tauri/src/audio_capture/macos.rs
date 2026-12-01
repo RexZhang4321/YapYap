@@ -1,7 +1,7 @@
 //! AVAudioEngine capture. The tap runs on Core Audio's thread; every send goes
 //! through one locked sink, so `stop` can append the flush marker after the last
 //! chunk and later callbacks are dropped.
-use super::{choose_device, mono_bytes, NativeCaptureStarted, NativeCaptureStopped};
+use super::{choose_device, mono_samples, NativeCaptureStarted, SharedCapture};
 use block2::RcBlock;
 use core_foundation::{
     base::TCFType,
@@ -15,16 +15,10 @@ use objc2::{
 use std::{
     ffi::c_void,
     ptr,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        mpsc, Arc, Mutex,
-    },
+    sync::{mpsc, Arc, Mutex},
     time::Duration,
 };
-use tauri::ipc::{Channel, InvokeResponseBody};
-
 type AudioObjectId = u32;
-type Sink = Arc<Mutex<Option<Channel<InvokeResponseBody>>>>;
 
 #[repr(C)]
 struct PropertyAddress {
@@ -90,8 +84,8 @@ extern "C" {
 struct Capture {
     engine: *mut AnyObject,
     observer: *mut AnyObject,
-    sink: Sink,
-    callbacks: Arc<AtomicU64>,
+    // Kept so the engine and the buffer are released together on stop.
+    _session: Arc<SharedCapture>,
 }
 // The Objective-C objects are only touched while holding ACTIVE.
 unsafe impl Send for Capture {}
@@ -222,14 +216,6 @@ fn ensure_permission() -> Result<(), String> {
     }
 }
 
-fn send_json(sink: &Sink, json: &str) {
-    if let Ok(sink) = sink.lock() {
-        if let Some(channel) = sink.as_ref() {
-            let _ = channel.send(InvokeResponseBody::Json(json.into()));
-        }
-    }
-}
-
 unsafe fn release(object: *mut AnyObject) {
     if !object.is_null() {
         let _: () = msg_send![object, release];
@@ -250,9 +236,9 @@ unsafe fn teardown(engine: *mut AnyObject, observer: *mut AnyObject, tapped: boo
     release(engine);
 }
 
-pub fn start(
+pub(crate) fn start(
     device_name: Option<String>,
-    events: Channel<InvokeResponseBody>,
+    session: Arc<SharedCapture>,
 ) -> Result<NativeCaptureStarted, String> {
     ensure_permission()?;
     let mut active = ACTIVE.lock().map_err(|_| "microphone_busy")?;
@@ -307,18 +293,25 @@ pub fn start(
         } else {
             msg_send![format, channelCount]
         };
-        if sample_rate <= 0.0 || channel_count == 0 {
+        let rate = match crate::pcm_buffer::valid_rate(sample_rate) {
+            Ok(rate) => rate,
+            Err(error) => {
+                teardown(engine, ptr::null_mut(), false);
+                return Err(error);
+            }
+        };
+        if channel_count == 0 {
             teardown(engine, ptr::null_mut(), false);
             return Err("microphone_unavailable".into());
         }
+        if let Err(error) = session.set_rate(rate) {
+            teardown(engine, ptr::null_mut(), false);
+            return Err(error);
+        }
 
-        let sink: Sink = Arc::new(Mutex::new(Some(events)));
-        let callbacks = Arc::new(AtomicU64::new(0));
         let tap = {
-            let sink = sink.clone();
-            let callbacks = callbacks.clone();
+            let session = session.clone();
             RcBlock::new(move |buffer: *mut AnyObject, _when: *mut AnyObject| {
-                callbacks.fetch_add(1, Ordering::Relaxed);
                 let frames: u32 = msg_send![buffer, frameLength];
                 let data: *const *const f32 = msg_send![buffer, floatChannelData];
                 if data.is_null() || frames == 0 {
@@ -327,12 +320,7 @@ pub fn start(
                 let channels: Vec<&[f32]> = (0..channel_count as usize)
                     .map(|index| std::slice::from_raw_parts(*data.add(index), frames as usize))
                     .collect();
-                let bytes = mono_bytes(&channels);
-                if let Ok(sink) = sink.lock() {
-                    if let Some(channel) = sink.as_ref() {
-                        let _ = channel.send(InvokeResponseBody::Raw(bytes));
-                    }
-                }
+                session.push_samples(&mono_samples(&channels));
             })
         };
         let _: () = msg_send![input, installTapOnBus: 0usize, bufferSize: BUFFER_FRAMES,
@@ -341,9 +329,9 @@ pub fn start(
         // Unplugging or reconfiguring the input stops the engine; report it as
         // the end of capture so the frontend retains the audio recorded so far.
         let changed = {
-            let sink = sink.clone();
+            let session = session.clone();
             RcBlock::new(move |_notification: *mut AnyObject| {
-                send_json(&sink, r#"{"type":"ended"}"#);
+                session.ended();
             })
         };
         let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
@@ -364,11 +352,10 @@ pub fn start(
         *active = Some(Capture {
             engine,
             observer,
-            sink,
-            callbacks,
+            _session: session,
         });
         Ok(NativeCaptureStarted {
-            sample_rate,
+            sample_rate: f64::from(rate),
             channel_count,
             device_name: device
                 .map(|(_, name)| name)
@@ -377,22 +364,14 @@ pub fn start(
     })
 }
 
-pub fn stop() -> Result<NativeCaptureStopped, String> {
+pub(crate) fn stop() -> Result<(), String> {
     let capture = ACTIVE
         .lock()
-        .map_err(|_| "microphone_busy")?
+        .map_err(|_| "microphone_busy".to_string())?
         .take()
-        .ok_or("microphone_not_recording")?;
+        .ok_or("microphone_not_recording".to_string())?;
     autoreleasepool(|_| unsafe { teardown(capture.engine, capture.observer, true) });
-    let callbacks = capture.callbacks.load(Ordering::Relaxed);
-    if let Ok(mut sink) = capture.sink.lock() {
-        if let Some(channel) = sink.take() {
-            let _ = channel.send(InvokeResponseBody::Json(format!(
-                r#"{{"type":"flushed","callbacks":{callbacks}}}"#
-            )));
-        }
-    }
-    Ok(NativeCaptureStopped { callbacks })
+    Ok(())
 }
 
 #[cfg(test)]
@@ -405,6 +384,7 @@ mod tests {
         number::CFNumber,
     };
     use std::time::Instant;
+    use tauri::ipc::{Channel, InvokeResponseBody};
 
     #[link(name = "CoreAudio", kind = "framework")]
     extern "C" {
@@ -477,9 +457,7 @@ mod tests {
 
     #[derive(Default)]
     struct Events {
-        bytes: usize,
-        // Denied or muted input arrives as exact zeros; a live microphone never does.
-        signal: bool,
+        raw: bool,
         json: Vec<String>,
     }
 
@@ -489,15 +467,24 @@ mod tests {
         let channel = Channel::new(move |body| {
             let mut events = sink.lock().unwrap();
             match body {
-                InvokeResponseBody::Raw(bytes) => {
-                    events.bytes += bytes.len();
-                    events.signal |= bytes.chunks_exact(4).any(|sample| sample != [0; 4]);
-                }
+                InvokeResponseBody::Raw(_) => events.raw = true,
                 InvokeResponseBody::Json(json) => events.json.push(json),
             }
             Ok(())
         });
         (channel, events)
+    }
+
+    fn open(label: Option<String>) -> Result<(NativeCaptureStarted, Arc<Mutex<Events>>), String> {
+        let (channel, events) = recorder();
+        let session = super::super::begin(channel)?;
+        match start(label, session) {
+            Ok(started) => Ok((started, events)),
+            Err(error) => {
+                super::super::abandon();
+                Err(error)
+            }
+        }
     }
 
     fn wait_for(events: &Mutex<Events>, what: &str, done: impl Fn(&Events) -> bool) {
@@ -513,35 +500,46 @@ mod tests {
     fn macos_native_capture_device_lifecycle() {
         let mut device = Aggregate::create();
         assert_eq!(
-            start(Some("Unplugged probe microphone".into()), recorder().0).err(),
+            open(Some("Unplugged probe microphone".into())).err(),
             Some("microphone_device_missing".to_string())
         );
 
-        let (channel, events) = recorder();
-        let started = start(Some(device.name.clone()), channel).expect("chosen device starts");
+        let (started, events) = open(Some(device.name.clone())).expect("chosen device starts");
         assert_eq!(started.device_name, device.name);
         assert!(started.sample_rate > 0.0 && started.channel_count > 0);
-        let (busy, _) = recorder();
-        assert_eq!(start(None, busy).err(), Some("microphone_busy".to_string()));
-        wait_for(&events, "audio from the chosen device", |e| e.signal);
+        assert_eq!(open(None).err(), Some("microphone_busy".to_string()));
+        // A muted or denied input is exact zeros; a live microphone is not.
+        wait_for(&events, "audio from the chosen device", |_| {
+            super::super::retained_has_signal()
+        });
 
         device.unplug();
-        wait_for(&events, "the ended event", |e| {
-            e.json.iter().any(|json| json.contains(r#""ended""#))
+        wait_for(&events, "the ended event", |events| {
+            events.json.iter().any(|json| json.contains(r#""ended""#))
         });
-        let stopped = stop().expect("stop after device loss releases the engine");
+        stop().expect("stop after device loss releases the engine");
+        let stopped = super::super::finish_stop().expect("buffer closes");
         assert!(stopped.callbacks > 0);
-        assert!(events
-            .lock()
-            .unwrap()
+        let recorded = events.lock().unwrap();
+        assert!(!recorded.raw, "capture must not stream PCM to the webview");
+        assert!(recorded
             .json
             .last()
             .is_some_and(|json| json.contains(r#""flushed""#)));
+        drop(recorded);
         assert_eq!(stop().err(), Some("microphone_not_recording".to_string()));
+        super::super::clear_native_capture().unwrap();
 
-        let (channel, events) = recorder();
-        start(None, channel).expect("default microphone restarts after device loss");
-        wait_for(&events, "audio from the default microphone", |e| e.signal);
+        let (_, events) = open(None).expect("default microphone restarts after device loss");
+        wait_for(&events, "audio from the default microphone", |_| {
+            super::super::retained_has_signal()
+        });
         stop().expect("default capture stops");
+        super::super::finish_stop().unwrap();
+        super::super::clear_native_capture().unwrap();
+        assert!(
+            !events.lock().unwrap().raw,
+            "capture must not stream PCM to the webview"
+        );
     }
 }

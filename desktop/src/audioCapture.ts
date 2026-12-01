@@ -12,6 +12,8 @@ export interface CapturedPcm {
   trackMuted: boolean;
   workletProcessCalls: number;
   workletInputChannels: number;
+  // Present when Rust already encoded the WAV. The page does not hold the samples.
+  encodedWav?: Blob;
 }
 
 export class PcmRecorder {
