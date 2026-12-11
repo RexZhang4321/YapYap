@@ -100,6 +100,7 @@ export class LiveTranscription {
   private queue: Uint8Array[] = [];
   private queuedBytes = 0;
   private resampler: Pcm16Resampler | null = null;
+  private preSliced = false;
   private sampleRate = 0;
   private items = new Map<string, { text: string; completed: boolean }>();
   private prefix = "";
@@ -138,7 +139,7 @@ export class LiveTranscription {
     const generation = ++this.generation;
     const id = this.newId();
     this.streamId = id; this.accepting = true; this.queue = []; this.queuedBytes = 0;
-    this.items.clear(); this.resampler = null; this.sampleRate = 0; this.draining = null;
+    this.items.clear(); this.resampler = null; this.preSliced = false; this.sampleRate = 0; this.draining = null;
     this.error = null; this.errorCode = null; this.state = "connecting"; this.changed();
     this.connection = (async () => {
       await this.cancellation;
@@ -151,10 +152,25 @@ export class LiveTranscription {
   push(samples: Float32Array, sampleRate: number): void {
     if (!this.accepting) return;
     try {
+      if (this.preSliced) throw "live_audio_invalid";
       if (!this.resampler) { this.sampleRate = sampleRate; this.resampler = new Pcm16Resampler(sampleRate); }
       if (this.sampleRate !== sampleRate) throw "live_audio_invalid";
       this.enqueue(this.resampler.push(samples));
     } catch (error) { this.fail(error, this.generation); }
+  }
+
+  // Audio already converted to 24 kHz PCM16 from the Rust capture buffer.
+  pushPcm16(bytes: Uint8Array): void {
+    if (!this.accepting || bytes.byteLength === 0) return;
+    try {
+      if (this.resampler) throw "live_audio_invalid";
+      this.preSliced = true;
+      this.enqueue(bytes);
+    } catch (error) { this.fail(error, this.generation); }
+  }
+
+  noteLiveFailure(code: string): void {
+    this.fail(code, this.generation);
   }
 
   private enqueue(bytes: Uint8Array): void {
@@ -211,7 +227,7 @@ export class LiveTranscription {
     this.rejectCompletion("transcription_live_unavailable");
     const id = this.streamId;
     this.generation += 1; this.accepting = false; this.queue = []; this.queuedBytes = 0;
-    this.resampler = null; this.draining = null; this.items.clear(); this.prefix = "";
+    this.resampler = null; this.preSliced = false; this.draining = null; this.items.clear(); this.prefix = "";
     this.text = ""; this.error = null; this.errorCode = null; this.firstVisibleMs = null; this.hasGap = false;
     this.state = "discarded"; this.streamId = "";
     if (id) this.stopNative(id);
@@ -230,7 +246,7 @@ export class LiveTranscription {
     if (generation !== this.generation) return;
     this.rejectCompletion("transcription_live_unavailable");
     this.generation += 1; this.accepting = false; this.queue = []; this.queuedBytes = 0;
-    this.resampler = null; this.draining = null;
+    this.resampler = null; this.preSliced = false; this.draining = null;
     this.error = liveErrorMessage(error); this.errorCode = String(error); this.state = "failed";
     this.stopNative(this.streamId);
     this.changed();

@@ -4,6 +4,10 @@ All notable changes to YapYap are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Changed
+
+- Windows records with the system microphone (WASAPI), the same native path macOS already uses. Allow microphone access for desktop apps. The recording stays in memory; playback and Download WAV are unchanged.
+
 ## [0.1.0] — unreleased
 
 First public release.
