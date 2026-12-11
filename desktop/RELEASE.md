@@ -56,6 +56,37 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release-windows.ps1 
 
 For a cloud or other provider, replace the certificate fields with bundle.windows.signCommand using the issuer's signing CLI. Tauri substitutes %1 with the artifact path. Keep service authentication outside the repository and command arguments; use the provider's credential mechanism. The same -Signed command then applies.
 
+### Azure Artifact Signing (the configured provider)
+
+YapYap signs with Azure Artifact Signing (formerly Trusted Signing): account `yapyapsign`, endpoint `https://wus2.codesigning.azure.net`, Public Trust certificate profile `yapyap-public`. These names are not secret. The certificate's publisher is the validated individual identity on that account. Certificates last 72 hours and renew automatically, so every signature must be timestamped; `artifact-signing-cli` does that. Signing stops if the identity validation or the App Registration client secret expires.
+
+One-time setup on the Windows build machine:
+
+1. Install the Windows 11 SDK 10.0.26100.0 or later, and add its `bin\<version>\x64` folder (which contains signtool.exe) to PATH.
+2. Install the .NET 8 runtime and the Azure CLI, for example `winget install Microsoft.DotNet.Runtime.8` and `winget install Microsoft.AzureCLI`.
+3. Run `cargo install artifact-signing-cli`.
+4. Store the `yapyap-signer` App Registration's values in a SecretManagement vault named `YapYapSigning`. That registration needs the **Artifact Signing Certificate Profile Signer** role on the signing account; Owner or Contributor is not enough. Run these in **Windows PowerShell** (not PowerShell 7, which installs modules to a different folder), accepting the NuGet and PSGallery prompts:
+
+   ```powershell
+   Install-Module Microsoft.PowerShell.SecretManagement, Microsoft.PowerShell.SecretStore -Scope CurrentUser
+   Set-SecretStoreConfiguration -Scope CurrentUser -Authentication None -Interaction None -Confirm:$false
+   Register-SecretVault -Name YapYapSigning -ModuleName Microsoft.PowerShell.SecretStore
+   Set-Secret -Vault YapYapSigning -Name AZURE_CLIENT_ID -Secret '<application (client) id>'
+   Set-Secret -Vault YapYapSigning -Name AZURE_TENANT_ID -Secret '<directory (tenant) id>'
+   Set-Secret -Vault YapYapSigning -Name AZURE_CLIENT_SECRET   # prompts; paste the secret value
+   ```
+
+   `-Authentication None` lets an unattended build read the vault without a password prompt. The store is encrypted on disk for the current Windows user, but any program running as that user can still read it, so revoke the client secret in Azure if the machine is compromised. The release script loads these values into its own process only for the `tauri build` step, after dependency installation and tests, and clears them afterwards. Environment variables of the same names, if set, take precedence. Never put these values in a file in the repository.
+5. Copy src-tauri/tauri.signing.azure.example.json to src-tauri/tauri.signing.local.json.
+
+Then build with the same command as above:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release-windows.ps1 -Signed -SigningConfig src-tauri/tauri.signing.local.json
+```
+
+The script checks that artifact-signing-cli, signtool and the three vault entries are available before it starts the build. A 403 from the signing service usually means the endpoint region doesn't match the account, or the signer role is missing.
+
 The build script requires a valid, timestamped installer signature. Tauri signs the patched executable that goes into NSIS, then restores the unsigned/unpatched standalone yapyap.exe; checking that standalone file would check the wrong artifact. This behavior is visible in the [installed CLI version's bundler source](https://github.com/tauri-apps/tauri/blob/tauri-cli-v2.11.5/crates/tauri-bundler/src/bundle.rs).
 
 Install that signed candidate, then verify the actual installed payload together with its installer (adjust the filename if the version changes):
