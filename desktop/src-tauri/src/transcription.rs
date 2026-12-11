@@ -67,8 +67,9 @@ fn multipart(audio: &[u8]) -> Result<Vec<u8>, String> {
     {
         return Err("transcription_audio_invalid".into());
     }
+    let model = crate::models::FINAL_STT;
     let mut body = format!(
-        "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ngpt-transcribe\r\n\
+        "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n\
          --{BOUNDARY}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n\
          --{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"recording.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
     ).into_bytes();
@@ -172,7 +173,10 @@ mod tests {
         let body = multipart(&audio).unwrap();
         assert!(body.windows(audio.len()).any(|window| window == audio));
         let header = String::from_utf8_lossy(&body);
-        assert!(header.contains("name=\"model\"\r\n\r\ngpt-transcribe\r\n"));
+        assert!(header.contains(&format!(
+            "name=\"model\"\r\n\r\n{}\r\n",
+            crate::models::FINAL_STT
+        )));
         assert!(header.contains("filename=\"recording.wav\"\r\nContent-Type: audio/wav"));
         assert!(body.ends_with(format!("\r\n--{BOUNDARY}--\r\n").as_bytes()));
     }

@@ -1,0 +1,28 @@
+# Keep line endings consistent across Windows and macOS.
+# Text files are stored with LF in the repo and checked out with LF everywhere,
+# regardless of each machine's core.autocrlf setting.
+* text=auto eol=lf
+
+# Windows-only scripts are checked out with CRLF.
+*.bat  text eol=crlf
+*.cmd  text eol=crlf
+*.ps1  text eol=crlf
+
+# Binary assets: never normalize or diff as text.
+*.png   binary
+*.jpg   binary
+*.jpeg  binary
+*.gif   binary
+*.ico   binary
+*.icns  binary
+*.webp  binary
+*.pdf   binary
+*.zip   binary
+*.woff  binary
+*.woff2 binary
+*.ttf   binary
+*.otf   binary
+*.wav   binary
+*.mp3   binary
+*.dll   binary
+*.exe   binary
