@@ -32,6 +32,15 @@ try {
         if (-not $signing.bundle.windows.certificateThumbprint -and -not $signing.bundle.windows.signCommand) {
             throw 'Signing config must supply bundle.windows.certificateThumbprint or signCommand.'
         }
+        if ($signing.bundle.windows.signCommand -match '^\s*artifact-signing-cli\b') {
+            # Azure Artifact Signing authenticates through the App Registration
+            # in these variables. Fail before the long build instead of at the
+            # signing step; never print their values.
+            $missing = @('AZURE_CLIENT_ID', 'AZURE_TENANT_ID', 'AZURE_CLIENT_SECRET' |
+                Where-Object { -not [Environment]::GetEnvironmentVariable($_) })
+            if ($missing.Count) { throw "Azure Artifact Signing needs environment variables: $($missing -join ', ')" }
+            Get-Command artifact-signing-cli, signtool -ErrorAction Stop | Out-Null
+        }
     }
 
     $package = Get-Content -LiteralPath 'package.json' -Raw | ConvertFrom-Json
