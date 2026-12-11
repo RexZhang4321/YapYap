@@ -1,7 +1,9 @@
 //! Fail-closed shell for platforms whose destination/clipboard adapters are unproven.
 use tauri::State;
 
-const UNAVAILABLE: &str = "Automatic insertion and clipboard recovery are unavailable in this build. No paste or clipboard change was made.";
+use crate::platform::insertion_shared::code;
+
+const UNAVAILABLE: &str = code::UNAVAILABLE;
 
 #[derive(Default)]
 pub struct InsertionState;
@@ -121,6 +123,6 @@ mod tests {
         assert_eq!(result["pasteAttempted"], false);
         assert_eq!(result["pasteSent"], false);
         assert_eq!(result["clipboardRestored"], false);
-        assert!(result["message"].as_str().unwrap().contains("unavailable"));
+        assert_eq!(result["message"], "insertion_unavailable");
     }
 }

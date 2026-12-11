@@ -21,6 +21,9 @@ export declare const backgroundHint: string;
 export declare function credentialErrorMessage(
   code: string,
 ): string | undefined;
+export declare function insertionErrorMessage(
+  code: string,
+): string | undefined;
 export declare function formatShortcut(shortcut: string): string;
 export declare function cancelShortcuts(shortcut: string | null): string[];
 

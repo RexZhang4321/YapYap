@@ -43,6 +43,40 @@ const credentialMessages = {
 export function credentialErrorMessage(code: string) {
   return knownMessage(credentialMessages, code);
 }
+const insertionMessages = {
+  insertion_foreground_missing: "No foreground window was found.",
+  insertion_focus_unidentifiable: "The focused input could not be identified.",
+  insertion_clipboard_busy: "Clipboard is busy; text was kept for Copy.",
+  insertion_clipboard_formats_unenumerated: "Clipboard formats could not be enumerated.",
+  insertion_clipboard_too_many_formats: "Clipboard has too many formats to back up.",
+  insertion_clipboard_format_handle: "A clipboard format uses an unsupported handle.",
+  insertion_clipboard_format_unsupported:
+    "A clipboard format is unsupported or too large to back up.",
+  insertion_clipboard_format_backup_failed: "A clipboard format could not be backed up.",
+  insertion_clipboard_restore_alloc_failed: "Clipboard restore allocation failed.",
+  insertion_clipboard_restore_clear_failed: "Clipboard could not be cleared for restore.",
+  insertion_clipboard_format_restore_failed: "A clipboard format could not be restored.",
+  insertion_clipboard_alloc_failed: "Clipboard allocation failed.",
+  insertion_clipboard_clear_failed: "Clipboard could not be cleared.",
+  insertion_clipboard_text_failed: "Clipboard text could not be set.",
+  insertion_paste_rejected: "Windows did not accept the paste keystrokes.",
+  insertion_app_window_unavailable: "The app window is unavailable.",
+  insertion_clipboard_not_backupable:
+    "The clipboard cannot be backed up. Use Copy transcript without backup to replace it explicitly.",
+  insertion_transcript_copied: "Transcript copied; previous clipboard saved for Restore.",
+  insertion_transcript_copied_without_backup:
+    "Transcript copied without a backup; Restore is unavailable.",
+  insertion_test_text_copied:
+    "Test text copied; previous clipboard saved. Restore it when finished pasting.",
+  insertion_test_text_copied_without_backup:
+    "Test text copied without a backup; Restore is unavailable.",
+  insertion_clipboard_restore_before_insert:
+    "Restore the previous clipboard before inserting again.",
+  insertion_clipboard_restore_before_copy: "Restore the previous clipboard before copying again.",
+};
+export function insertionErrorMessage(code: string) {
+  return knownMessage(insertionMessages, code);
+}
 export function formatShortcut(shortcut: string) {
   return formatWithNames(shortcut, { Super: "Windows" });
 }

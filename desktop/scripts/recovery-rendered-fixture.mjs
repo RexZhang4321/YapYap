@@ -117,7 +117,7 @@ const bridge = `
       }
       if (command === "insert_dictation_text") {
         state.insertions.push({ sessionId: args.sessionId, text: args.text });
-        return Promise.resolve(state.insertion ?? { pasteAttempted: true, pasteSent: true, clipboardRestored: true, message: "Fixture insertion" });
+        return Promise.resolve(state.insertion ?? { pasteAttempted: true, pasteSent: true, clipboardRestored: true, message: "insertion_paste_sent_restored" });
       }
       if (command === "list_audio_inputs") return Promise.resolve([]);
       if (command === "start_native_capture") {

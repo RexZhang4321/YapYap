@@ -387,7 +387,7 @@ test(`destination capture refusal shows the native reason on ${port}`, async ({ 
   await page.evaluate(() => {
     const invoke = window.__TAURI_INTERNALS__.invoke;
     window.__TAURI_INTERNALS__.invoke = (command, args) => command === "capture_dictation_target"
-      ? Promise.reject("Restore the previous clipboard before another dictation.")
+      ? Promise.reject("insertion_clipboard_restore_before_dictation")
       : invoke(command, args);
   });
   await dictate(page);
@@ -488,7 +488,7 @@ test("insertion refusal explains the reason and shortcut retry pastes saved outp
   await ready(page);
   await page.evaluate(async () => {
     window.__fixtureIPC.state.insertion = { pasteAttempted: false, pasteSent: false,
-      clipboardRestored: false, message: "Pointer moved; text was kept for Copy." };
+      clipboardRestored: false, message: "insertion_pointer_moved" };
     await window.__recoveryFixture.startSuccessful();
   });
   await expect(page.locator("#dictation-alert-text")).toContainText("Pointer moved");
@@ -518,7 +518,7 @@ test("shortcut cannot repeat a paste with an uncertain outcome", async ({ page }
   await ready(page);
   await page.evaluate(async () => {
     window.__fixtureIPC.state.insertion = { pasteAttempted: true, pasteSent: false,
-      clipboardRestored: true, message: "Paste outcome is uncertain." };
+      clipboardRestored: true, message: "insertion_paste_uncertain" };
     await window.__recoveryFixture.startSuccessful();
     window.__recoveryFixture.shortcut("Pressed");
     window.__recoveryFixture.shortcut("Released");
