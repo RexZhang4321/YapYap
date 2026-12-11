@@ -194,6 +194,19 @@ test("probe mode retains canonical text without capturing a destination or dispa
   assert.equal(session.state, "ready");
 });
 
+test("pre-sliced 24 kHz PCM is uploaded without a second resample", async () => {
+  const f = fixture(); f.live.begin(); await tick();
+  f.live.pushPcm16(new Uint8Array([1, 2, 3, 4]));
+  f.live.pushPcm16(new Uint8Array());
+  await tick();
+  const appended = f.calls.filter(call => call[0] === "append");
+  assert.equal(appended.length, 1);
+  assert.deepEqual([...appended[0][2]], [1, 2, 3, 4]);
+  f.live.push(new Float32Array([0.5]), 24_000);
+  assert.equal(f.live.state, "failed");
+  assert.match(f.live.error, /could not be converted/);
+});
+
 test("an oversized live preview stops streaming and retains only bounded recovery text", async () => {
   const f = fixture(); f.live.begin(); await tick();
   f.event("stream-1", {kind:"delta",itemId:"a",text:"x".repeat(600_000)});

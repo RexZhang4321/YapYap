@@ -9,6 +9,8 @@ mod cleanup;
 mod credentials;
 #[cfg(target_os = "macos")]
 mod macos_shortcuts;
+mod models;
+mod pcm_buffer;
 mod recording_export;
 use platform::insertion;
 mod openai;
@@ -59,7 +61,10 @@ pub fn run() {
         streaming::finish_live_stream,
         streaming::cancel_live_stream,
         audio_capture::start_native_capture,
-        audio_capture::stop_native_capture
+        audio_capture::stop_native_capture,
+        audio_capture::native_capture_wav,
+        audio_capture::take_native_live_audio,
+        audio_capture::clear_native_capture
     ];
     let builder = tauri::Builder::default();
     // Register first so duplicate launches exit before creating windows,

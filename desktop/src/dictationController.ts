@@ -17,16 +17,23 @@ import {
   type InsertionResult,
 } from "./transcriptionSession";
 import { insertionMessage, isInsertionCode } from "./insertion";
-import { transcriptionError } from "./transcription";
 import { LiveTranscription } from "./liveTranscription";
 import { nativeStreamingSTT } from "./liveTransport";
 import {
   OverlayController,
-  overlayNotice,
-  overlayPhase,
   type OverlaySnapshot,
 } from "./overlayState";
 import { selectProvisionalText } from "./provisionalRecovery";
+import {
+  applyPatch,
+  canCancel,
+  projectConfiguration,
+  projectHome,
+  projectOverlay,
+  projectSession,
+  projectTimings,
+  type SessionSnapshot,
+} from "./sessionPresenter";
 import { startShortcuts } from "./shortcutController";
 import { confirmRecoveryCopy, type RecoveryCopyChoice } from "./recoveryCopy";
 import { processingStages } from "./processingTimings";
@@ -34,7 +41,7 @@ import { NativePcmRecorder } from "./nativeCapture";
 
 import { application as app } from "./applicationModel";
 import { bindPreferences } from "./preferenceBinding";
-import { openApp, formatShortcut, nativeMicrophoneCapture, supportsCredentialStorage, credentialHint, microphoneSettingsHelp, microphoneAccessHelp, noMicrophone, pasteShortcut } from "#platform";
+import { openApp, nativeMicrophoneCapture, noMicrophone, pasteShortcut } from "#platform";
 
 let initialized = false;
 
@@ -56,57 +63,19 @@ export function initializeDictation(ports: {
     document.addEventListener(type, listener, capture);
     cleanups.push(() => document.removeEventListener(type, listener, capture));
   };
-  const shortcutInput = ui.control("shortcut");
-  const holdState = ui.control("hold-state");
   const insertionStatus = ui.control("insertion-status");
   const restoreButton = ui.control("restore-clipboard");
   const actionSelect = ui.control("hotkey-action");
   const microphoneSelect = ui.control("microphone");
-  const refreshDevicesButton = ui.control("refresh-devices");
-  const prepareMicrophoneButton = ui.control("prepare-microphone");
   const inputLevelMeter = ui.control("input-level");
   const inputLevelStatus = ui.control("input-level-status");
   const recordingStatus = ui.control("recording-status");
   const recordingMetadata = ui.control("recording-metadata");
-  const playRecordingButton = ui.control("play-recording");
-  const stopPlaybackButton = ui.control("stop-playback");
   const downloadRecordingButton = ui.control("download-recording");
   const clearRecordingButton = ui.control("clear-recording");
-  const transcribeButton = ui.control("transcribe-recording");
-  const discardButton = ui.control("discard-transcription");
-  const transcriptionStatus = ui.control("transcription-status");
-  const transcriptView = ui.control("transcript");
-  const sessionState = ui.control("session-state");
-  const copyTranscriptButton = ui.control("copy-transcript");
-  const copyTranscriptWithoutBackupButton = ui.control(
-    "copy-transcript-without-backup",
-  );
-  const copyOriginalButton = ui.control("copy-original");
-  const copyOriginalWithoutBackupButton = ui.control(
-    "copy-original-without-backup",
-  );
-  const cleanupEnabled = ui.control("cleanup-enabled");
-  const mainCleanupEnabled = ui.control("main-cleanup-enabled");
-  const fullAudioEnabled = ui.control("full-audio-enabled");
-  const cleanedTranscriptView = ui.control("cleaned-transcript");
-  const cleanupStatus = ui.control("cleanup-status");
-  const applyShortcutButton = ui.control("apply-shortcut");
-  const liveEnabled = ui.control("live-enabled");
-  const liveView = ui.control("live-transcript");
-  const liveStatus = ui.control("live-status");
-  const liveLatency = ui.control("live-latency");
-  const liveReconnect = ui.control("live-reconnect");
-  const copyProvisionalButton = ui.control("copy-provisional");
-  const copyProvisionalWithoutBackupButton = ui.control(
-    "copy-provisional-without-backup",
-  );
   const provisionalCopyStatus = ui.control("provisional-copy-status");
   const overlayStatus = ui.control("overlay-status");
-
-  const shortcutRecordButton = ui.control("shortcut-record");
-  const cancelButton = ui.control("cancel-dictation");
   const dictationStatus = ui.control("dictation-status");
-  const bypassButton = ui.control("bypass-processing");
   const preferences = bindPreferences(ui, app, () => showState());
   const savePreferences = preferences.save;
 
@@ -150,46 +119,102 @@ export function initializeDictation(ports: {
     console.info(line);
   }
 
-  function showOverlay() {
-    overlay.update(
-      transcription.sessionId !== app.recovery.overlayCaptureReadySession
-        ? "hidden"
-        : overlayPhase({
-            state: transcription.state,
-            busy: transcription.busy,
-            inserting: transcription.inserting,
-            error: transcription.stalled
-              ? "request_stalled"
-              : transcription.error,
-            insertion: transcription.insertion,
-            interrupted:
-              app.recovery.captureInterruptionMessage !== null &&
-              !transcription.transcript,
-            stopping: app.interaction.operationBusy && recordingStart !== null,
-          }),
-      app.recovery.livePreviewSession === transcription.sessionId &&
-        (app.preferences.live || !transcription.usesFullAudio)
-        ? live
-        : undefined,
-      {
-        notice: overlayReason(),
-        pasteKey: transcription.canRetryInsertion && shortcutBinding.active
-          ? formatShortcut(shortcutBinding.active) : "",
-        escapeKey: app.readiness.escapeAvailable && canCancelDictation(),
+  function readSnapshot(): SessionSnapshot {
+    const metrics = transcription.metrics;
+    return {
+      preferences: app.preferences,
+      readiness: app.readiness,
+      interaction: app.interaction,
+      recovery: app.recovery,
+      active: app.active,
+      canRestoreClipboard: app.canRestoreClipboard,
+      dictationReady: app.isReady(shortcutBinding.available),
+      shortcutAvailable: shortcutBinding.available,
+      shortcutActive: shortcutBinding.active,
+      dialogOpen: ports.recoveryDialog().open,
+      recordingPending: recordingStart !== null,
+      playbackPaused: ports.playback().paused,
+      recorder: {
+        isRecording: recorder.isRecording,
+        hasRecording: recorder.hasRecording,
+        hasPlayableRecording: recorder.hasPlayableRecording,
       },
-    );
+      session: {
+        sessionId: transcription.sessionId,
+        state: transcription.state,
+        busy: transcription.busy,
+        discarded: transcription.discarded,
+        inserting: transcription.inserting,
+        stalled: transcription.stalled,
+        cleaning: transcription.cleaning,
+        transcript: transcription.transcript,
+        cleanedTranscript: transcription.cleanedTranscript,
+        cleanupWarning: transcription.cleanupWarning !== null,
+        error: transcription.error,
+        hasAudio: transcription.audio !== null,
+        hasResult: transcription.hasResult,
+        usesFullAudio: transcription.usesFullAudio,
+        usesCleanup: transcription.usesCleanup,
+        canRetryInsertion: transcription.canRetryInsertion,
+        targetIssue:
+          transcription.targetIssue && isInsertionCode(transcription.targetIssue)
+            ? insertionMessage(transcription.targetIssue)
+            : null,
+        insertion: transcription.insertion,
+        insertionMessage: transcription.insertion?.message
+          ? insertionMessage(transcription.insertion.message)
+          : "",
+        retainedCount: transcription.retainedResults.length,
+      },
+      live: {
+        state: live.state,
+        text: live.text,
+        error: live.error,
+        hasGap: live.hasGap,
+        firstVisibleMs: live.firstVisibleMs,
+      },
+      timings: metrics
+        ? {
+            label: metrics.label,
+            values: Object.fromEntries(
+              ([...processingStages, "total"] as const).map((stage) => [
+                stage,
+                metrics.display(stage),
+              ]),
+            ),
+          }
+        : null,
+    };
   }
 
-  // The one-line reason the overlay shows, so it can be acted on in place.
-  function overlayReason(): string {
-    if (transcription.transcript && transcription.error === "insertion_target_unavailable")
-      return `The destination could not be captured.${targetIssue()}`;
-    if (transcription.transcript && transcription.insertion?.message)
-      return overlayNotice(insertionMessage(transcription.insertion.message));
-    if (app.recovery.captureInterruptionMessage) return overlayNotice(app.recovery.captureInterruptionMessage);
-    if (transcription.stalled) return "OpenAI is taking longer than expected.";
-    if (transcription.error) return overlayNotice(transcriptionError(transcription.error, liveFailureReason()));
-    return liveFailureReason() ?? "";
+  function setHidden(id: Parameters<typeof ui.control>[0], hidden: boolean) {
+    ui.control(id).hidden = hidden;
+  }
+
+  function showConfiguration() {
+    applyPatch(ui, projectConfiguration(readSnapshot()));
+  }
+
+  function showHomeState() {
+    applyPatch(ui, projectHome(readSnapshot()));
+  }
+
+  function showTimings() {
+    applyPatch(ui, projectTimings(readSnapshot()));
+  }
+
+  function showState() {
+    const snapshot = readSnapshot();
+    applyPatch(ui, projectSession(snapshot));
+    const view = projectOverlay(snapshot);
+    overlay.update(view.phase, view.live, view.actions);
+    void escapeBinding.setActive(canCancel(snapshot));
+    app.publish();
+    showRetainedResults(snapshot.active);
+  }
+
+  function canCancelDictation() {
+    return canCancel(readSnapshot());
   }
 
   function provisionalRecoveryText(allowProcessing = false): string | null {
@@ -206,381 +231,6 @@ export function initializeDictation(ports: {
       text: live.text,
       allowProcessing,
     });
-  }
-
-  function showProvisionalRecovery() {
-    const unavailable = provisionalRecoveryText() === null;
-    copyProvisionalButton.disabled = unavailable;
-    copyProvisionalWithoutBackupButton.disabled = unavailable;
-  }
-
-  function showConfiguration() {
-    shortcutInput.value = formatShortcut(app.interaction.shortcutDraft);
-    microphoneSelect.value = app.readiness.selectedMicrophone;
-    actionSelect.value = app.interaction.testMode;
-    cleanupEnabled.checked = app.preferences.cleanup;
-    mainCleanupEnabled.checked = app.preferences.cleanup;
-    fullAudioEnabled.checked = app.preferences.fullAudio;
-    liveEnabled.checked = app.preferences.live || !app.preferences.fullAudio;
-    ui.control("live-enabled-help").text = app.preferences.fullAudio
-      ? "A preview while speaking. The final transcript may differ."
-      : "Live transcription is required while full audio transcription is off.";
-  }
-
-  function showState() {
-    showTimings();
-    showOverlay();
-    showProvisionalRecovery();
-    const cancellable = canCancelDictation();
-    void escapeBinding.setActive(cancellable);
-    holdState.text = app.interaction.held ? "DOWN" : "UP";
-    const locked = app.active;
-    app.publish();
-    showConfiguration();
-    restoreButton.disabled = !app.canRestoreClipboard;
-    liveEnabled.disabled = locked || !app.preferences.fullAudio;
-    cleanupEnabled.disabled = locked;
-    mainCleanupEnabled.disabled = locked;
-    fullAudioEnabled.disabled = locked;
-    liveReconnect.disabled = !recorder.isRecording || live.state !== "failed";
-    applyShortcutButton.disabled =
-      locked ||
-      app.interaction.shortcutBusy ||
-      app.interaction.recordingShortcut;
-    shortcutRecordButton.disabled = locked || app.interaction.shortcutBusy;
-    shortcutInput.disabled = locked || app.interaction.shortcutBusy;
-    actionSelect.disabled = locked;
-    microphoneSelect.disabled = locked;
-    refreshDevicesButton.disabled = locked;
-    prepareMicrophoneButton.disabled =
-      locked || app.readiness.microphoneAccess === "ready";
-    prepareMicrophoneButton.hidden = app.readiness.microphoneAccess === "ready";
-    playRecordingButton.disabled =
-      locked || !recorder.hasPlayableRecording || !ports.playback().paused;
-    stopPlaybackButton.disabled = locked || ports.playback().paused;
-    downloadRecordingButton.disabled = locked || !transcription.audio;
-    clearRecordingButton.disabled = locked || !recorder.hasRecording;
-    transcribeButton.disabled =
-      locked || !transcription.audio || !ports.playback().paused;
-    transcribeButton.hidden = app.interaction.testMode === "capture";
-    transcribeButton.text = app.preferences.fullAudio
-      ? "Retry transcription"
-      : "Retry full audio transcription";
-    discardButton.disabled =
-      transcription.inserting ||
-      transcription.state === "idle" ||
-      transcription.state === "discarded";
-    if (app.interaction.operationBusy && !recordingStart)
-      discardButton.disabled = true;
-    discardButton.hidden =
-      app.interaction.held ||
-      transcription.busy ||
-      transcription.state === "recording";
-    discardButton.text = "Discard this dictation";
-    cancelButton.disabled = !cancellable;
-    cancelButton.hidden = !cancellable;
-    cancelButton.text =
-      (transcription.busy ||
-      transcription.state === "recording" ||
-      recordingStart !== null
-        ? "Cancel dictation"
-        : "Discard dictation") +
-      (app.readiness.escapeAvailable ? " · Esc" : "");
-    const processingRecovery =
-      transcription.busy &&
-      !transcription.inserting &&
-      !app.interaction.held &&
-      !app.interaction.operationBusy;
-    setHidden("processing-recovery", !processingRecovery);
-    const recoverable =
-      transcription.transcript || provisionalRecoveryText(true);
-    bypassButton.hidden = !processingRecovery || !recoverable;
-    bypassButton.text = transcription.transcript
-      ? "Skip cleanup · review original…"
-      : "Use live words · review…";
-    ui.control("processing-recovery-hint").text = transcription.transcript
-      ? "You can stop cleanup and copy your original transcript for manual pasting."
-      : transcription.usesFullAudio
-        ? "Final transcription uses your full recording for accuracy. You can stop waiting and review the provisional live words, or keep the recording for retry."
-        : "Waiting for the completed live words. You can stop waiting and review available words, or keep the recording for a full audio retry.";
-    copyTranscriptButton.disabled = locked || !transcription.transcript;
-    copyTranscriptWithoutBackupButton.disabled =
-      locked || !transcription.transcript;
-    copyOriginalButton.disabled = locked || !transcription.transcript;
-    copyOriginalWithoutBackupButton.disabled =
-      locked || !transcription.transcript;
-    const copyLabel =
-      transcription.cleanedTranscript !== null
-        ? "Copy cleaned"
-        : "Copy transcript";
-    copyTranscriptButton.text = copyLabel;
-    copyTranscriptWithoutBackupButton.text = "Replace clipboard with text";
-    sessionState.text = transcription.state;
-    ui.control("copy-text").disabled = locked;
-    ui.control("copy-without-backup").disabled = locked;
-    transcriptView.value = transcription.transcript;
-    cleanedTranscriptView.value = transcription.cleanedTranscript ?? "";
-    cleanupStatus.text = transcription.cleanupWarning
-      ? "Cleanup was unavailable. Your original words are used instead."
-      : transcription.cleaning && !transcription.discarded
-        ? "Tidying your words…"
-        : transcription.cleanedTranscript !== null
-          ? "Tidied text ready. Your original words are also available."
-          : transcription.state !== "idle" &&
-              transcription.state !== "discarded"
-            ? transcription.usesCleanup
-              ? "Light cleanup is on."
-              : "Using your original words."
-            : app.preferences.cleanup
-              ? "Light cleanup is on for your next dictation."
-              : "Your next dictation will use your original words.";
-    if (transcription.discarded) {
-      transcriptionStatus.text = transcription.busy
-        ? "Cancelled. The pending response will be ignored."
-        : "Dictation discarded.";
-    } else if (transcription.inserting) {
-      transcriptionStatus.text = "Inserting text. Please wait for the result.";
-    } else if (transcription.busy) {
-      transcriptionStatus.text =
-        transcription.state === "failed" && transcription.transcript
-          ? "Capturing your chosen paste destination…"
-          : transcription.cleaning
-            ? "Tidying your words…"
-            : transcription.usesFullAudio
-              ? "Transcribing…"
-              : "Finishing live transcription…";
-    } else if (transcription.state === "recording") {
-      transcriptionStatus.text =
-        app.interaction.testMode === "live" || app.interaction.testMode === "capture"
-          ? "Listening. Release to save this test recording."
-          : "Listening. Release to finish, or Esc to cancel.";
-    } else if (transcription.insertion) {
-      transcriptionStatus.text =
-        (transcription.state === "inserted" ? "Completed. " : "") +
-        insertionMessage(transcription.insertion.message) +
-        (transcription.canRetryInsertion
-          ? " Focus your intended text field, then press and release your shortcut to paste the saved text there. You can also copy the text."
-          : " Your original words remain here until you discard them or quit.");
-    } else if (transcription.transcript && transcription.error) {
-      transcriptionStatus.text = transcription.canRetryInsertion
-        ? `The destination could not be captured.${targetIssue()} Focus your intended text field, then press and release your shortcut to paste the saved text there, or use Copy.`
-        : "Check the destination before pasting again. Your text is safe here; use Copy if needed.";
-    } else if (transcription.error) {
-      transcriptionStatus.text =
-        transcriptionError(transcription.error, liveFailureReason()) +
-        " Retry uses your saved recording." +
-        (provisionalRecoveryText() !== null
-          ? " Live words are also available below."
-          : "");
-    } else if (transcription.transcript) {
-      transcriptionStatus.text =
-        "Text ready. Your original words stay here until you discard them or quit.";
-    } else {
-      transcriptionStatus.text = transcription.audio
-        ? app.interaction.testMode === "capture"
-          ? "Recording saved in memory. Play it back, then discard or clear it. Nothing was uploaded."
-          : "Recording saved. Choose Retry transcription to try again."
-        : app.interaction.testMode === "capture"
-          ? "Hold your shortcut to test the microphone. Release to play back; nothing is uploaded."
-        : app.interaction.testMode === "live"
-          ? "Hold your shortcut to preview live words."
-          : "Hold your shortcut in any text field. Release to insert.";
-    }
-    showHomeState();
-    showRetainedResults(locked);
-  }
-
-  function canCancelDictation() {
-    return (
-      !transcription.discarded &&
-      !transcription.inserting &&
-      !ports.recoveryDialog().open &&
-      (transcription.state === "recording" ||
-        transcription.busy ||
-        recordingStart !== null ||
-        transcription.state === "failed" ||
-        transcription.hasResult)
-    );
-  }
-
-  function setHidden(id: Parameters<typeof ui.control>[0], hidden: boolean) {
-    ui.control(id).hidden = hidden;
-  }
-
-  function showHomeState() {
-    const active = app.active;
-    const microphoneOnly = app.interaction.testMode === "capture";
-    const ready = microphoneOnly
-      ? app.readiness.microphoneAccess === "ready" && shortcutBinding.available
-      : app.isReady(shortcutBinding.available);
-    const home = ui.control("home-panel");
-    const clipboardIssue =
-      transcription.insertion?.pasteSent &&
-      !transcription.insertion.clipboardRestored;
-    const needsAttention =
-      transcription.state === "failed" ||
-      transcription.stalled ||
-      clipboardIssue;
-    if (home)
-      home.state = needsAttention
-        ? "error"
-        : app.interaction.held
-          ? "recording"
-          : active
-            ? "active"
-            : ready
-              ? "ready"
-              : "setup";
-    const display = ui.control("shortcut-display");
-    if (display) display.text = shortcutBinding.active ? formatShortcut(shortcutBinding.active) : "Set a shortcut";
-    const setupMessage = ui.control("setup-message");
-    if (setupMessage)
-      setupMessage.text =
-        microphoneOnly
-          ? "Allow microphone access in Settings to test recording. No API key is needed."
-          : !supportsCredentialStorage
-          ? credentialHint
-          : app.readiness.key.state === "unknown" && !app.readiness.key.busy
-          ? "The saved key could not be accessed. Open Settings to restore access."
-          : app.readiness.key.state !== "saved"
-          ? "Add your OpenAI API key in Settings to start dictating."
-          : app.readiness.microphoneAccess === "blocked"
-            ? app.readiness.microphoneIssue ||
-              microphoneSettingsHelp
-            : app.readiness.microphoneAccess === "unknown"
-              ? "Checking microphone access…"
-              : "Choose an available dictation shortcut in Settings.";
-    const accessHelp = ui.control("microphone-access-help");
-    if (accessHelp)
-      accessHelp.text =
-        app.readiness.microphoneAccess === "ready"
-          ? "Microphone ready. It opens only while you dictate."
-          : app.readiness.microphoneAccess === "blocked"
-            ? app.readiness.microphoneIssue ||
-              "Allow microphone access, then retry."
-            : microphoneAccessHelp;
-    setHidden("setup-callout", ready || active);
-    setHidden(
-      "live-panel",
-      !(
-        (active &&
-          (app.preferences.live || !transcription.usesFullAudio) &&
-          live.text !== "") ||
-        (transcription.state === "failed" && provisionalRecoveryText() !== null)
-      ),
-    );
-    setHidden(
-      "recovery-panel",
-      app.interaction.held ||
-        (app.interaction.operationBusy && !transcription.hasResult) ||
-        (!transcription.hasResult && transcription.state !== "failed"),
-    );
-    liveReconnect.hidden = liveReconnect.disabled;
-    const cancelHint = ui.control("cancel-hint");
-    if (cancelHint) {
-      cancelHint.hidden = !canCancelDictation() && (!ready || active);
-      cancelHint.text = canCancelDictation()
-        ? app.readiness.escapeAvailable
-          ? "Press Esc to cancel."
-          : "Global Esc is unavailable. Use Cancel here."
-        : "Press Esc while dictating to cancel.";
-    }
-    setHidden("audio-recovery", !transcription.audio);
-    setHidden("current-result", !transcription.transcript);
-    setHidden(
-      "cleaned-transcript-panel",
-      transcription.cleanedTranscript === null,
-    );
-    const originalPanel = ui.control("original-transcript-panel");
-    if (originalPanel && transcription.cleanedTranscript === null)
-      originalPanel.open = true;
-    setHidden(
-      "provisional-recovery",
-      transcription.state !== "failed" || provisionalRecoveryText() === null,
-    );
-    setHidden("retained-panel", transcription.retainedResults.length === 0);
-    setHidden("clipboard-recovery", !app.canRestoreClipboard);
-    dictationStatus.text = transcription.inserting
-      ? "Inserting text…"
-      : transcription.discarded &&
-          (app.interaction.operationBusy || transcription.busy)
-        ? "Cancelled"
-        : transcription.busy
-          ? transcription.state === "failed" && transcription.transcript
-            ? "Preparing to paste saved text…"
-            : transcription.stalled
-              ? transcription.cleaning
-                ? "Cleanup is taking longer than expected"
-                : "Transcription is taking longer than expected"
-              : transcription.cleaning
-                ? "Tidying your words…"
-                : transcription.usesFullAudio
-                  ? "Transcribing…"
-                  : "Finishing live transcription…"
-          : app.interaction.held
-            ? app.interaction.heldAction === "retry"
-              ? "Release to paste saved text"
-              : recorder.isRecording
-                ? "Listening"
-                : "Opening microphone…"
-            : app.interaction.operationBusy
-              ? app.readiness.microphoneAccess === "unknown"
-                ? "Checking microphone access…"
-                : "Finishing…"
-              : clipboardIssue
-                ? "Text inserted · clipboard needs attention"
-                : transcription.state === "failed"
-                  ? "Dictation needs attention"
-                  : transcription.state === "inserted"
-                    ? "Inserted"
-                    : transcription.audio
-                      ? "Recording ready"
-                      : ready
-                        ? microphoneOnly ? "Ready to test microphone" : "Ready to dictate"
-                        : "Setup needed";
-    const detail = ui.control("dictation-detail");
-    if (detail) {
-      detail.text =
-        transcription.discarded &&
-        (app.interaction.operationBusy || transcription.busy)
-          ? "Stopping microphone capture. The pending transcription response will be ignored."
-          : transcription.inserting
-            ? "Please wait for the insertion result."
-            : transcription.state === "failed"
-              ? transcription.transcript
-                ? "Check your destination, then copy or retry below."
-                : transcription.audio
-                  ? "Retry with your saved recording below."
-                  : "Check your microphone in Settings."
-              : transcription.state === "inserted" && !ready
-                ? "Finish setup in Settings before dictating again."
-                : "";
-      detail.hidden = detail.text === "";
-    }
-    const alert = ui.control("dictation-alert");
-    const message = clipboardIssue
-      ? "Your text was sent to the destination, but the previous clipboard could not be restored. Check the destination before pasting again. Use Restore previous clipboard below, copy your text if needed, or Discard dictation to dismiss this alert."
-      : transcription.inserting && transcription.stalled
-        ? "The paste may already have been sent. It cannot be retracted. Waiting will end automatically; check the destination before copying or pasting again."
-        : transcription.stalled
-          ? transcription.cleaning
-            ? "Cleanup is still waiting for OpenAI. Review and copy the original transcript below, stop waiting and keep your words, or cancel to discard this dictation. Cleanup falls back to the original after 30 seconds."
-            : "Final transcription is still waiting for OpenAI. Stop waiting to keep the recording for retry, review and copy available live words, or cancel to discard this dictation. Live words may be incomplete and contain errors."
-          : transcription.state === "failed"
-            ? transcription.transcript
-              ? transcription.error === "insertion_target_unavailable"
-                ? `Your transcript is ready, but the destination could not be captured.${targetIssue()} Focus your intended text field, then press and release your shortcut to paste the saved text there. You can also copy your text below or discard this dictation.`
-                : transcription.canRetryInsertion
-                  ? `Text was not pasted. ${insertionMessage(transcription.insertion?.message ?? "")} Focus your intended text field, then press and release your shortcut to paste the saved text there. You can also copy your text below or discard this dictation.`
-                  : "The paste outcome is uncertain. Check the destination before pasting again. Copy your saved text below if needed, or discard this dictation."
-              : app.recovery.captureInterruptionMessage ||
-                transcriptionError(
-                  transcription.error ?? "transcription_audio_invalid",
-                  liveFailureReason(),
-                )
-            : (app.recovery.captureInterruptionMessage ?? "");
-    alert.hidden = !message;
-    ui.control("dictation-alert-text").text = message;
   }
 
   function showRetainedResults(locked: boolean) {
@@ -634,42 +284,10 @@ export function initializeDictation(ports: {
   }
 
   let loggedLiveFailure: string | null = null;
-  // The live failure reason, only for the session whose live stream it was.
-  function liveFailureReason(): string | null {
-    return app.recovery.livePreviewSession === transcription.sessionId && live.state === "failed"
-      ? live.error : null;
-  }
-
   function showLiveState() {
     const failure = live.state === "failed" ? live.errorCode : null;
     if (failure && failure !== loggedLiveFailure) log(`live preview failed: ${failure}`);
     loggedLiveFailure = failure;
-    showOverlay();
-    showProvisionalRecovery();
-    liveView.value = live.text;
-    liveLatency.text =
-      live.firstVisibleMs === null
-        ? "First visible text: waiting"
-        : `First visible text: ${Math.round(live.firstVisibleMs)} ms after capture started`;
-    const labels = {
-      idle: "Live preview ready.",
-      connecting: "Connecting live preview…",
-      listening: "Receiving provisional words while you speak.",
-      finishing: transcription.usesFullAudio
-        ? "Finishing live preview. Canonical transcription proceeds independently."
-        : "Finishing live transcription for your final words.",
-      completed: transcription.usesFullAudio
-        ? "Live preview complete; this text remains provisional."
-        : "Live transcription complete. Full audio transcription is off.",
-      failed: `${live.error} Local capture and final transcription remain available.`,
-      discarded: "Live preview cleared.",
-    };
-    liveStatus.text =
-      labels[live.state] +
-      (live.hasGap
-        ? " This preview contains a connection gap; final transcription uses the complete original audio."
-        : "");
-    liveReconnect.disabled = !recorder.isRecording || live.state !== "failed";
     showState();
   }
 
@@ -720,8 +338,9 @@ export function initializeDictation(ports: {
     clearRecordingButton.disabled =
       app.interaction.operationBusy || app.interaction.held;
 
-    if (recording.frameCount > 0) {
-      const wav = encodeWav(recording);
+    const wav = recording.encodedWav
+      ?? ((recording.samples[0]?.length ?? 0) > 0 ? encodeWav(recording) : null);
+    if (recording.frameCount > 0 && wav) {
       // A microphone interruption may display the same stopped capture again.
       if (!transcription.hasResult) transcription.capture(wav);
       playbackUrl = URL.createObjectURL(wav);
@@ -737,43 +356,46 @@ export function initializeDictation(ports: {
       ports.playback().removeAttribute("src");
       ports.playback().load();
       ui.control("recording-playback").hidden = true;
-      recordingStatus.text = `No audio frames were captured. AudioContext ${recording.audioContextState}; AudioWorklet callbacks ${recording.workletProcessCalls}; microphone input channels ${recording.workletInputChannels}; track ${recording.trackState}${recording.trackMuted ? " (muted)" : ""}.`;
+      recordingStatus.text = recording.frameCount > 0
+        ? "The recording could not be prepared for playback."
+        : `No audio frames were captured. AudioContext ${recording.audioContextState}; AudioWorklet callbacks ${recording.workletProcessCalls}; microphone input channels ${recording.workletInputChannels}; track ${recording.trackState}${recording.trackMuted ? " (muted)" : ""}.`;
       inputLevelStatus.text = "No audio samples received.";
     }
     showState();
   }
 
-  const recorder = new (nativeMicrophoneCapture ? NativePcmRecorder : PcmRecorder)(
-    (recording, message) => {
-      void live.finish();
-      if (transcription.discarded) {
-        releaseRecording();
-        return;
-      }
-      app.updateRecovery({ captureInterruptionMessage: message });
-      displayRecording(recording);
-      recordingStatus.text = message;
-      log("microphone disconnected; partial audio retained in memory");
-    },
-    (message) => {
-      void live.finish();
-      recordingStatus.text = `Microphone capture stopped: ${message}`;
-      log("microphone capture stopped unexpectedly");
-    },
-    (rms) => {
-      inputLevelMeter.value = String(Math.min(rms, 0.5));
-      inputLevelStatus.text = `Input level: ${(rms * 100).toFixed(1)}% RMS`;
-    },
-    (samples, sampleRate) => live.push(samples, sampleRate),
-  );
-
-  // The native refusal reason for a failed destination capture, if any.
-  function targetIssue(): string {
-    const code = transcription.targetIssue;
-    if (transcription.error !== "insertion_target_unavailable" || !code || !isInsertionCode(code))
-      return "";
-    return ` ${insertionMessage(code)}`;
-  }
+  const onCaptureStop = (recording: CapturedPcm, message: string) => {
+    void live.finish();
+    if (transcription.discarded) {
+      releaseRecording();
+      return;
+    }
+    app.updateRecovery({ captureInterruptionMessage: message });
+    displayRecording(recording);
+    recordingStatus.text = message;
+    log("microphone disconnected; partial audio retained in memory");
+  };
+  const onCaptureError = (message: string) => {
+    void live.finish();
+    recordingStatus.text = `Microphone capture stopped: ${message}`;
+    log("microphone capture stopped unexpectedly");
+  };
+  const onInputLevel = (rms: number) => {
+    inputLevelMeter.value = String(Math.min(rms, 0.5));
+    inputLevelStatus.text = `Input level: ${(rms * 100).toFixed(1)}% RMS`;
+  };
+  const recorder = nativeMicrophoneCapture
+    ? new NativePcmRecorder(
+        onCaptureStop,
+        onCaptureError,
+        onInputLevel,
+        (bytes) => live.pushPcm16(bytes),
+        undefined,
+        (code) => live.noteLiveFailure(code),
+      )
+    : new PcmRecorder(onCaptureStop, onCaptureError, onInputLevel, (samples, sampleRate) =>
+        live.push(samples, sampleRate),
+      );
 
   const transcription = new TranscriptionSession(
     (audio) => invoke<string>("transcribe_recording", audio),
@@ -1529,15 +1151,6 @@ export function initializeDictation(ports: {
     }),
   );
 
-  function showTimings() {
-    const metrics = transcription.metrics;
-    ui.control("processing-timings").hidden = metrics === null;
-    if (!metrics) return;
-    ui.control("timing-total-label").text = `${metrics.label} total`;
-    for (const stage of [...processingStages, "total"] as const) {
-      ui.control(`timing-${stage}`).text = metrics.display(stage);
-    }
-  }
   const timingRefresh = setInterval(() => {
     if (transcription.metrics?.running) showTimings();
   }, 250);

@@ -68,7 +68,7 @@ Open work is listed in [TASKS.md](docs/dev/TASKS.md), and the reasoning behind d
 
 1. Download `YapYap_<version>_x64-setup.exe` from the [latest release](https://github.com/RexZhang4321/YapYap/releases/latest), run it, then launch **YapYap** from the Start menu.
    It installs for the current user only, in `%LOCALAPPDATA%\YapYap`. It needs no admin rights, except that Windows may ask for permission if it has to install the WebView2 runtime.
-2. Open **Settings**, save your [OpenAI API key](https://platform.openai.com/api-keys), allow microphone access, and choose a shortcut. The default is `Ctrl+Alt+F8`.
+2. Open **Settings**, save your [OpenAI API key](https://platform.openai.com/api-keys), allow microphone access, and choose a shortcut. The default is `Ctrl+Alt+F8`. Windows records with the system microphone, so desktop apps must be allowed to use it.
 3. Closing the window keeps YapYap running in the tray. Choose **Quit** from the tray to exit.
 
 The [user guide](docs/USER_GUIDE.md) covers dictating, cancelling and recovering your words.

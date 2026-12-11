@@ -10,7 +10,9 @@ export function cancelShortcuts(_shortcut: string | null): string[] {
   return ["Escape"];
 }
 export const supportsCredentialStorage = true;
-export const nativeMicrophoneCapture = false;
+// WASAPI capture keeps the recording in Rust. The device list still uses the
+// WebView prompt so labels are available; recording itself uses desktop-app access.
+export const nativeMicrophoneCapture = true;
 export const platformNotice = null;
 export const credentialHint =
   "Stored securely in Windows Credential Manager. Checking the connection sends no recording. Dictation sends audio directly to OpenAI.";
@@ -19,7 +21,7 @@ export const shortcutUseHint = "Use Ctrl, Alt, or Windows with another key.";
 export const shortcutCaptureHint =
   "Press Ctrl, Alt, or Windows with another key. Esc cancels.";
 export const microphoneAccessHelp =
-  "Microphone access is checked automatically. Allow access once when Windows asks.";
+  "Microphone access is checked automatically. Allow access when Windows asks, and keep desktop apps allowed to use the microphone.";
 export const microphoneSettingsHelp =
   "Allow microphone access in Windows settings, then retry in Settings.";
 export const microphoneDenied =

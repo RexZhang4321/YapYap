@@ -129,11 +129,16 @@ const bridge = `
         return pending.promise;
       }
       if (command === "stop_native_capture") {
+        const start = state.calls.findLast(call => call.command === "start_native_capture" && !call.stopped);
+        if (!start) return Promise.reject("microphone_not_recording");
+        start.stopped = true;
         state.lateReleased = true;
-        const start = state.calls.findLast(call => call.command === "start_native_capture");
-        setTimeout(() => start?.args.events.onmessage({ type: "flushed", callbacks: 0 }), 0);
-        return Promise.resolve({ callbacks: 0 });
+        setTimeout(() => start.args.events.onmessage({ type: "flushed", callbacks: 0 }), 0);
+        return Promise.resolve({ callbacks: 0, frameCount: 0, sampleRate: 48000 });
       }
+      if (command === "take_native_live_audio") return Promise.resolve(new Uint8Array().buffer);
+      if (command === "native_capture_wav") return Promise.resolve(new Uint8Array([82, 73, 70, 70]).buffer);
+      if (command === "clear_native_capture") return Promise.resolve();
       if (command === "finish_live_stream" && state.live === "immediate") {
         setTimeout(() => {
           window.__fixtureIPC.emitLive({ kind: "completed", itemId: "fixture-item", text: ${JSON.stringify(provisionalText)} });
