@@ -21,6 +21,10 @@ $repoPath = Split-Path -Parent $desktopPath
 $previousTemp = $env:TEMP
 $previousTmp = $env:TMP
 $previousTarget = $env:CARGO_TARGET_DIR
+$azureSigningNames = @('AZURE_CLIENT_ID', 'AZURE_TENANT_ID', 'AZURE_CLIENT_SECRET')
+$signingVault = 'YapYapSigning'
+$useAzureSigning = $false
+$loadedSigningNames = @()
 Push-Location $desktopPath
 try {
     if ($env:OS -ne 'Windows_NT') { throw 'Run this script on Windows.' }
@@ -33,13 +37,23 @@ try {
             throw 'Signing config must supply bundle.windows.certificateThumbprint or signCommand.'
         }
         if ($signing.bundle.windows.signCommand -match '^\s*artifact-signing-cli\b') {
-            # Azure Artifact Signing authenticates through the App Registration
-            # in these variables. Fail before the long build instead of at the
-            # signing step; never print their values.
-            $missing = @('AZURE_CLIENT_ID', 'AZURE_TENANT_ID', 'AZURE_CLIENT_SECRET' |
-                Where-Object { -not [Environment]::GetEnvironmentVariable($_) })
-            if ($missing.Count) { throw "Azure Artifact Signing needs environment variables: $($missing -join ', ')" }
+            # Azure Artifact Signing authenticates through the yapyap-signer App
+            # Registration. Each value comes from the environment if set, else
+            # from the YapYapSigning SecretManagement vault. Check now so the
+            # long build doesn't fail at the signing step; never print values.
+            $useAzureSigning = $true
             Get-Command artifact-signing-cli, signtool -ErrorAction Stop | Out-Null
+            $fromVault = @($azureSigningNames | Where-Object { -not [Environment]::GetEnvironmentVariable($_) })
+            if ($fromVault.Count) {
+                try {
+                    Import-Module Microsoft.PowerShell.SecretManagement -ErrorAction Stop
+                    $stored = @(Get-SecretInfo -Vault $signingVault -ErrorAction Stop | ForEach-Object Name)
+                } catch {
+                    throw "Azure signing values are not in the environment and the $signingVault vault is unavailable. See RELEASE.md. $($_.Exception.Message)"
+                }
+                $absent = @($fromVault | Where-Object { $stored -notcontains $_ })
+                if ($absent.Count) { throw "The $signingVault vault is missing: $($absent -join ', ')" }
+            }
         }
     }
 
@@ -72,7 +86,23 @@ try {
     if ($Signed) { $buildArgs += @('--config', $SigningConfig) }
     else { $buildArgs += '--no-sign' }
     $buildArgs += @('--', '--locked')
-    Invoke-Checked 'npm.cmd' $buildArgs
+    # Load vault values only for the build step, after dependency install and
+    # tests, so npm lifecycle scripts never see the signing secret.
+    if ($useAzureSigning) {
+        foreach ($name in $azureSigningNames) {
+            if (-not [Environment]::GetEnvironmentVariable($name)) {
+                $value = Get-Secret -Vault $signingVault -Name $name -AsPlainText -ErrorAction Stop
+                [Environment]::SetEnvironmentVariable($name, $value, 'Process')
+                $loadedSigningNames += $name
+            }
+        }
+        $value = $null
+    }
+    try { Invoke-Checked 'npm.cmd' $buildArgs }
+    finally {
+        foreach ($name in $loadedSigningNames) { [Environment]::SetEnvironmentVariable($name, $null, 'Process') }
+        $loadedSigningNames = @()
+    }
 
     $bundlePath = Join-Path $env:CARGO_TARGET_DIR 'release/bundle/nsis'
     $installers = @(Get-ChildItem -LiteralPath $bundlePath -Filter '*-setup.exe' |
@@ -122,6 +152,7 @@ try {
     if ($Signed) { Write-Host 'Install this candidate and run verify-windows-signatures.ps1 before external distribution.' }
     if (-not $Signed) { Write-Host 'Unsigned local test build. External distribution still requires signing and manual acceptance.' }
 } finally {
+    foreach ($name in $loadedSigningNames) { [Environment]::SetEnvironmentVariable($name, $null, 'Process') }
     $env:TEMP = $previousTemp
     $env:TMP = $previousTmp
     $env:CARGO_TARGET_DIR = $previousTarget
