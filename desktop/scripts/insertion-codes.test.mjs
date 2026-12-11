@@ -5,6 +5,8 @@ import { insertionCodes, insertionMessage, isInsertionCode } from "../src/insert
 import * as macos from "../src/platform/platform.macos.ts";
 import * as windows from "../src/platform/platform.windows.ts";
 import * as unsupported from "../src/platform/platform.unsupported.ts";
+// The platform module this run resolves through the package "imports" condition.
+import * as active from "#platform";
 
 const rust = readFileSync(
   new URL("../src-tauri/src/platform/insertion_shared.rs", import.meta.url),
@@ -28,7 +30,8 @@ test("every Rust insertion code has one sentence and unknown codes stay hidden",
     const shown = insertionMessage(code);
     assert.equal(unsupported.insertionErrorMessage(code), undefined);
     assert.equal(shown.includes(code), false);
-    if (win) assert.equal(shown, win);
+    const own = active.insertionErrorMessage(code);
+    if (own) assert.equal(shown, own);
     assert.ok(win || mac || shown !== fallback, code);
     assert.equal(isInsertionCode(code), true);
     assert.equal(isInsertionCode(`${code}+insertion_restore_pending`), true);
@@ -39,8 +42,8 @@ test("every Rust insertion code has one sentence and unknown codes stay hidden",
     "Pointer moved; text was kept for Copy. Clipboard restore is pending; use Restore previous clipboard.",
   );
   assert.equal(
-    insertionMessage("insertion_clipboard_formats_unenumerated+insertion_replace_explicitly"),
-    "Clipboard formats could not be enumerated. Use Copy without backup to replace it explicitly.",
+    insertionMessage("insertion_clipboard_changed+insertion_replace_explicitly"),
+    "Clipboard changed; newer contents were preserved. Use Copy without backup to replace it explicitly.",
   );
   assert.equal(
     macos.insertionErrorMessage("insertion_accessibility_denied"),

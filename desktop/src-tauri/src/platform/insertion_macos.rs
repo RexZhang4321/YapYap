@@ -663,7 +663,7 @@ async fn insert_text(
             }
         }
         put_text(&state, &text, false)?;
-        let preflight = (|| {
+        let preflight = (|| -> Result<(), String> {
             NativeDestination::verify(&original)?;
             if unsafe { CGEventSourceFlagsState(1) } & MODIFIERS != 0 {
                 return Err(code::MODIFIERS_CHANGED.into());
