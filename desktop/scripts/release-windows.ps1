@@ -16,6 +16,23 @@ function Invoke-Checked {
     if ($LASTEXITCODE -ne 0) { throw "$(Split-Path -Leaf $Program) failed with exit code $LASTEXITCODE" }
 }
 
+# SecretManagement may be installed only for PowerShell 7 (Documents\PowerShell\
+# Modules), which Windows PowerShell 5.1 doesn't search. Use it in-process when
+# this host has it, otherwise ask pwsh. Values are never written to the console.
+function Invoke-SigningVault {
+    param([string]$Command)
+    if ((Get-Module -ListAvailable Microsoft.PowerShell.SecretManagement) -and (Get-Module -ListAvailable Microsoft.PowerShell.SecretStore)) {
+        Import-Module Microsoft.PowerShell.SecretManagement -ErrorAction Stop
+        return & ([scriptblock]::Create($Command))
+    }
+    if (-not (Get-Command pwsh -ErrorAction SilentlyContinue)) {
+        throw 'The SecretManagement and SecretStore modules are not installed for this PowerShell, and pwsh was not found.'
+    }
+    $output = & pwsh -NoProfile -NonInteractive -Command "`$ErrorActionPreference='Stop'; $Command"
+    if ($LASTEXITCODE -ne 0) { throw 'pwsh could not read the signing vault.' }
+    return $output
+}
+
 $desktopPath = Split-Path -Parent $PSScriptRoot
 $repoPath = Split-Path -Parent $desktopPath
 $previousTemp = $env:TEMP
@@ -46,8 +63,7 @@ try {
             $fromVault = @($azureSigningNames | Where-Object { -not [Environment]::GetEnvironmentVariable($_) })
             if ($fromVault.Count) {
                 try {
-                    Import-Module Microsoft.PowerShell.SecretManagement -ErrorAction Stop
-                    $stored = @(Get-SecretInfo -Vault $signingVault -ErrorAction Stop | ForEach-Object Name)
+                    $stored = @(Invoke-SigningVault "Get-SecretInfo -Vault '$signingVault' | ForEach-Object Name")
                 } catch {
                     throw "Azure signing values are not in the environment and the $signingVault vault is unavailable. See RELEASE.md. $($_.Exception.Message)"
                 }
@@ -91,7 +107,8 @@ try {
     if ($useAzureSigning) {
         foreach ($name in $azureSigningNames) {
             if (-not [Environment]::GetEnvironmentVariable($name)) {
-                $value = Get-Secret -Vault $signingVault -Name $name -AsPlainText -ErrorAction Stop
+                $value = [string](Invoke-SigningVault "Get-Secret -Vault '$signingVault' -Name '$name' -AsPlainText")
+                if (-not $value) { throw "The $signingVault vault returned no value for $name." }
                 [Environment]::SetEnvironmentVariable($name, $value, 'Process')
                 $loadedSigningNames += $name
             }
