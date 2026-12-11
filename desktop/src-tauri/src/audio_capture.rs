@@ -65,7 +65,7 @@ impl SharedCapture {
             return;
         };
         if outcome.hit_cap && self.mark_overflow() {
-            self.send_json(r#"{"type":"ended"}"#);
+            self.send_json(r#"{"type":"ended","reason":"limit"}"#);
         }
         if outcome.stored && self.level_due() {
             let rms = if outcome.rms.is_finite() {
@@ -195,7 +195,7 @@ fn take_live(flush: bool) -> Result<Vec<u8>, String> {
 }
 
 /// Starts capture. `events` receives JSON only: `level` while samples arrive,
-/// `ended` when the device is lost or the recording hits its size cap, and
+/// `ended` when the device is lost (`"reason":"limit"` when the recording hits its size cap), and
 /// `flushed` after the last sample on stop.
 #[tauri::command]
 pub async fn start_native_capture(
@@ -219,7 +219,7 @@ pub async fn start_native_capture(
         }
     })
     .await
-    .map_err(|_| "microphone_start_failed".to_string())?;
+    .unwrap_or_else(|_| Err("microphone_start_failed".to_string()));
     if started.is_err() {
         abandon();
     }

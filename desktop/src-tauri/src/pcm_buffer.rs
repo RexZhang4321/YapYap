@@ -129,6 +129,7 @@ impl PcmBuffer {
         self.accepting = false;
     }
 
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
     pub(crate) fn has_signal(&self) -> bool {
         self.samples.iter().any(|sample| *sample != 0.0)
     }
@@ -290,6 +291,7 @@ fn encode_pcm16(samples: &[f64]) -> Vec<u8> {
 
 /// Accept a device rate only when it is already an integer capture rate we can
 /// put in a WAV header and send to transcription.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
 pub(crate) fn valid_rate(rate: f64) -> Result<u32, String> {
     if !rate.is_finite() {
         return Err("microphone_unavailable".into());

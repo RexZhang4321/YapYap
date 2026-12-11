@@ -111,6 +111,20 @@ test("device loss stops native capture and reports the retained audio", async ()
   assert.equal(recorder.isRecording, false);
 });
 
+test("reaching the size limit says so instead of reporting a disconnect", async () => {
+  const transport = fakeTransport({ frameCount: 2 });
+  let reported;
+  const stopped = new Promise((resolve) => { reported = resolve; });
+  const recorder = new NativePcmRecorder((recording, message) => reported({ recording, message }),
+    () => {}, () => {}, undefined, transport);
+  await recorder.start("");
+  transport.emit({ type: "ended", reason: "limit" });
+  const { recording, message } = await stopped;
+  assert.match(message, /maximum length/);
+  assert.doesNotMatch(message, /disconnected/);
+  assert.equal(recording.frameCount, 2);
+});
+
 test("native failures map to the shared microphone messages", async () => {
   for (const [code, pattern] of [
     ["microphone_denied", /denied/i],

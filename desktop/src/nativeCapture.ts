@@ -4,7 +4,7 @@ import type { CapturedPcm } from "./audioCapture";
 // Levels and lifecycle only. PCM stays in Rust; live upload and the WAV are slices.
 type NativeEvent =
   | { type: "level"; rms: number }
-  | { type: "ended" }
+  | { type: "ended"; reason?: "limit" }
   | { type: "flushed"; callbacks?: number };
 
 type CaptureBytes = ArrayBuffer | Uint8Array | number[];
@@ -176,7 +176,9 @@ export class NativePcmRecorder {
     if (event.type === "ended") {
       if (!this.active) return;
       this.ended = true;
-      const message = "The microphone disconnected. The audio captured so far is retained in memory.";
+      const message = event.reason === "limit"
+        ? "Recording stopped at the maximum length. The audio captured so far is retained in memory."
+        : "The microphone disconnected. The audio captured so far is retained in memory.";
       void this.stop()
         .then((recording) => { if (generation === this.startGeneration) this.onUnexpectedStop(recording, message); })
         .catch((error: unknown) => {
