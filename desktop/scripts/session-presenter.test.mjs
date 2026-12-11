@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { canCancel, projectSession } from "../src/sessionPresenter.ts";
+// The shortcut is shown with the platform's key names (Control+Option on macOS).
+import { formatShortcut } from "#platform";
 
 function snapshot(patch = {}) {
   const base = {
@@ -85,7 +87,7 @@ test("a ready session says it is ready to dictate", () => {
   assert.equal(view["home-panel"].state, "ready");
   assert.equal(view["setup-callout"].hidden, true);
   assert.equal(view["transcription-status"].text, "Hold your shortcut in any text field. Release to insert.");
-  assert.equal(view["shortcut-display"].text, "Ctrl+Alt+F8");
+  assert.equal(view["shortcut-display"].text, formatShortcut("Ctrl+Alt+F8"));
 });
 
 test("missing key keeps the setup sentence", () => {
