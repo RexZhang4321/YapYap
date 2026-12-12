@@ -274,7 +274,7 @@ jobs:
         run: rm -f "$RUNNER_TEMP"/AuthKey_*.p8
 
   updater-manifest:
-    name: Write latest.json
+    name: Write latest.json and stable download names
     needs: [prepare, windows, macos]
     runs-on: ubuntu-latest
     permissions:
@@ -295,6 +295,33 @@ jobs:
           --repo "$GITHUB_REPOSITORY"
           --release-id "${{ needs.prepare.outputs.release-id }}"
           --tag "${{ github.ref_name }}"
+
+      # Stable names let the README link straight to
+      # releases/latest/download/<name> without knowing the version.
+      - name: Add stable download names
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.prepare.outputs.release-id }}
+        run: |
+          set -euo pipefail
+          assets="$(gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?per_page=100")"
+          copy() {
+            local pattern="$1" name="$2" id old
+            id="$(jq -r --arg p "$pattern" '[.[] | select(.name | test($p))][0].id // empty' <<<"$assets")"
+            if [ -z "$id" ]; then echo "::error::No release asset matches $pattern"; exit 1; fi
+            for old in $(jq -r --arg n "$name" '.[] | select(.name == $n) | .id' <<<"$assets"); do
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/assets/$old"
+            done
+            gh api -H "Accept: application/octet-stream" "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "$RUNNER_TEMP/$name"
+            curl -fsS -X POST \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Content-Type: application/octet-stream" \
+              --data-binary @"$RUNNER_TEMP/$name" \
+              "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets?name=$name" > /dev/null
+            echo "Uploaded $name"
+          }
+          copy '_x64-setup\.exe$' YapYap-Windows-x64-setup.exe
+          copy '_universal\.dmg$' YapYap-macOS-universal.dmg
 
       - name: Summary
         run: |

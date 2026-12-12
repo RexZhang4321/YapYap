@@ -48,6 +48,15 @@ test("universal macOS package serves both Mac architectures and Windows gets its
   assert.equal(manifest.platforms["darwin-x86_64"].signature, "mac-sig");
 });
 
+test("stable-named download copies don't confuse the manifest", () => {
+  const manifest = buildUpdaterManifest({
+    ...base,
+    assetNames: [...releaseAssets, "YapYap-Windows-x64-setup.exe", "YapYap-macOS-universal.dmg"],
+    signatures,
+  });
+  assert.match(manifest.platforms["windows-x86_64"].url, /YapYap_0\.2\.0_x64-setup\.exe$/);
+});
+
 test("a release missing a platform or a signature fails instead of stranding users", () => {
   assert.throws(
     () =>

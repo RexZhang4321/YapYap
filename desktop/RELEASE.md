@@ -160,7 +160,7 @@ The Windows and macOS jobs run in a GitHub environment named `release`, created 
 
 1. Set the same version in src-tauri/tauri.conf.json, package.json (run `npm install --package-lock-only` afterwards) and src-tauri/Cargo.toml, move the CHANGELOG entries under that version, and merge to main.
 2. Tag main and push the tag: `git tag v0.2.0 && git push origin v0.2.0`.
-3. Watch the **Release** workflow. It ends with a draft release holding `YapYap_<version>_x64-setup.exe`, the universal `.dmg`, the `.app.tar.gz` update package, their `.sig` files and `latest.json`.
+3. Watch the **Release** workflow. It ends with a draft release holding `YapYap_<version>_x64-setup.exe`, the universal `.dmg`, the `.app.tar.gz` update package, their `.sig` files, `latest.json`, and copies named `YapYap-Windows-x64-setup.exe` and `YapYap-macOS-universal.dmg` that the README's download buttons link to through `releases/latest/download/`.
 4. Download and test the draft's installers (the release gate below still applies), edit the notes, which become the "What's new" text in the update dialog, and then **Publish**. Installed copies update the next time they're opened, or right away from **Check for updates…**.
 
 If a job fails, fix it and re-run the workflow for the same tag; it reuses the draft. Never delete a published release that installed copies already updated from; publish a newer version instead.

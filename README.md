@@ -8,6 +8,11 @@
 
 Hold your shortcut → speak → see words almost immediately → release → get an accurate, cleaned-up version at the cursor.
 
+[![Download for Windows](https://img.shields.io/badge/Download-Windows-0078D4?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/RexZhang4321/YapYap/releases/latest/download/YapYap-Windows-x64-setup.exe)
+[![Download for macOS](https://img.shields.io/badge/Download-macOS-000000?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/RexZhang4321/YapYap/releases/latest/download/YapYap-macOS-universal.dmg)
+
+<sub>Windows 11 x64 · macOS on Apple Silicon and Intel · [All releases](https://github.com/RexZhang4321/YapYap/releases)</sub>
+
 ![Version](https://img.shields.io/badge/version-0.1.0-blue)
 ![Windows](https://img.shields.io/badge/Windows-signed%20installer-0078D4?logo=windows&logoColor=white)
 ![macOS](https://img.shields.io/badge/macOS-notarized%20app-000000?logo=apple&logoColor=white)
@@ -65,7 +70,7 @@ Open work is listed in [TASKS.md](docs/dev/TASKS.md), and the reasoning behind d
 
 ### Windows
 
-1. Download `YapYap_<version>_x64-setup.exe` from the [latest release](https://github.com/RexZhang4321/YapYap/releases/latest), run it, then launch **YapYap** from the Start menu.
+1. [Download the installer](https://github.com/RexZhang4321/YapYap/releases/latest/download/YapYap-Windows-x64-setup.exe), run it, then launch **YapYap** from the Start menu.
    It installs for the current user only, in `%LOCALAPPDATA%\YapYap`. It needs no admin rights, except that Windows may ask for permission if it has to install the WebView2 runtime.
 2. Open **Settings**, save your [OpenAI API key](https://platform.openai.com/api-keys), allow microphone access, and choose a shortcut. The default is `Ctrl+Alt+F8`. Windows records with the system microphone, so desktop apps must be allowed to use it.
 3. Closing the window keeps YapYap running in the tray. Choose **Quit** from the tray to exit.
@@ -74,7 +79,7 @@ The [user guide](docs/USER_GUIDE.md) covers dictating, cancelling and recovering
 
 ### macOS
 
-1. Download `YapYap_<version>_universal.dmg` from the [latest release](https://github.com/RexZhang4321/YapYap/releases/latest), open it and drag **YapYap** to **Applications**. It runs on Apple Silicon and Intel Macs, and it's signed and notarized by Apple.
+1. [Download the app](https://github.com/RexZhang4321/YapYap/releases/latest/download/YapYap-macOS-universal.dmg), open it and drag **YapYap** to **Applications**. It runs on Apple Silicon and Intel Macs, and it's signed and notarized by Apple.
 2. Open **Settings**, save your [OpenAI API key](https://platform.openai.com/api-keys), and choose a shortcut. Allow **Microphone** access when asked, and turn on YapYap under **System Settings → Privacy & Security → Accessibility** so it can paste at your cursor.
 3. Closing the window keeps YapYap running in the menu bar. Choose **Quit** from the menu bar icon to exit.
 
