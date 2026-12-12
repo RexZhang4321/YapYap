@@ -10,6 +10,7 @@
     "frontendDist": "../dist"
   },
   "app": {
+    "macOSPrivateApi": true,
     "windows": [
       {
         "title": "YapYap",
@@ -31,6 +32,8 @@
         "alwaysOnTop": true,
         "skipTaskbar": true,
         "decorations": false,
+        "transparent": true,
+        "shadow": false,
         "resizable": false,
         "maximizable": false,
         "minimizable": false

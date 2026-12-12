@@ -114,6 +114,31 @@ export function overlayPresentation(content: OverlayContent) {
   return copy;
 }
 
+// The overlay starts at its base size and grows to show a long message in
+// full: wider first, then taller. The native side applies the same limits
+// against the real monitor work area.
+export const OVERLAY_BASE = { width: 440, height: 148 };
+export const OVERLAY_MAX_FRACTION = { width: 0.6, height: 0.4 };
+export interface OverlaySize { width: number; height: number }
+
+export function overlayLimits(available: OverlaySize): OverlaySize {
+  return {
+    width: Math.max(OVERLAY_BASE.width, Math.floor(available.width * OVERLAY_MAX_FRACTION.width)),
+    height: Math.max(OVERLAY_BASE.height, Math.floor(available.height * OVERLAY_MAX_FRACTION.height)),
+  };
+}
+
+export function clampOverlay(value: number, base: number, limit: number): number {
+  return Math.min(Math.max(Math.ceil(value), base), limit);
+}
+
+// A live transcript keeps the base size and scrolls to its newest words, so
+// the overlay does not keep growing while you speak. Messages fit in full.
+export function overlayGrows(content: OverlayContent, shown: { text: string }): boolean {
+  return content.phase !== "hidden"
+    && (content.phase === "error" || content.text === "" || shown.text !== content.text);
+}
+
 // Reject stale events, including a delayed snapshot fetched during startup.
 export class OverlayReceiver {
   private epoch = -1;

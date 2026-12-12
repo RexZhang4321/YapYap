@@ -1,6 +1,6 @@
 {
   "identifier": "overlay",
-  "description": "Read-only status overlay: event subscription only; no shortcuts or window controls",
+  "description": "Read-only status overlay: event subscription only; no shortcuts or window controls (its bounded fit_overlay size request is gated in lib.rs)",
   "windows": ["overlay"],
   "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
 }

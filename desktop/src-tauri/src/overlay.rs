@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
-use tauri::{Emitter, Manager, PhysicalPosition, WebviewWindow};
+use tauri::{Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, WebviewWindow};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -28,6 +28,13 @@ pub enum Preview {
 const MAX_OVERLAY_TEXT: usize = 2048; // Same UTF-16 budget as the frontend.
 const MAX_OVERLAY_NOTICE: usize = 512;
 const MAX_OVERLAY_KEY: usize = 64;
+
+// Base overlay size in logical pixels, matching tauri.conf.json. The overlay
+// may grow to fit a long message, up to these fractions of the work area.
+const BASE_WIDTH: f64 = 440.0;
+const BASE_HEIGHT: f64 = 148.0;
+const MAX_WIDTH_FRACTION: f64 = 0.6;
+const MAX_HEIGHT_FRACTION: f64 = 0.4;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -98,20 +105,92 @@ mod native;
 #[path = "overlay/unsupported.rs"]
 mod native;
 
+// Bottom-center the overlay in the monitor's work area.
+fn place(
+    window: &WebviewWindow,
+    monitor: &tauri::window::Monitor,
+    size: PhysicalSize<u32>,
+) -> tauri::Result<()> {
+    let area = monitor.work_area();
+    let margin = (24.0 * monitor.scale_factor()).round() as i32;
+    window.set_position(PhysicalPosition::new(
+        area.position.x + (area.size.width as i32 - size.width as i32).max(0) / 2,
+        area.position.y + (area.size.height as i32 - size.height as i32 - margin).max(0),
+    ))
+}
+
 fn position(window: &WebviewWindow) -> tauri::Result<()> {
     // Choose the foreground application's monitor, including its work area and
     // DPI. Fall back to the primary monitor when no foreground rect is available.
     let monitor = native::foreground_monitor(window)?;
     if let Some(monitor) = monitor.or(window.primary_monitor()?) {
-        let area = monitor.work_area();
-        let size = window.outer_size()?;
-        let margin = (24.0 * monitor.scale_factor()).round() as i32;
-        window.set_position(PhysicalPosition::new(
-            area.position.x + (area.size.width as i32 - size.width as i32).max(0) / 2,
-            area.position.y + (area.size.height as i32 - size.height as i32 - margin).max(0),
-        ))?;
+        place(window, &monitor, window.outer_size()?)?;
     }
     Ok(())
+}
+
+// Clamp a requested size (logical px) between the base size and a fraction of
+// the work area (physical px). Never shrinks below the base size, even on a
+// work area too small to hold the cap.
+fn fitted(width: f64, height: f64, area: PhysicalSize<u32>, scale: f64) -> PhysicalSize<u32> {
+    let clamp = |requested: f64, base: f64, available: u32, fraction: f64| {
+        let base = base * scale;
+        let limit = (available as f64 * fraction).floor().max(base);
+        (requested * scale).ceil().clamp(base, limit) as u32
+    };
+    PhysicalSize::new(
+        clamp(width, BASE_WIDTH, area.width, MAX_WIDTH_FRACTION),
+        clamp(height, BASE_HEIGHT, area.height, MAX_HEIGHT_FRACTION),
+    )
+}
+
+fn resize(app: &tauri::AppHandle, width: f64, height: f64) -> Result<(), &'static str> {
+    let state = app.state::<OverlayState>();
+    let current = state.0.lock().map_err(|_| "overlay_unavailable")?;
+    // A hidden overlay keeps its base size for the next show.
+    if current.phase == Phase::Hidden {
+        return Ok(());
+    }
+    let window = app
+        .get_webview_window("overlay")
+        .ok_or("overlay_unavailable")?;
+    let fit = || -> tauri::Result<()> {
+        let Some(monitor) = window.current_monitor()?.or(window.primary_monitor()?) else {
+            return Ok(());
+        };
+        let size = fitted(
+            width,
+            height,
+            monitor.work_area().size,
+            window.scale_factor()?,
+        );
+        if window.inner_size()? != size {
+            window.set_size(size)?;
+            place(&window, &monitor, size)?;
+        }
+        Ok(())
+    };
+    fit().map_err(|_| "overlay_unavailable")
+}
+
+/// The overlay WebView asks for the size its content needs; the native side
+/// bounds it, so the overlay cannot cover more than part of the screen.
+#[tauri::command]
+pub async fn fit_overlay(
+    app: tauri::AppHandle,
+    width: f64,
+    height: f64,
+) -> Result<(), &'static str> {
+    if !width.is_finite() || !height.is_finite() {
+        return Err("overlay_payload_invalid");
+    }
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        let _ = send.send(resize(&handle, width, height));
+    })
+    .map_err(|_| "overlay_unavailable")?;
+    receive.await.map_err(|_| "overlay_unavailable")?
 }
 
 fn apply(app: &tauri::AppHandle, snapshot: Snapshot) -> Result<(), &'static str> {
@@ -146,7 +225,9 @@ fn apply(app: &tauri::AppHandle, snapshot: Snapshot) -> Result<(), &'static str>
 }
 
 pub fn hide(window: &WebviewWindow) -> tauri::Result<()> {
-    native::hide(window)
+    native::hide(window)?;
+    // Return to the base size so the next show is positioned for it.
+    window.set_size(LogicalSize::new(BASE_WIDTH, BASE_HEIGHT))
 }
 
 #[tauri::command]
@@ -220,6 +301,32 @@ mod tests {
         snapshot.notice.clear();
         snapshot.phase = Phase::Hidden;
         assert!(snapshot.validate().is_err());
+    }
+
+    #[test]
+    fn fitted_size_stays_between_base_and_work_area_fraction() {
+        let area = PhysicalSize::new(1920, 1040);
+        assert_eq!(fitted(0.0, 0.0, area, 1.0), PhysicalSize::new(440, 148));
+        assert_eq!(fitted(700.5, 200.0, area, 1.0), PhysicalSize::new(701, 200));
+        assert_eq!(
+            fitted(5000.0, 5000.0, area, 1.0),
+            PhysicalSize::new(1152, 416)
+        );
+        // Requests are logical; limits are physical.
+        let hidpi = PhysicalSize::new(3840, 2160);
+        assert_eq!(
+            fitted(600.0, 148.0, hidpi, 2.0),
+            PhysicalSize::new(1200, 296)
+        );
+        assert_eq!(
+            fitted(5000.0, 5000.0, hidpi, 2.0),
+            PhysicalSize::new(2304, 864)
+        );
+        // A tiny work area never shrinks the overlay below its base size.
+        assert_eq!(
+            fitted(5000.0, 5000.0, PhysicalSize::new(500, 200), 1.0),
+            PhysicalSize::new(440, 148)
+        );
     }
 
     #[test]
