@@ -17,6 +17,11 @@ pub struct InsertionResult {
     message: String,
 }
 
+/// No focus signal on this platform, so no connection is kept ready.
+pub(crate) async fn text_input_focused(_app: &tauri::AppHandle) -> bool {
+    false
+}
+
 #[tauri::command]
 pub fn capture_target(state: State<'_, InsertionState>) -> Result<String, String> {
     let _ = state;

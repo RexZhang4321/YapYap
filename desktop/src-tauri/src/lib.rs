@@ -135,6 +135,7 @@ pub fn run() {
                 })
                 .build(app)?;
             updater::start_background_checks(app.handle());
+            streaming::watch_text_focus(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {

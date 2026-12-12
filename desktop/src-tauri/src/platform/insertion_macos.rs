@@ -262,6 +262,55 @@ async fn wake_destination(app: &AppHandle) {
         tokio::time::sleep(WAKE_INTERVAL).await;
     }
 }
+/// Cheap hint that the user is probably about to type, used only to decide
+/// whether to keep a live connection ready. True when the frontmost app's
+/// focused element exposes a text selection, the same signal paste relies on.
+/// A Chromium or Electron app whose tree is not built yet counts as possible
+/// text input; it is not woken for this. Never reads text or titles.
+pub(crate) async fn text_input_focused(app: &AppHandle) -> bool {
+    let Ok((pid, chromium)) = on_main(app, |_| {
+        let application = frontmost()?;
+        let pid: i32 = unsafe { msg_send![application, processIdentifier] };
+        Ok((pid, chromium_pid(pid, application)))
+    })
+    .await
+    else {
+        return false;
+    };
+    if pid == std::process::id() as i32 || !unsafe { AXIsProcessTrusted() } {
+        return false;
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let Ok(app) = app_element(pid) else {
+            return false;
+        };
+        unsafe {
+            AXUIElementSetMessagingTimeout(app.raw(), 0.1);
+        }
+        match copy_attribute(&app, "AXFocusedUIElement") {
+            Ok(focus) => copy_attribute(&focus, "AXSelectedTextRange").is_ok(),
+            Err(_) => chromium,
+        }
+    })
+    .await
+    .unwrap_or(false)
+}
+// The bundle check reads the filesystem, so remember it for the frontmost pid.
+fn chromium_pid(pid: i32, application: *mut AnyObject) -> bool {
+    static LAST: Mutex<Option<(i32, bool)>> = Mutex::new(None);
+    let Ok(mut last) = LAST.lock() else {
+        return chromium_app(application);
+    };
+    match *last {
+        Some((cached, chromium)) if cached == pid => chromium,
+        _ => {
+            let chromium = chromium_app(application);
+            *last = Some((pid, chromium));
+            chromium
+        }
+    }
+}
+
 struct NativeDestination;
 impl DestinationAdapter for NativeDestination {
     type Target = Target;

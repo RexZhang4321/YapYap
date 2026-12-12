@@ -135,6 +135,7 @@ pub fn start_live_stream(
         done: Notify::new(),
     });
     *active = Some(worker.clone());
+    ACTIVE.fetch_add(1, Ordering::AcqRel);
     tauri::async_runtime::spawn(async move {
         let id = worker.id.clone();
         let emit = |event: LiveEvent| {
@@ -164,6 +165,7 @@ pub fn start_live_stream(
         worker.finished.store(true, Ordering::Release);
         worker.done.notify_waiters();
         // Ready the next dictation's connection once this one is done.
+        ACTIVE.fetch_sub(1, Ordering::AcqRel);
         prewarm();
     });
     Ok(())
@@ -477,6 +479,47 @@ static WARMING: AtomicBool = AtomicBool::new(false);
 /// Bumped when the key changes, so a socket opened with an old key is discarded.
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 static FAILURES: AtomicU64 = AtomicU64::new(0);
+/// A text input has had focus recently (see `watch_text_focus`).
+static FOCUSED: AtomicBool = AtomicBool::new(false);
+/// Dictations in progress; the next connection is opened only after they end.
+static ACTIVE: AtomicU64 = AtomicU64::new(0);
+
+const FOCUS_POLL: Duration = Duration::from_millis(750);
+/// How long a connection stays ready after text input loses focus.
+const FOCUS_GRACE: Duration = Duration::from_secs(30);
+
+fn keep_ready(focused_now: bool, last_focused: Option<Instant>, now: Instant) -> bool {
+    focused_now || last_focused.is_some_and(|at| now.saturating_duration_since(at) < FOCUS_GRACE)
+}
+
+/// Keeps a connection ready only while a text input is focused, and for
+/// `FOCUS_GRACE` after focus leaves it. Polls a cheap platform focus hint only
+/// while live transcription is wanted.
+pub(crate) fn watch_text_focus(app: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let mut last_focused: Option<Instant> = None;
+        loop {
+            tokio::time::sleep(FOCUS_POLL).await;
+            if !WANTED.load(Ordering::Acquire) {
+                last_focused = None;
+                FOCUSED.store(false, Ordering::Release);
+                continue;
+            }
+            let focused = crate::platform::insertion::text_input_focused(&app).await;
+            let now = Instant::now();
+            if focused {
+                last_focused = Some(now);
+            }
+            let ready = keep_ready(focused, last_focused, now);
+            FOCUSED.store(ready, Ordering::Release);
+            if ready {
+                prewarm();
+            } else {
+                discard_warm();
+            }
+        }
+    });
+}
 
 fn fresh(alive: SystemTime, now: SystemTime) -> bool {
     now.duration_since(alive).is_ok_and(|age| age <= WARM_STALE)
@@ -527,7 +570,12 @@ fn retryable(code: &str) -> bool {
 /// Opens and configures a connection in the background, unless one is ready,
 /// one is being opened, or live transcription is not wanted.
 fn prewarm() {
-    if !WANTED.load(Ordering::Acquire) || warm_available() || WARMING.swap(true, Ordering::AcqRel) {
+    if !WANTED.load(Ordering::Acquire)
+        || !FOCUSED.load(Ordering::Acquire)
+        || ACTIVE.load(Ordering::Acquire) > 0
+        || warm_available()
+        || WARMING.swap(true, Ordering::AcqRel)
+    {
         return;
     }
     let epoch = EPOCH.load(Ordering::Acquire);
@@ -854,6 +902,15 @@ mod tests {
             .await,
             Kept::Dropped
         );
+    }
+
+    #[test]
+    fn connection_stays_ready_only_during_and_shortly_after_text_focus() {
+        let now = Instant::now() + Duration::from_secs(120);
+        assert!(keep_ready(true, None, now));
+        assert!(!keep_ready(false, None, now));
+        assert!(keep_ready(false, Some(now - Duration::from_secs(10)), now));
+        assert!(!keep_ready(false, Some(now - FOCUS_GRACE), now));
     }
 
     #[test]

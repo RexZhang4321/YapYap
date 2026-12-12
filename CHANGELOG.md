@@ -8,7 +8,7 @@ All notable changes to YapYap are recorded here. The format follows [Keep a Chan
 
 - The overlay is now see-through, so you can still read what is underneath it.
 - The overlay grows wider (up to 60% of the screen, then taller up to 40%) to show a long error message in full. Live words keep the usual size.
-- Live words appear sooner after you press the shortcut. YapYap keeps one OpenAI live connection ready in the background while a key is saved and live transcription is on. No audio is sent until you dictate.
+- Live words appear sooner after you press the shortcut. While a text field is focused (and for 30 seconds after it loses focus), YapYap keeps one OpenAI live connection ready, as long as a key is saved and live transcription is on. No audio is sent until you dictate.
 - The live latency line in Settings now shows where startup time goes: microphone, connection, first audio and first words, measured from the shortcut.
 
 ### Fixed
