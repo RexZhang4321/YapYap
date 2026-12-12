@@ -4,6 +4,11 @@ All notable changes to YapYap are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Changed
+
+- The overlay is now see-through, so you can still read what is underneath it.
+- The overlay grows wider (up to 60% of the screen, then taller up to 40%) to show a long error message in full. Live words keep the usual size.
+
 ### Fixed
 
 - Moving the mouse while dictating no longer stops YapYap from inserting text. It still refuses when the focused app, text field or text cursor changes.
