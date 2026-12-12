@@ -9,8 +9,8 @@
 Hold your shortcut → speak → see words almost immediately → release → get an accurate, cleaned-up version at the cursor.
 
 ![Version](https://img.shields.io/badge/version-0.1.0-blue)
-![Windows](https://img.shields.io/badge/Windows-installer%20available-0078D4?logo=windows&logoColor=white)
-![macOS](https://img.shields.io/badge/macOS-build%20from%20source-lightgrey?logo=apple&logoColor=white)
+![Windows](https://img.shields.io/badge/Windows-signed%20installer-0078D4?logo=windows&logoColor=white)
+![macOS](https://img.shields.io/badge/macOS-notarized%20app-000000?logo=apple&logoColor=white)
 ![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri&logoColor=white)
 ![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)
 ![Rust](https://img.shields.io/badge/Rust-native-000000?logo=rust&logoColor=white)
@@ -26,6 +26,7 @@ Hold your shortcut → speak → see words almost immediately → release → ge
 - **Feels instant, ends up accurate.** Live words show up in a floating overlay while you speak. When you release, the full recording is transcribed again for the final text.
 - **Cleanup keeps your meaning.** An optional light pass removes filler words and fixes punctuation. Numbers, identifiers, URLs and filenames are left as you said them.
 - **Your dictation isn't lost.** Audio and transcripts stay in memory. If a stage fails, you can retry, copy the original transcript, or paste again into a new target.
+- **Keeps itself up to date.** YapYap checks for a new version when it opens and updates itself silently, never in the middle of a dictation. Every update is signature-checked before it installs.
 - **Safe insertion.** YapYap checks the destination before it pastes and refuses if the app, caret or window changed. Your clipboard is restored afterward, and a newer copy is never overwritten.
 
 ## How it works
@@ -47,15 +48,13 @@ Each phase can be turned off on its own under **Processing phases** in the app.
 
 | Platform | Support |
 | --- | --- |
-| **Windows 11** (x64) | Installer on the [Releases](https://github.com/RexZhang4321/YapYap/releases) page. Windows 10 and ARM64 are untested. |
-| **macOS** (Apple Silicon) | Works; [build from source](#macos-1) for now |
+| **Windows 11** (x64) | Signed installer on the [Releases](https://github.com/RexZhang4321/YapYap/releases/latest) page. Windows 10 and ARM64 are untested. |
+| **macOS** (Apple Silicon and Intel) | Signed, notarized universal app on the [Releases](https://github.com/RexZhang4321/YapYap/releases/latest) page |
 | **Linux** | Not supported |
 
 ### Known limitations
 
-- **The Windows installer is not code-signed yet.** SmartScreen may warn you the first time you run it. Choose **More info → Run anyway** if you trust the download.
-- **There is no downloadable macOS build yet.** It needs Developer ID signing and notarization first.
-- **No automatic updates.** To upgrade, download and run the newer installer.
+- **SmartScreen may still warn on Windows.** The installer is signed, but a new publisher has to build reputation first. If Windows warns you, choose **More info → Run anyway**.
 - **Pending audio is lost if the app quits or crashes.** YapYap keeps recordings in memory only, by design.
 - **Needs an internet connection and an OpenAI API key.** There is no offline mode.
 - **Windows can't paste into apps running as administrator.** Use **Copy** in YapYap and paste by hand.
@@ -75,7 +74,13 @@ The [user guide](docs/USER_GUIDE.md) covers dictating, cancelling and recovering
 
 ### macOS
 
-No downloadable build has been published yet. To build and install locally, see [Develop → macOS](#macos-1).
+1. Download `YapYap_<version>_universal.dmg` from the [latest release](https://github.com/RexZhang4321/YapYap/releases/latest), open it and drag **YapYap** to **Applications**. It runs on Apple Silicon and Intel Macs, and it's signed and notarized by Apple.
+2. Open **Settings**, save your [OpenAI API key](https://platform.openai.com/api-keys), and choose a shortcut. Allow **Microphone** access when asked, and turn on YapYap under **System Settings → Privacy & Security → Accessibility** so it can paste at your cursor.
+3. Closing the window keeps YapYap running in the menu bar. Choose **Quit** from the menu bar icon to exit.
+
+### Updates
+
+YapYap updates itself. Each time it opens, it checks for a new version and, if there is one, installs it silently and reopens. This takes a few seconds, and you can see the progress in the window. You can also choose **Check for updates…** from the tray or menu bar icon at any time. Updates come from this repository's [Releases](https://github.com/RexZhang4321/YapYap/releases) page and are signature-checked before they install.
 
 ## Cost
 
@@ -99,7 +104,7 @@ npm install
 npm run tauri -- dev
 ```
 
-To build a local unsigned installer, run `npm.cmd run release:windows`. The output goes to `desktop/src-tauri/target/release/bundle/nsis/`. See the [Windows release guide](desktop/RELEASE.md) for signing and release acceptance.
+To build a local unsigned installer, run `npm.cmd run release:windows`. The output goes to `desktop/src-tauri/target/release/bundle/nsis/`. Public releases are built, signed and notarized by GitHub Actions when a `v*` tag is pushed; see the [release guide](desktop/RELEASE.md).
 
 ### macOS
 
