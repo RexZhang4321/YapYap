@@ -14,6 +14,8 @@ export function ProcessingTimes() {
         <View as="dd" id="timing-preparation" />
         <dt>Transcription request</dt>
         <View as="dd" id="timing-transcription" />
+        <dt>Automatic decision</dt>
+        <View as="dd" id="timing-decision" />
         <dt>Cleanup request</dt>
         <View as="dd" id="timing-cleanup" />
         <dt>Destination check</dt>
@@ -23,9 +25,11 @@ export function ProcessingTimes() {
         <View as="dt" id="timing-total-label" className="timing-total" />
         <View as="dd" id="timing-total" className="timing-total" />
       </dl>
+      <View as="p" id="timing-auto-summary" className="hint" />
       <p className="hint">
-        Request times include upload and response handling. Timings stay in
-        memory for the current dictation.
+        Request times include upload and response handling. Per-dictation timings
+        stay in memory; the automatic-decision tally keeps only counts and
+        durations on this device.
       </p>
     </View>
   );

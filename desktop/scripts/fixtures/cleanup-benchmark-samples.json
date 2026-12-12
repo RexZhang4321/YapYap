@@ -1,0 +1,14 @@
+[
+  "Send the report to Jane by Friday.",
+  "Yes",
+  "Can you push the meeting to three thirty tomorrow? I have a conflict with the design review.",
+  "um so I think we should uh move the launch to next week",
+  "Let's ship version 2.4 on Monday and keep the old build for rollback.",
+  "hey can you take a look at the pull request when you get a chance it fixes the overlay width issue and also the pointer warning",
+  "Thanks, that works for me.",
+  "I looked at the numbers. the latency is mostly the network round trip, not the model itself.",
+  "Please add Jordan to the invite, and um, book the bigger room.",
+  "Here is the summary of today's standup. Alex finished the updater. Sam is still blocked on signing. I'm picking up the transcription bug next and should have a fix by Thursday.",
+  "open the settings file and change the timeout from thirty seconds to sixty seconds then restart the app and check the logs again",
+  "今天下午三点开会，请大家准时参加。"
+]

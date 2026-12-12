@@ -108,6 +108,17 @@ export function ProcessingOptions() {
           </span>
         </span>
       </label>
+      <label className="check-row">
+        <View as="input" id="auto-decide-enabled" type="checkbox" />
+        <span>
+          {"Decide automatically"}
+          <span className="hint">
+            {
+              "Skip cleanup when the words already look tidy, and use completed live words instead of re-uploading the audio. Decided on this device."
+            }
+          </span>
+        </span>
+      </label>
     </section>
   );
 }

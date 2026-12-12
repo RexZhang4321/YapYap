@@ -71,6 +71,8 @@ export interface SessionSnapshot {
     startup?: LiveStartup;
   };
   timings: { label: string; values: Record<string, string> } | null;
+  // Local running tally of automatic decisions; durations and counts only.
+  autoSummary: string;
 }
 
 export function applyPatch(
@@ -193,6 +195,7 @@ export function projectConfiguration(snapshot: SessionSnapshot): ControlPatch {
     "cleanup-enabled": { checked: snapshot.preferences.cleanup },
     "main-cleanup-enabled": { checked: snapshot.preferences.cleanup },
     "full-audio-enabled": { checked: snapshot.preferences.fullAudio },
+    "auto-decide-enabled": { checked: snapshot.preferences.autoDecide },
     "live-enabled": {
       checked: snapshot.preferences.live || !snapshot.preferences.fullAudio,
     },
@@ -208,6 +211,7 @@ export function projectTimings(snapshot: SessionSnapshot): ControlPatch {
   if (!snapshot.timings) return { "processing-timings": { hidden: true } };
   const patch: ControlPatch = {
     "processing-timings": { hidden: false },
+    "timing-auto-summary": { text: snapshot.autoSummary },
     "timing-total-label": { text: `${snapshot.timings.label} total` },
   };
   for (const stage of Object.keys(snapshot.timings.values)) {
@@ -503,6 +507,7 @@ function projectControls(snapshot: SessionSnapshot): ControlPatch {
     "cleanup-enabled": { disabled: locked },
     "main-cleanup-enabled": { disabled: locked },
     "full-audio-enabled": { disabled: locked },
+    "auto-decide-enabled": { disabled: locked },
     "apply-shortcut": {
       disabled:
         locked ||

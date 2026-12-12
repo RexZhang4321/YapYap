@@ -1,4 +1,4 @@
-export const processingStages = ["preparation", "transcription", "cleanup", "destination", "insertion"] as const;
+export const processingStages = ["preparation", "transcription", "decision", "cleanup", "destination", "insertion"] as const;
 export type ProcessingStage = typeof processingStages[number];
 type Outcome = "completed" | "failed" | "stopped";
 type Status = "waiting" | "running" | "skipped" | Outcome;
@@ -34,6 +34,12 @@ export class ProcessingTimings {
     }
     this.total.status = outcome;
     this.total.ended = this.now();
+  }
+  // Completed duration in ms, or null when the stage did not complete.
+  duration(stage: ProcessingStage | "total"): number | null {
+    const metric = stage === "total" ? this.total : this.stages[stage];
+    if (metric.status !== "completed" || metric.started === null || metric.ended === null) return null;
+    return Math.max(0, metric.ended - metric.started);
   }
   display(stage: ProcessingStage | "total"): string {
     const metric = stage === "total" ? this.total : this.stages[stage];
