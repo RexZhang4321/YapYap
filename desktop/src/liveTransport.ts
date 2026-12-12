@@ -12,4 +12,5 @@ export const nativeStreamingSTT: StreamingSTT = {
   },
   async finish(streamId) { await invoke("finish_live_stream", { streamId }); },
   async cancel(streamId) { await invoke("cancel_live_stream", { streamId }); },
+  async prewarm(enabled) { await invoke("prewarm_live_stream", { enabled }); },
 };

@@ -64,6 +64,7 @@ pub fn run() {
         streaming::append_live_audio,
         streaming::finish_live_stream,
         streaming::cancel_live_stream,
+        streaming::prewarm_live_stream,
         audio_capture::start_native_capture,
         audio_capture::stop_native_capture,
         audio_capture::native_capture_wav,

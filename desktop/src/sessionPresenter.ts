@@ -8,6 +8,7 @@ import {
 import { selectProvisionalText } from "./provisionalRecovery.ts";
 import type { InsertionResult, SessionState } from "./transcriptionSession.ts";
 import { transcriptionError } from "./transcription.ts";
+import { startupSummary, type LiveStartup } from "./liveTranscription.ts";
 import type { ControlId, ControlState } from "./ui/store.ts";
 import {
   credentialHint,
@@ -67,6 +68,7 @@ export interface SessionSnapshot {
     error: string | null;
     hasGap: boolean;
     firstVisibleMs: number | null;
+    startup?: LiveStartup;
   };
   timings: { label: string; values: Record<string, string> } | null;
 }
@@ -235,9 +237,11 @@ function projectLive(snapshot: SessionSnapshot): ControlPatch {
     "live-transcript": { value: snapshot.live.text },
     "live-latency": {
       text:
-        snapshot.live.firstVisibleMs === null
-          ? "First visible text: waiting"
-          : `First visible text: ${Math.round(snapshot.live.firstVisibleMs)} ms after capture started`,
+        snapshot.live.startup && Object.values(snapshot.live.startup).some((value) => value !== null)
+          ? startupSummary(snapshot.live.startup)
+          : snapshot.live.firstVisibleMs === null
+            ? "First visible text: waiting"
+            : `First visible text: ${Math.round(snapshot.live.firstVisibleMs)} ms after capture started`,
     },
     "live-status": {
       text:

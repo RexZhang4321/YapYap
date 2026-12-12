@@ -6,6 +6,18 @@ export interface LiveEvent {
   itemId?: string;
   text?: string;
   code?: string;
+  /** On "ready": whether a pre-warmed connection was used, and its setup time. */
+  warm?: boolean;
+  setupMs?: number;
+}
+
+/** Milliseconds after the hotkey went down. Local only; never sent anywhere. */
+export interface LiveStartup {
+  microphoneMs: number | null;
+  connectionMs: number | null;
+  warm: boolean | null;
+  firstAudioMs: number | null;
+  firstWordsMs: number | null;
 }
 
 export interface StreamingSTT {
@@ -13,6 +25,8 @@ export interface StreamingSTT {
   append(streamId: string, audio: Uint8Array): Promise<void>;
   finish(streamId: string): Promise<void>;
   cancel(streamId: string): Promise<void>;
+  /** Keep a configured connection ready for the next dictation (or stop). */
+  prewarm?(enabled: boolean): Promise<void>;
 }
 
 // Area averaging carries fractional source samples across worklet boundaries.
@@ -86,6 +100,16 @@ export function liveErrorMessage(error: unknown): string {
   return credentialErrorMessage(error) ?? "Live transcription could not continue.";
 }
 
+const emptyStartup = (): LiveStartup =>
+  ({ microphoneMs: null, connectionMs: null, warm: null, firstAudioMs: null, firstWordsMs: null });
+
+export function startupSummary(startup: LiveStartup): string {
+  const ms = (value: number | null) => value === null ? "…" : `${Math.round(value)} ms`;
+  const connection = startup.connectionMs === null ? "…"
+    : `${ms(startup.connectionMs)}${startup.warm === true ? " (pre-warmed)" : startup.warm === false ? " (new connection)" : ""}`;
+  return `First words ${ms(startup.firstWordsMs)} after the hotkey · microphone ${ms(startup.microphoneMs)} · connection ${connection} · first audio chunk ${ms(startup.firstAudioMs)}`;
+}
+
 export class LiveTranscription {
   state: LiveState = "idle";
   text = "";
@@ -93,6 +117,8 @@ export class LiveTranscription {
   errorCode: string | null = null;
   firstVisibleMs: number | null = null;
   hasGap = false;
+  startup: LiveStartup = emptyStartup();
+  private beganAt: number | null = null;
   private generation = 0;
   private streamId = "";
   private captureStartedAt: number | null = null;
@@ -117,9 +143,17 @@ export class LiveTranscription {
   begin(): void {
     this.cancel();
     this.text = ""; this.prefix = ""; this.firstVisibleMs = null; this.captureStartedAt = null; this.hasGap = false;
+    this.beganAt = this.now(); this.startup = emptyStartup();
     this.connect();
   }
-  captureStarted(): void { if (this.captureStartedAt === null) this.captureStartedAt = this.now(); }
+  captureStarted(): void {
+    if (this.captureStartedAt !== null) return;
+    this.captureStartedAt = this.now();
+    this.startup.microphoneMs = this.since();
+  }
+  private since(): number | null {
+    return this.beganAt === null ? null : Math.max(0, this.now() - this.beganAt);
+  }
 
   reconnect(): void {
     if (this.state !== "failed") return;
@@ -190,6 +224,7 @@ export class LiveTranscription {
       while (generation === this.generation && this.queue.length && this.state !== "failed") {
         const bytes = this.queue.shift()!; this.queuedBytes -= bytes.length;
         await this.provider.append(id, bytes);
+        if (this.startup.firstAudioMs === null && generation === this.generation) this.startup.firstAudioMs = this.since();
       }
     })().catch((error: unknown) => this.fail(error, generation)).finally(() => {
       if (generation === this.generation) this.draining = null;
@@ -229,6 +264,7 @@ export class LiveTranscription {
     this.generation += 1; this.accepting = false; this.queue = []; this.queuedBytes = 0;
     this.resampler = null; this.preSliced = false; this.draining = null; this.items.clear(); this.prefix = "";
     this.text = ""; this.error = null; this.errorCode = null; this.firstVisibleMs = null; this.hasGap = false;
+    this.beganAt = null; this.startup = emptyStartup();
     this.state = "discarded"; this.streamId = "";
     if (id) this.stopNative(id);
     this.changed();
@@ -255,7 +291,13 @@ export class LiveTranscription {
   private receive(event: LiveEvent, generation: number): void {
     if (generation !== this.generation || event.streamId !== this.streamId) return;
     if (event.kind === "error") { this.fail(event.code, generation); return; }
-    if (event.kind === "ready") { if (this.state === "connecting") this.state = "listening"; }
+    if (event.kind === "ready") {
+      if (this.state === "connecting") this.state = "listening";
+      if (this.startup.connectionMs === null) {
+        this.startup.connectionMs = this.since();
+        this.startup.warm = typeof event.warm === "boolean" ? event.warm : null;
+      }
+    }
     else if (event.kind === "closed") { this.state = "completed"; this.complete(); }
     else if (event.itemId && typeof event.text === "string") {
       const item = this.items.get(event.itemId) ?? { text: "", completed: false };
@@ -272,6 +314,7 @@ export class LiveTranscription {
       }
       if (this.firstVisibleMs === null && current.trim() && this.captureStartedAt !== null) {
         this.firstVisibleMs = Math.max(0, this.now() - this.captureStartedAt);
+        this.startup.firstWordsMs = this.since();
       }
     }
     this.changed();
