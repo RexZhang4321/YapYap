@@ -4,16 +4,7 @@ All notable changes to YapYap are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
-### Added
-
-- Automatic updates. When YapYap opens it checks for a new version, shows progress, installs it silently and reopens. **Check for updates…** in the tray downloads in the background and offers **Restart to update**. Updates never interrupt a dictation, and each one's signature is verified first.
-
-### Changed
-
-- Insertion, copy, and clipboard recovery report stable results. The guidance is unchanged, except that a failed accessibility lookup or clipboard format no longer includes the raw status code or format number.
-- Windows records with the system microphone (WASAPI), the same native path macOS already uses. Allow microphone access for desktop apps. The recording stays in memory; playback and Download WAV are unchanged.
-
-## [0.1.0] — unreleased
+## [0.1.0] — 2026-12-12
 
 First public release.
 
@@ -26,8 +17,9 @@ First public release.
 - Recovery when something fails: retry transcription, copy the original transcript, play back or download the recording, or paste again into a new target.
 - Processing phases (full audio transcription and cleanup) that you can turn on and off separately.
 - The OpenAI API key is kept in Windows Credential Manager or the macOS Keychain and read only by native code.
-- Windows x64 per-user installer.
-- macOS (Apple Silicon) support when built from source.
+- Windows x64 per-user installer, code-signed.
+- macOS universal app (Apple Silicon and Intel), signed and notarized.
+- Automatic updates. When YapYap opens it checks for a new version, shows progress, installs it silently and reopens. **Check for updates…** in the tray or menu bar downloads in the background and offers **Restart to update**. Updates never interrupt a dictation, and each one's signature is verified first.
 
 ### Security
 
