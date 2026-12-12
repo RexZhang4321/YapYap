@@ -18,6 +18,8 @@ mod overlay;
 mod platform;
 mod streaming;
 mod transcription;
+#[cfg(desktop)]
+mod updater;
 
 fn show_main_window(app: &tauri::AppHandle) -> tauri::Result<()> {
     if let Some(window) = app.get_webview_window("main") {
@@ -79,6 +81,12 @@ pub fn run() {
     #[cfg(not(target_os = "macos"))]
     let builder = builder.plugin(tauri_plugin_global_shortcut::Builder::new().build());
 
+    // Used from Rust only; no capability grants these plugins to a WebView.
+    #[cfg(desktop)]
+    let builder = builder
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_dialog::init());
+
     builder
         .manage(insertion::InsertionState::default())
         .manage(streaming::LiveState::default())
@@ -97,8 +105,16 @@ pub fn run() {
                 window.set_ignore_cursor_events(true)?;
             }
             let show = MenuItem::with_id(app, "show", "Open YapYap", true, None::<&str>)?;
+            let updates = MenuItem::with_id(
+                app,
+                updater::MENU_ID,
+                updater::CHECK_LABEL,
+                true,
+                None::<&str>,
+            )?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show, &quit])?;
+            let menu = Menu::with_items(app, &[&show, &updates, &quit])?;
+            app.manage(updater::UpdaterState::new(updates.clone()));
 
             TrayIconBuilder::new()
                 .icon(app.default_window_icon().unwrap().clone())
@@ -108,13 +124,20 @@ pub fn run() {
                     "show" => {
                         let _ = show_main_window(app);
                     }
+                    updater::MENU_ID => updater::on_menu_click(app),
                     "quit" => app.exit(0),
                     _ => {}
                 })
                 .build(app)?;
+            updater::start_background_checks(app.handle());
             Ok(())
         })
         .on_window_event(|window, event| {
+            if let WindowEvent::Focused(true) = event {
+                if window.label() == "main" {
+                    updater::on_main_window_focused(window.app_handle());
+                }
+            }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 if window.label() == "overlay" {

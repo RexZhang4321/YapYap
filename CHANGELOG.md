@@ -4,6 +4,10 @@ All notable changes to YapYap are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- Automatic updates. YapYap checks GitHub Releases after launch and twice a day, and the tray menu has **Check for updates…**. It asks before installing, only while its own window is focused, and verifies each update's signature first.
+
 ### Changed
 
 - Insertion, copy, and clipboard recovery report stable results. The guidance is unchanged, except that a failed accessibility lookup or clipboard format no longer includes the raw status code or format number.
