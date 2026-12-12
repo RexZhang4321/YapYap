@@ -4,6 +4,10 @@ All notable changes to YapYap are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- "Decide automatically" processing option, on by default. YapYap skips the cleanup request when the transcript already has tidy punctuation and no spoken fillers, and uses the completed live words instead of re-uploading the recording, falling back to full audio if live words are incomplete. Decisions happen on your device. Processing time shows what was decided, along with a running estimate of the waiting it saved.
+
 ### Changed
 
 - The overlay is now see-through, so you can still read what is underneath it.

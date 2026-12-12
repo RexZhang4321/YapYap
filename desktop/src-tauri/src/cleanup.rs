@@ -495,7 +495,13 @@ mod tests {
         }))
         .unwrap();
         let response = crate::openai::request(
-            key, "POST", "/v1/responses", &body, Some("application/json"), cleanup_status, true,
+            key,
+            "POST",
+            "/v1/responses",
+            &body,
+            Some("application/json"),
+            cleanup_status,
+            true,
         )
         .map_err(sanitize_transport_error)?;
         let answer = parse_response(&response)?;
@@ -506,9 +512,10 @@ mod tests {
     #[ignore = "Real Responses requests using the saved key and synthetic text; incurs API cost"]
     fn cleanup_latency_benchmark() {
         // Prints only sample indexes, timings and verdicts; never the key.
-        let samples: Vec<String> =
-            serde_json::from_str(include_str!("../../scripts/fixtures/cleanup-benchmark-samples.json"))
-                .unwrap();
+        let samples: Vec<String> = serde_json::from_str(include_str!(
+            "../../scripts/fixtures/cleanup-benchmark-samples.json"
+        ))
+        .unwrap();
         let rounds: usize = std::env::var("YAPYAP_BENCH_ROUNDS")
             .ok()
             .and_then(|v| v.parse().ok())
