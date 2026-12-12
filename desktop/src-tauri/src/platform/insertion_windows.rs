@@ -11,13 +11,6 @@ pub const TEST_TEXT: &str = "YapYap dictation insertion probe";
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-struct Point {
-    x: i32,
-    y: i32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Rect {
     left: i32,
     top: i32,
@@ -68,7 +61,6 @@ unsafe extern "system" {
     fn GetForegroundWindow() -> isize;
     fn GetWindowThreadProcessId(hwnd: isize, process_id: *mut u32) -> u32;
     fn GetGUIThreadInfo(thread_id: u32, info: *mut GuiThreadInfo) -> i32;
-    fn GetCursorPos(point: *mut Point) -> i32;
     fn GetAsyncKeyState(key: i32) -> i16;
     fn SendInput(count: u32, input: *const Input, size: i32) -> u32;
     fn OpenClipboard(owner: isize) -> i32;
@@ -103,7 +95,6 @@ struct Target {
     window: isize,
     focus: isize,
     caret: Option<Rect>,
-    mouse: Point,
 }
 
 #[derive(Default)]
@@ -148,15 +139,10 @@ fn target() -> Result<Target, String> {
         if GetGUIThreadInfo(thread_id, &mut info) == 0 || info.focus == 0 {
             return Err(code::FOCUS_UNIDENTIFIABLE.into());
         }
-        let mut mouse = Point::default();
-        if GetCursorPos(&mut mouse) == 0 {
-            return Err(code::POINTER_UNREADABLE.into());
-        }
         Ok(Target {
             window,
             focus: info.focus,
             caret: (info.caret != 0).then_some(info.caret_rect),
-            mouse,
         })
     }
 }
@@ -418,12 +404,11 @@ fn paste() -> Result<(), String> {
     Ok(())
 }
 
+// The mouse pointer is deliberately not compared: moving it does not change
+// where Ctrl+V lands. A click that moves focus or the caret is caught below.
 fn same_target(original: Target, current: Target) -> Result<(), String> {
     if current.window != original.window || current.focus != original.focus {
         return Err(code::FOCUS_CHANGED.into());
-    }
-    if current.mouse != original.mouse {
-        return Err(code::POINTER_MOVED.into());
     }
     if current.caret != original.caret {
         return Err(code::CARET_MOVED.into());
@@ -716,7 +701,6 @@ mod tests {
         Target {
             window: 1,
             focus: 2,
-            mouse: Point { x: 5, y: 6 },
             caret: Some(Rect {
                 left: 10,
                 top: 20,
@@ -737,10 +721,6 @@ mod tests {
             },
             Target {
                 focus: 4,
-                ..original
-            },
-            Target {
-                mouse: Point { x: 7, y: 6 },
                 ..original
             },
             Target {

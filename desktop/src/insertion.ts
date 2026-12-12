@@ -28,7 +28,6 @@ const messages: Record<string, string> = {
     "Restore the previous clipboard before another dictation.",
   insertion_modifiers_held: "Modifier keys remained down; text was kept for Copy.",
   insertion_focus_changed: "Focused application or input changed; text was kept for Copy.",
-  insertion_pointer_moved: "Pointer moved; text was kept for Copy.",
   insertion_caret_moved: "Text cursor moved; text was kept for Copy.",
   insertion_clipboard_changed: "Clipboard changed; newer contents were preserved.",
   insertion_clipboard_backup_missing: "No clipboard backup is pending.",
@@ -36,7 +35,6 @@ const messages: Record<string, string> = {
   insertion_target_missing: "No captured target; text was kept for Copy.",
   insertion_target_captured: "Target captured. Release the shortcut to insert the test text.",
   insertion_clipboard_restored: "Previous clipboard restored.",
-  insertion_pointer_unreadable: "The pointer position could not be read.",
   insertion_clipboard_format_unreadable: "A clipboard format could not be read.",
   insertion_unavailable:
     "Automatic insertion and clipboard recovery are unavailable in this build. No paste or clipboard change was made.",

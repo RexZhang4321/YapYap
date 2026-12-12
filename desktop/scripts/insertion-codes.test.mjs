@@ -38,8 +38,8 @@ test("every Rust insertion code has one sentence and unknown codes stay hidden",
     assert.equal(isInsertionCode(`${code}+other`), false);
   }
   assert.equal(
-    insertionMessage("insertion_pointer_moved+insertion_restore_pending"),
-    "Pointer moved; text was kept for Copy. Clipboard restore is pending; use Restore previous clipboard.",
+    insertionMessage("insertion_caret_moved+insertion_restore_pending"),
+    "Text cursor moved; text was kept for Copy. Clipboard restore is pending; use Restore previous clipboard.",
   );
   assert.equal(
     insertionMessage("insertion_clipboard_changed+insertion_replace_explicitly"),

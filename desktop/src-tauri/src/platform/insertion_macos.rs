@@ -28,12 +28,6 @@ const WAKE_INTERVAL: Duration = Duration::from_millis(100);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
-struct Point {
-    x: f64,
-    y: f64,
-}
-#[repr(C)]
-#[derive(Clone, Copy, Default, Debug, PartialEq)]
 struct Range {
     location: isize,
     length: isize,
@@ -57,8 +51,6 @@ extern "C" {
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGPreflightPostEventAccess() -> bool;
-    fn CGEventCreate(source: CFTypeRef) -> CFTypeRef;
-    fn CGEventGetLocation(event: CFTypeRef) -> Point;
     fn CGEventSourceFlagsState(state: i32) -> u64;
     fn CGEventCreateKeyboardEvent(source: CFTypeRef, key: u16, down: bool) -> CFTypeRef;
     fn CGEventSetFlags(event: CFTypeRef, flags: u64);
@@ -108,7 +100,6 @@ struct Target {
     window: OwnedCf,
     focus: OwnedCf,
     selection: Range,
-    mouse: Point,
 }
 #[derive(Clone, Default, Debug, PartialEq)]
 struct ClipboardSnapshot(Vec<Vec<(String, Vec<u8>)>>);
@@ -308,17 +299,11 @@ fn target() -> Result<Target, String> {
     {
         return Err(code::SELECTION_UNAVAILABLE.into());
     }
-    let event = unsafe { OwnedCf::new(CGEventCreate(ptr::null()))? };
-    let mouse = unsafe { CGEventGetLocation(event.raw()) };
-    if !mouse.x.is_finite() || !mouse.y.is_finite() {
-        return Err(code::POINTER_UNREADABLE.into());
-    }
     Ok(Target {
         pid,
         window,
         focus,
         selection,
-        mouse,
     })
 }
 fn guard_matches(
@@ -326,14 +311,11 @@ fn guard_matches(
     input: bool,
     selection: Range,
     original_selection: Range,
-    mouse: Point,
-    original_mouse: Point,
 ) -> Result<(), String> {
+    // The mouse pointer is deliberately not compared: moving it does not change
+    // where Command+V lands. A click that moves focus or the caret is caught here.
     if !app || !input {
         return Err(code::FOCUS_CHANGED.into());
-    }
-    if mouse != original_mouse {
-        return Err(code::POINTER_MOVED.into());
     }
     if selection != original_selection {
         return Err(code::CARET_MOVED.into());
@@ -347,8 +329,6 @@ fn same_target(original: &Target) -> Result<(), String> {
         current.focus == original.focus,
         current.selection,
         original.selection,
-        current.mouse,
-        original.mouse,
     )
 }
 
@@ -939,11 +919,10 @@ mod tests {
             location: 3,
             length: 0,
         };
-        let point = Point { x: 1.0, y: 2.0 };
-        assert!(guard_matches(true, true, range, range, point, point).is_ok());
-        for (app, input, selection, mouse) in [
-            (false, true, range, point),
-            (true, false, range, point),
+        assert!(guard_matches(true, true, range, range).is_ok());
+        for (app, input, selection) in [
+            (false, true, range),
+            (true, false, range),
             (
                 true,
                 true,
@@ -951,12 +930,10 @@ mod tests {
                     location: 4,
                     ..range
                 },
-                point,
             ),
-            (true, true, Range { length: 1, ..range }, point),
-            (true, true, range, Point { x: 2.0, ..point }),
+            (true, true, Range { length: 1, ..range }),
         ] {
-            assert!(guard_matches(app, input, selection, range, mouse, point).is_err());
+            assert!(guard_matches(app, input, selection, range).is_err());
         }
     }
     #[test]
@@ -982,7 +959,6 @@ mod tests {
                     window: handle(),
                     focus: handle(),
                     selection: Range::default(),
-                    mouse: Point::default(),
                 },
                 paste_attempted: false,
             }),
