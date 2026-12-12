@@ -6,7 +6,7 @@ All notable changes to YapYap are recorded here. The format follows [Keep a Chan
 
 ### Added
 
-- Automatic updates. YapYap checks GitHub Releases after launch and twice a day, and the tray menu has **Check for updates…**. It asks before installing, only while its own window is focused, and verifies each update's signature first.
+- Automatic updates. When YapYap opens it checks for a new version, shows progress, installs it silently and reopens. **Check for updates…** in the tray downloads in the background and offers **Restart to update**. Updates never interrupt a dictation, and each one's signature is verified first.
 
 ### Changed
 

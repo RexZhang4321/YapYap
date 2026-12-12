@@ -50,6 +50,10 @@ button.danger-button { color: #a23d3a; border-color: #dcc5c3; }
 .dictation-alert p { margin: 0; font-size: 13px; }
 .recovery-confirm-content { padding: 0 22px 16px; }
 #recovery-copy-status:empty { display: none; }
+.update-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-bottom: 14px; padding: 10px 14px; background: var(--accent-soft); border: 1px solid #c0e2df; border-radius: 7px; font-size: 13px; }
+.update-bar p { flex: 1; margin: 0; }
+.update-bar progress { flex-basis: 100%; height: 6px; accent-color: var(--accent); }
+.update-bar button { flex-shrink: 0; }
 .setup-callout { display: flex; align-items: center; gap: 16px; margin-top: 16px; padding: 17px 18px; background: var(--accent-soft); border-radius: 7px; }
 .setup-callout h2 { font-size: 14px; }
 .setup-callout p { font-size: 13px; margin: 5px 0 0; }

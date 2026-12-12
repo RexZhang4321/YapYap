@@ -103,7 +103,14 @@ Installed copies update themselves from GitHub Releases. The first public releas
 
 ### How it works
 
-- **In the app:** release builds check `https://github.com/RexZhang4321/YapYap/releases/latest/download/latest.json` 20 seconds after launch and every 12 hours. The tray menu has **Check for updates…**. When a newer version exists, the tray item changes to **Install YapYap x.y.z…**, and YapYap asks in a dialog the next time its window has focus. It never opens a dialog over another app, because that could take the focus that dictation inserts into. Nothing installs until the user picks **Install and restart**. On Windows the NSIS installer runs in passive mode (progress bar, no questions) and reopens YapYap; on macOS the app bundle is replaced and YapYap restarts. Debug builds (`tauri dev`) never check.
+- **In the app** (see src-tauri/src/updater.rs; the policy knobs are constants at its top):
+  - **At launch**, release builds check with a 5 second timeout. If a newer version exists, the window shows "Updating YapYap to x.y.z…" with a progress bar, then the update installs silently and YapYap reopens on the new version. Offline or slow, launch carries on normally. There is no periodic polling.
+  - **Silent install:** Windows runs the NSIS installer in quiet mode (no wizard, no admin prompt, since YapYap installs per user); macOS replaces the app bundle.
+  - **Never mid-dictation:** a restart waits until no dictation is recording or finishing.
+  - **Tray "Check for updates…"** checks on demand. A found update downloads in the background, then a "YapYap x.y.z is ready · Restart to update" bar appears in the window and the tray item becomes **Restart to update**. "Up to date" and errors appear in a dialog.
+  - A downloaded update that wasn't applied installs when YapYap quits.
+  - **No loops:** if a launch-time install didn't take (the same version is offered again on the next launch), YapYap shows the restart bar instead of retrying by itself.
+  - Debug builds (`tauri dev`) never check.
 - **Trust:** every update package has a `.sig` made with the updater private key. The app checks it against `plugins.updater.pubkey` in src-tauri/tauri.conf.json before installing, in addition to the Windows Authenticode and macOS Developer ID signatures. Someone who could replace files on the release still couldn't ship an update without that key.
 - **Infrastructure:** none beyond GitHub. Releases host the installers, update packages and latest.json; the `/releases/latest/` URL always points at the newest published, non-prerelease release. Drafts and prereleases are invisible to installed copies.
 - **CI:** `.github/workflows/ci.yml` runs the frontend tests, type check and build, `cargo fmt --check` and `cargo test --lib` on Windows and macOS for every pull request and push to main. `.github/workflows/release.yml` runs on a `v*` tag: it reruns CI, checks the tag against the version in tauri.conf.json, package.json and Cargo.toml, creates a draft release, builds the signed Windows installer and a universal macOS app (Apple Silicon and Intel) with tauri-action, and finally writes latest.json with scripts/updater-manifest.mjs. That script fails if any platform's package or signature is missing, so a release can't leave Windows or Mac users behind silently.
@@ -154,7 +161,7 @@ The Windows and macOS jobs run in a GitHub environment named `release`, created 
 1. Set the same version in src-tauri/tauri.conf.json, package.json (run `npm install --package-lock-only` afterwards) and src-tauri/Cargo.toml, move the CHANGELOG entries under that version, and merge to main.
 2. Tag main and push the tag: `git tag v0.2.0 && git push origin v0.2.0`.
 3. Watch the **Release** workflow. It ends with a draft release holding `YapYap_<version>_x64-setup.exe`, the universal `.dmg`, the `.app.tar.gz` update package, their `.sig` files and `latest.json`.
-4. Download and test the draft's installers (the release gate below still applies), edit the notes, which become the "What's new" text in the update dialog, and then **Publish**. Installed copies pick it up within 12 hours, or right away from **Check for updates…**.
+4. Download and test the draft's installers (the release gate below still applies), edit the notes, which become the "What's new" text in the update dialog, and then **Publish**. Installed copies update the next time they're opened, or right away from **Check for updates…**.
 
 If a job fails, fix it and re-run the workflow for the same tag; it reuses the draft. Never delete a published release that installed copies already updated from; publish a newer version instead.
 

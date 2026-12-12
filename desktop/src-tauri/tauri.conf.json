@@ -70,7 +70,7 @@
         "https://github.com/RexZhang4321/YapYap/releases/latest/download/latest.json"
       ],
       "windows": {
-        "installMode": "passive"
+        "installMode": "quiet"
       }
     }
   }

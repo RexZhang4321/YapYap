@@ -66,7 +66,9 @@ pub fn run() {
         audio_capture::stop_native_capture,
         audio_capture::native_capture_wav,
         audio_capture::take_native_live_audio,
-        audio_capture::clear_native_capture
+        audio_capture::clear_native_capture,
+        updater::update_status,
+        updater::restart_to_update
     ];
     let builder = tauri::Builder::default();
     // Register first so duplicate launches exit before creating windows,
@@ -133,11 +135,6 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let WindowEvent::Focused(true) = event {
-                if window.label() == "main" {
-                    updater::on_main_window_focused(window.app_handle());
-                }
-            }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
                 if window.label() == "overlay" {
@@ -154,6 +151,10 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|_app, _event| {
+            // A downloaded update that wasn't applied installs on the way out.
+            if let tauri::RunEvent::Exit = _event {
+                updater::install_on_exit(_app);
+            }
             // Clicking the Dock icon reopens the main window. The overlay can be
             // the only visible window, so `has_visible_windows` is not consulted.
             #[cfg(target_os = "macos")]

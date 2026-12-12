@@ -5,6 +5,7 @@ import { View } from "./View";
 import { SettingsContent } from "./SettingsContent";
 import { ProcessingTimes } from "./ProcessingTimes";
 import { PlatformNotice } from "./PlatformNotice";
+import { UpdateBar } from "./UpdateBar";
 import { pasteShortcut } from "#platform";
 import {
   AppHeader,
@@ -52,6 +53,7 @@ export function App() {
     <>
       <main className="app-shell">
         <AppHeader />
+        <UpdateBar />
         <PlatformNotice />
         <Readiness />
         <SetupCallout />

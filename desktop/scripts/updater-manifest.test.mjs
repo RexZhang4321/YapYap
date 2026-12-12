@@ -100,7 +100,7 @@ test("app config points the updater at GitHub's latest release and keeps local b
   assert.deepEqual(config.plugins.updater.endpoints, [
     "https://github.com/RexZhang4321/YapYap/releases/latest/download/latest.json",
   ]);
-  assert.equal(config.plugins.updater.windows.installMode, "passive");
+  assert.equal(config.plugins.updater.windows.installMode, "quiet");
   assert.equal(config.bundle.createUpdaterArtifacts, undefined);
   const release = JSON.parse(
     readFileSync(
@@ -109,4 +109,17 @@ test("app config points the updater at GitHub's latest release and keeps local b
     ),
   );
   assert.equal(release.bundle.createUpdaterArtifacts, true);
+});
+
+test("update bar shows progress, the restart action, and nothing when idle", async () => {
+  const { updateBarView } = await import("../src/updateStatus.ts");
+  assert.equal(updateBarView({ state: "idle" }), null);
+  assert.deepEqual(updateBarView({ state: "downloading", version: "0.2.0", percent: 140 }), {
+    text: "Updating YapYap to 0.2.0…",
+    action: null,
+    progress: 100,
+  });
+  assert.equal(updateBarView({ state: "ready", version: "0.2.0" }).action, "Restart to update");
+  assert.match(updateBarView({ state: "waiting", version: "0.2.0" }).text, /when this dictation finishes/);
+  assert.equal(updateBarView({ state: "installing", version: "0.2.0" }).action, null);
 });
