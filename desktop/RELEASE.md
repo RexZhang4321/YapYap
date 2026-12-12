@@ -97,6 +97,76 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify-windows-signa
 
 The verification script requires valid timestamped signatures with the same signer on both files and prints their hashes/publisher as JSON. Save that output with the release evidence, review the publisher identity, run the acceptance checks on this signed candidate, and retain its checksum. See [Tauri's current signing guidance](https://v2.tauri.app/distribute/sign/windows/); its legacy PFX walkthrough explicitly covers older certificates only. Signing-tool execution remains unverified until a real provider is configured.
 
+## Releases and automatic updates
+
+Installed copies update themselves from GitHub Releases. The first public release must already contain the updater and the real public key below: a copy installed without them can only be updated by hand.
+
+### How it works
+
+- **In the app** (see src-tauri/src/updater.rs; the policy knobs are constants at its top):
+  - **At launch**, release builds check with a 5 second timeout. If a newer version exists, the window shows "Updating YapYap to x.y.z…" with a progress bar, then the update installs silently and YapYap reopens on the new version. Offline or slow, launch carries on normally. There is no periodic polling.
+  - **Silent install:** Windows runs the NSIS installer in quiet mode (no wizard, no admin prompt, since YapYap installs per user); macOS replaces the app bundle.
+  - **Never mid-dictation:** a restart waits until no dictation is recording or finishing.
+  - **Tray "Check for updates…"** checks on demand. A found update downloads in the background, then a "YapYap x.y.z is ready · Restart to update" bar appears in the window and the tray item becomes **Restart to update**. "Up to date" and errors appear in a dialog.
+  - A downloaded update that wasn't applied installs when YapYap quits.
+  - **No loops:** if a launch-time install didn't take (the same version is offered again on the next launch), YapYap shows the restart bar instead of retrying by itself.
+  - Debug builds (`tauri dev`) never check.
+- **Trust:** every update package has a `.sig` made with the updater private key. The app checks it against `plugins.updater.pubkey` in src-tauri/tauri.conf.json before installing, in addition to the Windows Authenticode and macOS Developer ID signatures. Someone who could replace files on the release still couldn't ship an update without that key.
+- **Infrastructure:** none beyond GitHub. Releases host the installers, update packages and latest.json; the `/releases/latest/` URL always points at the newest published, non-prerelease release. Drafts and prereleases are invisible to installed copies.
+- **CI:** `.github/workflows/ci.yml` runs the frontend tests, type check and build, `cargo fmt --check` and `cargo test --lib` on Windows and macOS for every pull request and push to main. `.github/workflows/release.yml` runs on a `v*` tag: it reruns CI, checks the tag against the version in tauri.conf.json, package.json and Cargo.toml, creates a draft release, builds the signed Windows installer and a universal macOS app (Apple Silicon and Intel) with tauri-action, and finally writes latest.json with scripts/updater-manifest.mjs. That script fails if any platform's package or signature is missing, so a release can't leave Windows or Mac users behind silently.
+- **Local builds stay unchanged:** `createUpdaterArtifacts` lives in src-tauri/tauri.release.conf.json, which only the release workflow passes, so `release:windows` and `build:macos` don't need the updater key.
+
+### One-time setup
+
+**1. Create the updater key pair** on the Windows PC, from desktop/, in PowerShell 7:
+
+```powershell
+npx tauri signer generate -w "$env:USERPROFILE\.tauri\yapyap-updater.key"
+```
+
+Pick a strong password when asked. This writes `yapyap-updater.key` (private) and `yapyap-updater.key.pub` (public).
+
+**2. Back up the private key and its password now**, in two places that don't depend on this PC: for example your password manager (as a secure note holding the whole file, plus the password) and an encrypted USB drive. If you lose either one, installed copies can never be updated again: they only accept updates signed by this key, so every user would have to download and reinstall by hand. If the key leaks, anyone who can also get a file onto your release could push an update; revoke by shipping a release, signed with the old key, whose config has a new public key.
+
+Also keep a copy in the signing vault so the PC can build releases locally:
+
+```powershell
+Set-Secret -Vault YapYapSigning -Name TAURI_SIGNING_PRIVATE_KEY -Secret (Get-Content -Raw "$env:USERPROFILE\.tauri\yapyap-updater.key")
+Set-Secret -Vault YapYapSigning -Name TAURI_SIGNING_PRIVATE_KEY_PASSWORD   # prompts; paste the password
+```
+
+**3. Put the public key in the app.** Replace `REPLACE_WITH_UPDATER_PUBLIC_KEY` in src-tauri/tauri.conf.json with the whole contents of `yapyap-updater.key.pub` (one long base64 line), and commit it. The public key isn't secret. The release workflow refuses to run while the placeholder is there.
+
+**4. Add the repository secrets** under GitHub > Settings > Secrets and variables > Actions (or with `gh secret set NAME -R RexZhang4321/YapYap`, which reads the value from standard input):
+
+| Secret | Value |
+| --- | --- |
+| `TAURI_SIGNING_PRIVATE_KEY` | whole contents of `yapyap-updater.key` |
+| `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | its password |
+| `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_CLIENT_SECRET` | the `yapyap-signer` values already in the `YapYapSigning` vault |
+
+For example, without the values touching the clipboard or the screen:
+
+```powershell
+Get-Secret -Vault YapYapSigning -Name AZURE_CLIENT_SECRET -AsPlainText | gh secret set AZURE_CLIENT_SECRET -R RexZhang4321/YapYap
+Get-Content -Raw "$env:USERPROFILE\.tauri\yapyap-updater.key" | gh secret set TAURI_SIGNING_PRIVATE_KEY -R RexZhang4321/YapYap
+```
+
+The Windows and macOS jobs run in a GitHub environment named `release`, created on first use. To require your approval before any signing job runs, add yourself as a required reviewer under Settings > Environments > release. The Azure client secret expires; when you renew it, update both the vault and the GitHub secret.
+
+**5. macOS Developer ID (optional until you ship to Mac users).** Without these secrets the Mac build stays ad hoc signed, which Gatekeeper blocks on other Macs. Once you have the certificate, add `APPLE_CERTIFICATE` (base64 .p12), `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY` (`Developer ID Application: Name (TEAMID)`), and for notarization either `APPLE_API_ISSUER`, `APPLE_API_KEY` (key ID) and `APPLE_API_PRIVATE_KEY` (the full .p8 text), or `APPLE_ID`, `APPLE_PASSWORD` (app-specific) and `APPLE_TEAM_ID`. The workflow turns signing and notarization on when `APPLE_CERTIFICATE` is set, and fails if notarization secrets are missing.
+
+### Cutting a release
+
+1. Set the same version in src-tauri/tauri.conf.json, package.json (run `npm install --package-lock-only` afterwards) and src-tauri/Cargo.toml, move the CHANGELOG entries under that version, and merge to main.
+2. Tag main and push the tag: `git tag v0.2.0 && git push origin v0.2.0`.
+3. Watch the **Release** workflow. It ends with a draft release holding `YapYap_<version>_x64-setup.exe`, the universal `.dmg`, the `.app.tar.gz` update package, their `.sig` files and `latest.json`.
+4. Download and test the draft's installers (the release gate below still applies), edit the notes, which become the "What's new" text in the update dialog, and then **Publish**. Installed copies update the next time they're opened, or right away from **Check for updates…**.
+
+If a job fails, fix it and re-run the workflow for the same tag; it reuses the draft. Never delete a published release that installed copies already updated from; publish a newer version instead.
+
+To test the update path itself, install an older signed build, publish a newer one (a prerelease won't do, since `/latest/` ignores them), and use **Check for updates…**.
+
 ## Release gate
 
 Before external distribution:

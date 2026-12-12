@@ -123,6 +123,27 @@ fn level_due(last: Option<Instant>, now: Instant) -> bool {
 }
 
 static SESSION: Mutex<Option<Arc<SharedCapture>>> = Mutex::new(None);
+/// When the last recording stopped. Transcription, cleanup and insertion run
+/// for a while after that, so the updater treats this window as busy too.
+static LAST_STOP: Mutex<Option<Instant>> = Mutex::new(None);
+const AFTER_STOP_BUSY: Duration = Duration::from_secs(45);
+
+/// Whether a dictation is recording or was released recently enough that its
+/// transcript may still be on the way. The updater waits for this to clear
+/// before it restarts the app.
+pub(crate) fn dictation_busy() -> bool {
+    let recording = SESSION
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .is_some_and(|capture| capture.buffer.lock().is_ok_and(|buffer| buffer.accepting()));
+    let recently_stopped = LAST_STOP
+        .lock()
+        .ok()
+        .and_then(|last| *last)
+        .is_some_and(|at| at.elapsed() < AFTER_STOP_BUSY);
+    recording || recently_stopped
+}
 
 fn session() -> Result<Arc<SharedCapture>, String> {
     SESSION
@@ -164,6 +185,9 @@ pub(crate) fn finish_stop() -> Result<NativeCaptureStopped, String> {
             return Err("microphone_not_recording".into());
         }
         buffer.close();
+        if let Ok(mut last) = LAST_STOP.lock() {
+            *last = Some(Instant::now());
+        }
         (buffer.callbacks(), buffer.frame_count(), buffer.rate())
     };
     capture.send_json(&serde_json::json!({"type": "flushed", "callbacks": callbacks}).to_string());

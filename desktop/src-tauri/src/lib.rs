@@ -18,6 +18,8 @@ mod overlay;
 mod platform;
 mod streaming;
 mod transcription;
+#[cfg(desktop)]
+mod updater;
 
 fn show_main_window(app: &tauri::AppHandle) -> tauri::Result<()> {
     if let Some(window) = app.get_webview_window("main") {
@@ -64,7 +66,9 @@ pub fn run() {
         audio_capture::stop_native_capture,
         audio_capture::native_capture_wav,
         audio_capture::take_native_live_audio,
-        audio_capture::clear_native_capture
+        audio_capture::clear_native_capture,
+        updater::update_status,
+        updater::restart_to_update
     ];
     let builder = tauri::Builder::default();
     // Register first so duplicate launches exit before creating windows,
@@ -78,6 +82,12 @@ pub fn run() {
     let builder = builder.plugin(macos_shortcuts::init());
     #[cfg(not(target_os = "macos"))]
     let builder = builder.plugin(tauri_plugin_global_shortcut::Builder::new().build());
+
+    // Used from Rust only; no capability grants these plugins to a WebView.
+    #[cfg(desktop)]
+    let builder = builder
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_dialog::init());
 
     builder
         .manage(insertion::InsertionState::default())
@@ -97,8 +107,16 @@ pub fn run() {
                 window.set_ignore_cursor_events(true)?;
             }
             let show = MenuItem::with_id(app, "show", "Open YapYap", true, None::<&str>)?;
+            let updates = MenuItem::with_id(
+                app,
+                updater::MENU_ID,
+                updater::CHECK_LABEL,
+                true,
+                None::<&str>,
+            )?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show, &quit])?;
+            let menu = Menu::with_items(app, &[&show, &updates, &quit])?;
+            app.manage(updater::UpdaterState::new(updates.clone()));
 
             TrayIconBuilder::new()
                 .icon(app.default_window_icon().unwrap().clone())
@@ -108,10 +126,12 @@ pub fn run() {
                     "show" => {
                         let _ = show_main_window(app);
                     }
+                    updater::MENU_ID => updater::on_menu_click(app),
                     "quit" => app.exit(0),
                     _ => {}
                 })
                 .build(app)?;
+            updater::start_background_checks(app.handle());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -131,6 +151,10 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|_app, _event| {
+            // A downloaded update that wasn't applied installs on the way out.
+            if let tauri::RunEvent::Exit = _event {
+                updater::install_on_exit(_app);
+            }
             // Clicking the Dock icon reopens the main window. The overlay can be
             // the only visible window, so `has_visible_windows` is not consulted.
             #[cfg(target_os = "macos")]

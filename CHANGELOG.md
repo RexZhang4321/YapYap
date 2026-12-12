@@ -4,6 +4,10 @@ All notable changes to YapYap are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- Automatic updates. When YapYap opens it checks for a new version, shows progress, installs it silently and reopens. **Check for updates…** in the tray downloads in the background and offers **Restart to update**. Updates never interrupt a dictation, and each one's signature is verified first.
+
 ### Changed
 
 - Insertion, copy, and clipboard recovery report stable results. The guidance is unchanged, except that a failed accessibility lookup or clipboard format no longer includes the raw status code or format number.

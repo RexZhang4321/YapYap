@@ -62,5 +62,16 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDc4MkVBM0VDMERBMEExQ0QKUldUTm9hQU43S011ZU9kMXd1NGhyM01YcW5iYmtSeUR4dkFmbmxxcWJMRUZSeTU4NnVCdHpQbW4K",
+      "endpoints": [
+        "https://github.com/RexZhang4321/YapYap/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "quiet"
+      }
+    }
   }
 }
