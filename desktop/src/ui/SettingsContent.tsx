@@ -1,5 +1,6 @@
 import { View, EventLog } from "./View";
 import { ApiKeySettings } from "./ApiKeySettings";
+import { VocabularySettings } from "./Personalization";
 
 export function SettingsContent() {
   return (
@@ -83,6 +84,7 @@ export function SettingsContent() {
           }
         </p>
       </section>
+      <VocabularySettings />
       <View as="details" id="diagnostics" className="diagnostics">
         <summary>{"Developer diagnostics"}</summary>
         <p className="hint">

@@ -59,6 +59,10 @@ fn validate_audio(audio: &[u8]) -> Result<(), String> {
 }
 
 fn multipart(audio: &[u8]) -> Result<Vec<u8>, String> {
+    multipart_with(audio, &crate::personalization::hints())
+}
+
+fn multipart_with(audio: &[u8], hints: &crate::personalization::Hints) -> Result<Vec<u8>, String> {
     validate_audio(audio)?;
     // PCM bytes can contain any byte sequence: reject a delimiter collision.
     if audio
@@ -68,11 +72,27 @@ fn multipart(audio: &[u8]) -> Result<Vec<u8>, String> {
         return Err("transcription_audio_invalid".into());
     }
     let model = crate::models::FINAL_STT;
-    let mut body = format!(
+    let mut fields = format!(
         "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n\
-         --{BOUNDARY}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n\
-         --{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"recording.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
-    ).into_bytes();
+         --{BOUNDARY}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n"
+    );
+    // Personal hints are single-line text without the boundary; skip any that
+    // could break the form rather than fail the transcription.
+    let safe = |text: &str| !text.contains(BOUNDARY) && !text.contains(['\r', '\n']);
+    if let Some(prompt) = hints.prompt.as_deref().filter(|p| safe(p)) {
+        fields.push_str(&format!(
+            "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\n{prompt}\r\n"
+        ));
+    }
+    for keyword in hints.keywords.iter().filter(|k| safe(k)) {
+        fields.push_str(&format!(
+            "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"keywords[]\"\r\n\r\n{keyword}\r\n"
+        ));
+    }
+    fields.push_str(&format!(
+        "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"recording.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+    ));
+    let mut body = fields.into_bytes();
     body.extend_from_slice(audio);
     body.extend_from_slice(format!("\r\n--{BOUNDARY}--\r\n").as_bytes());
     Ok(body)
@@ -179,6 +199,23 @@ mod tests {
         )));
         assert!(header.contains("filename=\"recording.wav\"\r\nContent-Type: audio/wav"));
         assert!(body.ends_with(format!("\r\n--{BOUNDARY}--\r\n").as_bytes()));
+    }
+
+    #[test]
+    fn multipart_adds_prompt_and_each_keyword_as_form_fields() {
+        let hints = crate::personalization::Hints {
+            prompt: Some("Dictation into a code editor.".into()),
+            keywords: vec!["YapYap".into(), "Tauri".into(), format!("x{BOUNDARY}")],
+        };
+        let body = multipart_with(&wav(), &hints).unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("name=\"prompt\"\r\n\r\nDictation into a code editor.\r\n"));
+        assert!(text.contains("name=\"keywords[]\"\r\n\r\nYapYap\r\n"));
+        assert!(text.contains("name=\"keywords[]\"\r\n\r\nTauri\r\n"));
+        assert_eq!(text.matches("keywords[]").count(), 2);
+        let none = String::from_utf8_lossy(&multipart_with(&wav(), &Default::default()).unwrap())
+            .into_owned();
+        assert!(!none.contains("prompt") && !none.contains("keywords"));
     }
 
     #[test]

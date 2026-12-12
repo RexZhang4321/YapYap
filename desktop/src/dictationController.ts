@@ -48,6 +48,7 @@ import { NativePcmRecorder } from "./nativeCapture";
 
 import { application as app } from "./applicationModel";
 import { bindPreferences } from "./preferenceBinding";
+import { personalize } from "./personalization";
 import { openApp, nativeMicrophoneCapture, noMicrophone, pasteShortcut } from "#platform";
 
 let initialized = false;
@@ -465,7 +466,8 @@ export function initializeDictation(ports: {
       );
 
   const transcription = new TranscriptionSession(
-    (audio) => invoke<string>("transcribe_recording", audio),
+    async (audio) =>
+      personalize(invoke, await invoke<string>("transcribe_recording", audio)),
     () => {
       showState();
       void refreshRestoreButton();
@@ -665,7 +667,9 @@ export function initializeDictation(ports: {
             ? undefined
             : () =>
                 app.recovery.livePreviewSession === sessionId
-                  ? live.finishTranscript()
+                  ? live
+                      .finishTranscript()
+                      .then((text) => personalize(invoke, text))
                   : Promise.reject("transcription_live_unavailable"),
           preferLive,
         );
@@ -765,6 +769,12 @@ export function initializeDictation(ports: {
       }
 
       app.nextOperation();
+      // Record which kind of app will receive this dictation before the live
+      // stream or upload reads it. Only a profile name comes back.
+      if (app.interaction.heldAction !== "capture")
+        void invoke<string>("capture_dictation_context")
+          .then((profile) => log("app context: " + profile))
+          .catch(() => undefined);
       transcription.begin(
         app.interaction.heldAction === "record",
         app.interaction.heldAction !== "capture" && app.preferences.cleanup,

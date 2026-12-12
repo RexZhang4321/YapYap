@@ -17,7 +17,7 @@ const bridge = `
   let callbackId = 0;
   const handlers = new Map();
   const gates = new Map();
-  const state = { hasKey: new URLSearchParams(location.search).get("key") !== "missing", keyBlocked: new URLSearchParams(location.search).get("key") === "blocked", transcription: "immediate", cleanup: "pending", lastPendingName: "", copies: [], insertions: [], calls: [] };
+  const state = { hasKey: new URLSearchParams(location.search).get("key") !== "missing", keyBlocked: new URLSearchParams(location.search).get("key") === "blocked", transcription: "immediate", cleanup: "pending", lastPendingName: "", copies: [], insertions: [], calls: [], personalization: { appContext: true, terms: [], corrections: [] } };
   const renderSnapshot = () => {
     const target = document.querySelector("#fixture-snapshot");
     const session = window.__recoveryFixture?.transcription;
@@ -120,6 +120,19 @@ const bridge = `
         return Promise.resolve(state.insertion ?? { pasteAttempted: true, pasteSent: true, clipboardRestored: true, message: "insertion_paste_sent_restored" });
       }
       if (command === "list_audio_inputs") return Promise.resolve([]);
+      if (command === "capture_dictation_context") return Promise.resolve("general");
+      if (command === "personalize_transcript") return Promise.resolve(args.text);
+      if (command === "get_personalization") return Promise.resolve(structuredClone(state.personalization));
+      if (command === "save_personalization") { state.personalization = structuredClone(args.data); return Promise.resolve(structuredClone(args.data)); }
+      if (command === "learn_correction") {
+        const a = args.original.split(/\\s+/), b = args.corrected.split(/\\s+/);
+        const learned = a.flatMap((word, i) => b[i] && b[i] !== word ? [{ heard: word, meant: b[i], rule: true }] : []);
+        for (const fix of learned) {
+          state.personalization.terms.push({ text: fix.meant, learned: true, uses: 1 });
+          state.personalization.corrections.push({ heard: fix.heard, meant: fix.meant, count: 1 });
+        }
+        return Promise.resolve(learned);
+      }
       if (command === "start_native_capture") {
         const started = { sampleRate: 48000, channelCount: 1, deviceName: "Fixture microphone" };
         if (!state.holdNative) return Promise.resolve(started);

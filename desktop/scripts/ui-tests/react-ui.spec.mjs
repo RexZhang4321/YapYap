@@ -907,3 +907,33 @@ test("overlay is see-through and grows to show a long message in full", async ({
   expect(await page.locator("#overlay-text").evaluate((element) => element.scrollHeight <= element.clientHeight + 1)).toBe(true);
 });
 });
+
+test("fixing a misheard word teaches vocabulary that settings can review and remove", async ({ page }) => {
+  await ready(page);
+  await dictate(page);
+  await expect(page.locator("#transcript")).not.toHaveValue("");
+  const heard = await page.locator("#transcript").inputValue();
+  const first = heard.split(/\s+/)[0];
+  const commands = (await snapshot(page)).commands;
+  expect(commands).toContain("capture_dictation_context");
+  expect(commands).toContain("personalize_transcript");
+  await page.getByRole("button", { name: "Fix a word" }).first().click();
+  const editor = page.locator("#fix-current");
+  await expect(editor).toHaveValue(heard);
+  await editor.fill(heard.replace(first, "userId"));
+  await page.getByRole("button", { name: "Learn" }).click();
+  await expect(page.locator(".fix-words [role=status]").first()).toHaveText(`Learned “${first}” → “userId”.`);
+  await page.locator("#open-settings").click();
+  const vocabulary = page.getByRole("list", { name: "Your vocabulary" });
+  await expect(vocabulary).toContainText("userId");
+  await expect(page.getByRole("list", { name: "Learned fixes" })).toContainText(`“${first}” → “userId”`);
+  await page.locator("#vocabulary-input").fill("YapYap, Tauri");
+  await page.getByRole("button", { name: "Add", exact: true }).click();
+  await expect(vocabulary).toContainText("YapYap");
+  await expect(vocabulary).toContainText("Tauri");
+  await page.getByRole("button", { name: "Remove Tauri" }).click();
+  await expect(vocabulary).not.toContainText("Tauri");
+  await page.locator(".settings-section", { has: page.locator("#vocabulary-heading") }).screenshot({ path: "/tmp/vocabulary.png" });
+  const saved = await page.evaluate(() => window.__fixtureIPC.state.personalization);
+  expect(saved.terms.map((t) => t.text)).toEqual(["userId", "YapYap"]);
+});

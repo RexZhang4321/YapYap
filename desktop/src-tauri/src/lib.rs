@@ -11,6 +11,7 @@ mod credentials;
 mod macos_shortcuts;
 mod models;
 mod pcm_buffer;
+mod personalization;
 mod recording_export;
 use platform::insertion;
 mod openai;
@@ -61,6 +62,11 @@ pub fn run() {
         transcription::transcribe_recording,
         recording_export::download_recording,
         cleanup::cleanup_transcript,
+        personalization::capture_dictation_context,
+        personalization::personalize_transcript,
+        personalization::learn_correction,
+        personalization::get_personalization,
+        personalization::save_personalization,
         streaming::start_live_stream,
         streaming::append_live_audio,
         streaming::finish_live_stream,
@@ -107,6 +113,9 @@ pub fn run() {
             commands(invoke)
         })
         .setup(|app| {
+            if let Ok(dir) = app.path().app_data_dir() {
+                personalization::init(dir);
+            }
             if let Some(window) = app.get_webview_window("overlay") {
                 window.set_ignore_cursor_events(true)?;
             }

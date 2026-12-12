@@ -2,6 +2,7 @@ import { useUi } from "./View";
 import { ui } from "./store";
 import { useRef } from "react";
 import { flushSync } from "react-dom";
+import { FixWords } from "./Personalization";
 
 export function RetainedList() {
   const { results, locked } = useUi(ui.retained);
@@ -59,6 +60,7 @@ export function RetainedList() {
               Discard
             </button>
           </div>
+          <FixWords text={result.transcript} label={result.sessionId} />
         </details>
       </li>
     );
