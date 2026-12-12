@@ -4,6 +4,10 @@ All notable changes to YapYap are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Fixed
+
+- Moving the mouse while dictating no longer stops YapYap from inserting text. It still refuses when the focused app, text field or text cursor changes.
+
 ## [0.1.0] — 2026-12-12
 
 First public release.
