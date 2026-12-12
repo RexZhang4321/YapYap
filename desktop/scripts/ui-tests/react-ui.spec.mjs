@@ -488,10 +488,10 @@ test("insertion refusal explains the reason and shortcut retry pastes saved outp
   await ready(page);
   await page.evaluate(async () => {
     window.__fixtureIPC.state.insertion = { pasteAttempted: false, pasteSent: false,
-      clipboardRestored: false, message: "insertion_pointer_moved" };
+      clipboardRestored: false, message: "insertion_caret_moved" };
     await window.__recoveryFixture.startSuccessful();
   });
-  await expect(page.locator("#dictation-alert-text")).toContainText("Pointer moved");
+  await expect(page.locator("#dictation-alert-text")).toContainText("Text cursor moved");
   await expect(page.locator("#dictation-alert-text")).toContainText("Focus your intended text field");
   await page.evaluate(() => {
     window.__fixtureIPC.state.insertion = undefined;

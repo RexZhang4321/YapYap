@@ -32,7 +32,6 @@ pub(crate) mod code {
     pub(crate) const MODIFIERS_HELD: &str = "insertion_modifiers_held";
     pub(crate) const MODIFIERS_CHANGED: &str = "insertion_modifiers_changed";
     pub(crate) const FOCUS_CHANGED: &str = "insertion_focus_changed";
-    pub(crate) const POINTER_MOVED: &str = "insertion_pointer_moved";
     pub(crate) const CARET_MOVED: &str = "insertion_caret_moved";
     pub(crate) const CLIPBOARD_CHANGED: &str = "insertion_clipboard_changed";
     pub(crate) const CLIPBOARD_BACKUP_MISSING: &str = "insertion_clipboard_backup_missing";
@@ -40,7 +39,6 @@ pub(crate) mod code {
     pub(crate) const TARGET_MISSING: &str = "insertion_target_missing";
     pub(crate) const TARGET_CAPTURED: &str = "insertion_target_captured";
     pub(crate) const CLIPBOARD_RESTORED: &str = "insertion_clipboard_restored";
-    pub(crate) const POINTER_UNREADABLE: &str = "insertion_pointer_unreadable";
     pub(crate) const UNAVAILABLE: &str = "insertion_unavailable";
     pub(crate) const RESTORE_PENDING_SUFFIX: &str = "+insertion_restore_pending";
     pub(crate) const REPLACE_EXPLICITLY_SUFFIX: &str = "+insertion_replace_explicitly";
@@ -227,8 +225,8 @@ mod tests {
             code::DESTINATION_LOST
         );
         assert_eq!(
-            with_restore_pending(code::POINTER_MOVED),
-            format!("{}{}", code::POINTER_MOVED, code::RESTORE_PENDING_SUFFIX)
+            with_restore_pending(code::CARET_MOVED),
+            format!("{}{}", code::CARET_MOVED, code::RESTORE_PENDING_SUFFIX)
         );
         assert_eq!(
             with_replace_explicitly(code::CLIPBOARD_FORMATS_UNENUMERATED.into()),

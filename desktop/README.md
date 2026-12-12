@@ -159,9 +159,9 @@ VS Code may need its screen reader
 accessibility support enabled so it exposes the editor's text selection.
 
 The Mac adapter captures the foreground application's Accessibility window/input,
-selection offsets and pointer position, waits up to 1.5 seconds for modifiers,
-then rechecks before sending Command+V. Missing selection information, a changed
-window/input/caret/pointer, a closed target or held modifiers refuses insertion.
+and selection offsets, waits up to 1.5 seconds for modifiers, then rechecks
+before sending Command+V. Missing selection information, a changed
+window/input/caret, a closed target or held modifiers refuses insertion.
 Only selection offsets and element identities are read; destination text and
 window titles are not read. Like Windows, a switch away and back between checks
 cannot be proven, and sending paste events does not prove the target accepted them.

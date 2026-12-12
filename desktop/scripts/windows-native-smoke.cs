@@ -531,7 +531,8 @@ class Smoke {
     Check("insertTestClipboardRestored", RichClipboardRestored());
     WaitAppIdle(5000);
 
-    // 4. Insertion refusal variants (caret moved, pointer moved, closed target, held modifier).
+    // 4. Insertion refusal variants (caret moved, closed target, held modifier), plus a
+    //    pointer move, which must not refuse because it does not change the paste target.
     // 4a. Caret moved
     ClearTexts();
     Ui(() => { targetBox.Text = "hello world"; targetBox.SelectionStart = 11; targetBox.SelectionLength = 0; return true; });
@@ -544,7 +545,7 @@ class Smoke {
     Check("refusalCaretMoved", captured4a && WaitFor(() => (Field("insertion-status") ?? "").Contains("Text cursor moved"), 4000) && TargetText() == "hello world");
     WaitAppIdle(5000);
 
-    // 4b. Pointer moved
+    // 4b. Pointer moved inside the same text field: insertion still goes ahead.
     ClearTexts();
     Activate(target, targetBox);
     ShortcutDown();
@@ -553,7 +554,7 @@ class Smoke {
     Win.SetCursorPos(pt.X + 40, pt.Y + 40);
     Thread.Sleep(80);
     ShortcutUp();
-    Check("refusalPointerMoved", captured4b && WaitFor(() => (Field("insertion-status") ?? "").Contains("Pointer moved"), 4000) && TargetText() == "");
+    Check("pointerMoveStillInserts", captured4b && WaitFor(() => TargetText() == InsertionTestText, 5000));
     WaitAppIdle(5000);
 
     // 4c. Closed target
