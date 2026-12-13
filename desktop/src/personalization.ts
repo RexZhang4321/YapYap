@@ -17,11 +17,6 @@ export interface Personalization {
   terms: Term[];
   corrections: Correction[];
 }
-export interface Learned {
-  heard: string;
-  meant: string;
-  rule: boolean;
-}
 type Invoke = <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
 
 export const MAX_TERM_CHARS = 64;
@@ -52,11 +47,4 @@ export function addTerms(data: Personalization, input: string): Personalization 
     else terms.push({ text, learned: false, uses: 0 });
   }
   return { ...data, terms };
-}
-
-export function learnedSummary(learned: readonly Learned[]): string {
-  if (learned.length === 0)
-    return "No word fixes found. Change only the misheard words, a few words at a time.";
-  const items = learned.map((item) => `“${item.heard}” → “${item.meant}”`);
-  return `Learned ${items.join(", ")}.`;
 }

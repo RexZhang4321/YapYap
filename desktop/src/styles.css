@@ -136,13 +136,5 @@ dialog::backdrop { background: #25384b42; }
   border-radius: 999px;
 }
 
-.fix-words {
-  margin-top: 8px;
-}
-
-.fix-words textarea {
-  width: 100%;
-  box-sizing: border-box;
-}
 
 .vocabulary-list button { padding: 2px 8px; min-height: 0; }

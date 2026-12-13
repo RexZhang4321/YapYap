@@ -7,7 +7,6 @@ All notable changes to YapYap are recorded here. The format follows [Keep a Chan
 ### Added
 
 - Personal vocabulary in Settings, sent to OpenAI as spelling hints for both live and full transcription.
-- **Fix a word**: correct a misheard word in a result and YapYap learns it for next time. Learned fixes stay on this device and can be reviewed or removed.
 - App context: YapYap adapts transcription and cleanup to the kind of app you're dictating into (code editor, terminal, chat, email or document), without reading window titles or text.
 - "Decide automatically" processing option, on by default. YapYap skips the cleanup request when the transcript already reads cleanly, and runs it when it hears fillers, stutters, a self-correction ("no wait", "sorry,", "I mean", "scratch that") or missing punctuation. It uses the completed live words instead of re-uploading the recording, falling back to full audio if live words are incomplete. Decisions happen on your device. Processing time shows what was decided, along with a running estimate of the waiting it saved.
 

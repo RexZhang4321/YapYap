@@ -42,11 +42,9 @@ Copy preserves supported clipboard contents for **Restore previous clipboard**. 
 
 Open **Settings → Vocabulary and context** to add names and terms you use often, separated by commas. YapYap sends them to OpenAI as spelling hints with every transcription and fixes their casing in the result.
 
-When a word comes out wrong, choose **Fix a word** under the latest result or an earlier dictation. Correct only the misheard words and choose **Learn**. YapYap saves the intended spelling to your vocabulary. For words that aren't common English words, it also saves a fix ("tari" → "Tauri") that it applies to later transcripts on this device. Fixes that rewrite most of the text are ignored. Review or remove entries in **Settings**.
-
 With **Adapt to the app you're dictating into** on, YapYap notes which kind of app is in front when you start dictating. For a code editor, terminal, chat, email or document app, it adds a one-line description of that kind of app to the request, and adjusts cleanup for chat and code. Only the kind of app is sent, never its name, title or contents.
 
-Everything you teach YapYap stays in a file in its app data folder on this device.
+Your vocabulary stays in a file in its app data folder on this device.
 
 ## Processing phases
 

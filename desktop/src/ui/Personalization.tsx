@@ -1,11 +1,6 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import {
-  addTerms,
-  learnedSummary,
-  type Learned,
-  type Personalization,
-} from "../personalization";
+import { addTerms, type Personalization } from "../personalization";
 import { ui } from "./store";
 import { useUi } from "./View";
 
@@ -181,82 +176,4 @@ export function VocabularySettings() {
       </p>
     </section>
   );
-}
-
-/** Lets the user correct misheard words in a transcript so YapYap learns them. */
-export function FixWords({ text, label }: { text: string; label: string }) {
-  const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState(text);
-  const [status, setStatus] = useState("");
-  useEffect(() => {
-    setEditing(false);
-    setDraft(text);
-    setStatus("");
-  }, [text]);
-  if (!text) return null;
-  return (
-    <div className="fix-words">
-      {!editing ? (
-        <button
-          type="button"
-          onClick={() => {
-            setDraft(text);
-            setStatus("");
-            setEditing(true);
-          }}
-        >
-          {"Fix a word"}
-        </button>
-      ) : (
-        <form
-          onSubmit={(event) => {
-            event.preventDefault();
-            void invoke<Learned[]>("learn_correction", {
-              original: text,
-              corrected: draft,
-            })
-              .then((learned) => {
-                setStatus(learnedSummary(learned));
-                if (learned.length > 0) {
-                  setEditing(false);
-                  window.dispatchEvent(new Event(CHANGED));
-                }
-              })
-              .catch(() => setStatus("YapYap could not save this fix."));
-          }}
-        >
-          <label htmlFor={`fix-${label}`}>
-            {"Correct the misheard words, then choose Learn"}
-          </label>
-          <textarea
-            id={`fix-${label}`}
-            rows={3}
-            value={draft}
-            spellCheck={false}
-            onChange={(event) => setDraft(event.target.value)}
-          />
-          <div className="row">
-            <button
-              type="submit"
-              className="primary-button"
-              disabled={draft === text}
-            >
-              {"Learn"}
-            </button>
-            <button type="button" onClick={() => setEditing(false)}>
-              {"Cancel"}
-            </button>
-          </div>
-        </form>
-      )}
-      <p className="hint" role="status">
-        {status}
-      </p>
-    </div>
-  );
-}
-
-export function CurrentFixWords() {
-  const text = useUi(() => ui.snapshot("transcript").value);
-  return <FixWords text={text} label="current" />;
 }

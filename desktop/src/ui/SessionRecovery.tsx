@@ -1,4 +1,3 @@
-import { CurrentFixWords } from "./Personalization";
 import { View } from "./View";
 import { RetainedList } from "./RetainedList";
 export function LivePreview() {
@@ -122,7 +121,6 @@ export function SessionRecovery() {
           <View as="button" id="copy-original" type="button" />
         </div>
         <View as="p" id="copy-status" role="status" />
-        <CurrentFixWords />
         <View
           as="details"
           id="original-transcript-panel"
