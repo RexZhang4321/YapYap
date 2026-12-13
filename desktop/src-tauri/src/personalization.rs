@@ -12,6 +12,9 @@ const MAX_TERM_CHARS: usize = 64;
 const MAX_KEYWORDS: usize = 100;
 const MAX_FIX_WORDS: usize = 4;
 const MAX_FIX_TEXT_BYTES: usize = 64 * 1024;
+/// A learned replace rule starts replacing only after the same fix is seen
+/// this many times. Its spelling is a keyword hint from the first sighting.
+pub const RULE_MIN_COUNT: u32 = 2;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -33,6 +36,8 @@ pub struct Correction {
 #[serde(rename_all = "camelCase", default)]
 pub struct Personalization {
     pub app_context: bool,
+    /// Learn from corrections made in the target field after a paste.
+    pub learn_corrections: bool,
     pub terms: Vec<Term>,
     pub corrections: Vec<Correction>,
 }
@@ -40,6 +45,7 @@ impl Default for Personalization {
     fn default() -> Self {
         Self {
             app_context: true,
+            learn_corrections: true,
             terms: Vec::new(),
             corrections: Vec::new(),
         }
@@ -55,6 +61,7 @@ static STORE: Mutex<Store> = Mutex::new(Store {
     path: None,
     data: Personalization {
         app_context: true,
+        learn_corrections: true,
         terms: Vec::new(),
         corrections: Vec::new(),
     },
@@ -278,6 +285,8 @@ fn current_profile() -> Option<&'static str> {
 /// only the profile name to the UI. "off" when app context is disabled.
 #[tauri::command]
 pub fn capture_dictation_context() -> String {
+    // A new dictation ends the previous paste's correction watch.
+    crate::correction_watch::cancel();
     let Ok(mut store) = STORE.lock() else {
         return "general".into();
     };
@@ -391,7 +400,11 @@ fn replace_all(text: &str, heard: &str, meant: &str) -> String {
 
 fn personalize_with(data: &Personalization, text: &str) -> String {
     let mut result = text.to_owned();
-    for fix in &data.corrections {
+    for fix in data
+        .corrections
+        .iter()
+        .filter(|f| f.count >= RULE_MIN_COUNT)
+    {
         result = replace_all(&result, &fix.heard, &fix.meant);
     }
     // Restore the saved spelling and casing of vocabulary terms.
@@ -413,7 +426,7 @@ pub fn personalize_transcript(text: String) -> String {
     }
 }
 
-// ---- Learning from an explicit fix -------------------------------------
+// ---- Learning from corrections -----------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -531,32 +544,164 @@ pub fn diff_fixes(original: &str, corrected: &str) -> Vec<(String, String)> {
     fixes
 }
 
-fn learn_into(data: &mut Personalization, original: &str, corrected: &str) -> Vec<Learned> {
+/// American Soundex of the letters in `text`, for a sound-alike check.
+fn soundex(text: &str) -> Option<String> {
+    let letters: Vec<char> = text
+        .chars()
+        .filter(|c| c.is_ascii_alphabetic())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    let first = *letters.first()?;
+    let code = |c: char| match c {
+        'B' | 'F' | 'P' | 'V' => '1',
+        'C' | 'G' | 'J' | 'K' | 'Q' | 'S' | 'X' | 'Z' => '2',
+        'D' | 'T' => '3',
+        'L' => '4',
+        'M' | 'N' => '5',
+        'R' => '6',
+        'H' | 'W' => '-',
+        _ => '0',
+    };
+    let mut out = String::from(first);
+    let mut last = code(first);
+    for &c in &letters[1..] {
+        let digit = code(c);
+        if digit == '-' {
+            continue; // H and W do not separate equal codes.
+        }
+        if digit != '0' && digit != last {
+            out.push(digit);
+            if out.len() == 4 {
+                break;
+            }
+        }
+        last = digit;
+    }
+    while out.len() < 4 {
+        out.push('0');
+    }
+    Some(out)
+}
+
+fn edit_distance(a: &[char], b: &[char]) -> usize {
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut prev = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let old = row[j + 1];
+            row[j + 1] = if ca == cb {
+                prev
+            } else {
+                1 + prev.min(old).min(row[j])
+            };
+            prev = old;
+        }
+    }
+    row[b.len()]
+}
+
+/// True when `meant` plausibly is what the recognizer misheard as `heard`:
+/// the same sound code, or mostly the same letters. A change of mind
+/// ("Tuesday" to "Wednesday") fails both.
+pub fn sounds_alike(heard: &str, meant: &str) -> bool {
+    let norm = |t: &str| -> Vec<char> {
+        t.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let (a, b) = (norm(heard), norm(meant));
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true; // casing or spacing only
+    }
+    let latin = |v: &[char]| v.iter().all(|c| c.is_ascii_alphanumeric());
+    if latin(&a) && latin(&b) && soundex(heard).is_some() && soundex(heard) == soundex(meant) {
+        return true;
+    }
+    let distance = edit_distance(&a, &b) as f32;
+    1.0 - distance / a.len().max(b.len()) as f32 >= 0.7
+}
+
+fn is_common(text: &str) -> bool {
+    text.split_whitespace().count() == 1
+        && (COMMON.contains(&text.to_lowercase().as_str()) || text.chars().count() < 3)
+}
+
+/// Drops the least-used learned entry. Entries the user typed are kept.
+fn make_room_for_term(data: &mut Personalization) -> bool {
+    if data.terms.len() < MAX_TERMS {
+        return true;
+    }
+    let victim = data
+        .terms
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.learned)
+        .min_by_key(|(_, t)| t.uses)
+        .map(|(i, _)| i);
+    match victim {
+        Some(i) => {
+            data.terms.remove(i);
+            true
+        }
+        None => false,
+    }
+}
+
+fn make_room_for_rule(data: &mut Personalization) {
+    if data.corrections.len() < MAX_CORRECTIONS {
+        return;
+    }
+    if let Some(i) = data
+        .corrections
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, c)| c.count)
+        .map(|(i, _)| i)
+    {
+        data.corrections.remove(i);
+    }
+}
+
+/// Learns from what pasted text became after the user's own edits. Only
+/// short, sound-alike substitutions count; everything else is a change of mind.
+pub fn learn_observed(data: &mut Personalization, inserted: &str, edited: &str) -> Vec<Learned> {
     let mut learned = Vec::new();
-    for (heard, meant) in diff_fixes(original, corrected) {
-        if !valid_term(&heard) || !valid_term(&meant) {
+    for (heard, meant) in diff_fixes(inserted, edited) {
+        if !valid_term(&heard) || !valid_term(&meant) || !sounds_alike(&heard, &meant) {
             continue;
         }
-        // Vocabulary: the intended spelling becomes a keyword hint.
+        // Correcting to an everyday word ("there") teaches no vocabulary.
+        if is_common(&meant) {
+            continue;
+        }
         if let Some(term) = data.terms.iter_mut().find(|t| same(&t.text, &meant)) {
             term.text = meant.clone();
             term.uses = term.uses.saturating_add(1);
-        } else if data.terms.len() < MAX_TERMS {
+        } else if make_room_for_term(data) {
             data.terms.push(Term {
                 text: meant.clone(),
                 learned: true,
                 uses: 1,
             });
         }
-        let case_only = same(&heard, &meant);
-        let ambiguous = heard.split_whitespace().count() == 1
-            && (COMMON.contains(&heard.to_lowercase().as_str()) || heard.chars().count() < 3);
-        let rule = !case_only && !ambiguous;
+        let rule = !same(&heard, &meant) && !is_common(&heard);
+        let mut active = false;
         if rule {
             if let Some(fix) = data.corrections.iter_mut().find(|c| same(&c.heard, &heard)) {
-                fix.meant = meant.clone();
-                fix.count = fix.count.saturating_add(1);
-            } else if data.corrections.len() < MAX_CORRECTIONS {
+                if fix.meant == meant {
+                    fix.count = fix.count.saturating_add(1);
+                } else {
+                    fix.meant = meant.clone();
+                    fix.count = 1;
+                }
+                active = fix.count >= RULE_MIN_COUNT;
+            } else {
+                make_room_for_rule(data);
                 data.corrections.push(Correction {
                     heard: heard.clone(),
                     meant: meant.clone(),
@@ -564,23 +709,51 @@ fn learn_into(data: &mut Personalization, original: &str, corrected: &str) -> Ve
                 });
             }
         }
-        learned.push(Learned { heard, meant, rule });
+        learned.push(Learned {
+            heard,
+            meant,
+            rule: active,
+        });
     }
     learned
 }
 
-/// Learns from the user's corrected version of a transcript.
-#[tauri::command]
-pub fn learn_correction(original: String, corrected: String) -> Result<Vec<Learned>, String> {
-    if original.len() > MAX_FIX_TEXT_BYTES || corrected.len() > MAX_FIX_TEXT_BYTES {
-        return Err("personalization_text_too_large".into());
+/// Stores what a watched paste taught. Returns what was learned.
+pub fn learn_from_edit(inserted: &str, edited: &str) -> Vec<Learned> {
+    if inserted.len() > MAX_FIX_TEXT_BYTES || edited.len() > MAX_FIX_TEXT_BYTES {
+        return Vec::new();
     }
-    let mut store = STORE.lock().map_err(|_| "personalization_unavailable")?;
-    let learned = learn_into(&mut store.data, &original, &corrected);
+    let Ok(mut store) = STORE.lock() else {
+        return Vec::new();
+    };
+    if !store.data.learn_corrections {
+        return Vec::new();
+    }
+    let learned = learn_observed(&mut store.data, inserted, edited);
     if !learned.is_empty() {
-        persist(&store)?;
+        let _ = persist(&store);
     }
-    Ok(learned)
+    learned
+}
+
+pub fn learning_enabled() -> bool {
+    STORE.lock().is_ok_and(|store| store.data.learn_corrections)
+}
+
+fn forget_in(data: &mut Personalization, heard: &str, meant: &str) {
+    data.corrections
+        .retain(|c| !(same(&c.heard, heard) && same(&c.meant, meant)));
+    data.terms.retain(|t| !(t.learned && same(&t.text, meant)));
+}
+
+/// Undoes one learned fix: forgets its replace rule and, if it was learned
+/// rather than typed, its vocabulary entry.
+#[tauri::command]
+pub fn forget_learned(heard: String, meant: String) -> Result<Personalization, String> {
+    let mut store = STORE.lock().map_err(|_| "personalization_unavailable")?;
+    forget_in(&mut store.data, &heard, &meant);
+    persist(&store)?;
+    Ok(store.data.clone())
 }
 
 #[tauri::command]
@@ -607,6 +780,7 @@ mod tests {
     fn data(terms: &[&str], fixes: &[(&str, &str)]) -> Personalization {
         Personalization {
             app_context: true,
+            learn_corrections: true,
             terms: terms
                 .iter()
                 .map(|t| Term {
@@ -620,7 +794,7 @@ mod tests {
                 .map(|(h, m)| Correction {
                     heard: (*h).into(),
                     meant: (*m).into(),
-                    count: 1,
+                    count: RULE_MIN_COUNT,
                 })
                 .collect(),
         }
@@ -722,24 +896,97 @@ mod tests {
     }
 
     #[test]
-    fn learning_adds_terms_and_rules_but_not_rules_for_common_words() {
+    fn sound_alike_separates_mishearing_from_change_of_mind() {
+        assert!(sounds_alike("tari", "Tauri"));
+        assert!(sounds_alike("jing shuan", "Jingxuan"));
+        assert!(sounds_alike("yap yap", "YapYap"));
+        assert!(sounds_alike("cloud code", "Claude Code"));
+        assert!(!sounds_alike("Tuesday", "Wednesday"));
+        assert!(!sounds_alike("cat", "dog"));
+        assert!(!sounds_alike("five", "seven"));
+        assert!(sounds_alike("人工智慧", "人工智能"));
+        assert!(!sounds_alike("你好", "再见"));
+    }
+
+    #[test]
+    fn learning_needs_two_sightings_before_a_rule_replaces_text() {
         let mut d = Personalization::default();
-        let learned = learn_into(&mut d, "their is tari here", "there is Tauri here");
-        assert_eq!(learned.len(), 2);
-        assert!(!learned[0].rule, "common word must not become a rule");
-        assert!(learned[1].rule);
-        assert_eq!(
-            d.corrections,
-            vec![Correction {
-                heard: "tari".into(),
-                meant: "Tauri".into(),
-                count: 1
-            }]
-        );
+        let learned = learn_observed(&mut d, "their is tari here", "there is Tauri here");
+        assert_eq!(learned.len(), 1, "everyday words are not learned");
+        assert!(!learned[0].rule);
         assert!(d.terms.iter().any(|t| t.text == "Tauri" && t.learned));
-        learn_into(&mut d, "tari again", "Tauri again");
+        assert_eq!(personalize_with(&d, "tari app"), "tari app");
+        let learned = learn_observed(&mut d, "a tari again", "a Tauri again");
+        assert!(learned[0].rule);
         assert_eq!(d.corrections[0].count, 2);
+        assert_eq!(personalize_with(&d, "tari app"), "Tauri app");
         assert_eq!(d.terms.iter().filter(|t| t.text == "Tauri").count(), 1);
+    }
+
+    #[test]
+    fn content_edits_teach_nothing() {
+        let mut d = Personalization::default();
+        assert!(learn_observed(
+            &mut d,
+            "meet on Tuesday at five",
+            "meet on Wednesday at seven"
+        )
+        .is_empty());
+        assert!(learn_observed(&mut d, "send it now", "send it now please").is_empty());
+        assert!(d.terms.is_empty() && d.corrections.is_empty());
+    }
+
+    #[test]
+    fn a_different_fix_for_the_same_word_restarts_its_count() {
+        let mut d = Personalization::default();
+        learn_observed(&mut d, "tari", "Tauri");
+        learn_observed(&mut d, "tari", "Tari");
+        assert!(d.corrections.is_empty() || d.corrections[0].count == 1);
+    }
+
+    #[test]
+    fn full_lists_drop_the_least_used_learned_entry_but_keep_typed_words() {
+        let mut d = Personalization::default();
+        d.terms.push(Term {
+            text: "Typed".into(),
+            learned: false,
+            uses: 0,
+        });
+        for i in 1..MAX_TERMS {
+            d.terms.push(Term {
+                text: format!("learned{i}"),
+                learned: true,
+                uses: 5,
+            });
+        }
+        d.terms[7].uses = 1;
+        let dropped = d.terms[7].text.clone();
+        learn_observed(&mut d, "tari", "Tauri");
+        assert_eq!(d.terms.len(), MAX_TERMS);
+        assert!(d.terms.iter().any(|t| t.text == "Typed"));
+        assert!(d.terms.iter().any(|t| t.text == "Tauri"));
+        assert!(!d.terms.iter().any(|t| t.text == dropped));
+    }
+
+    #[test]
+    fn undo_forgets_rule_and_learned_term_only() {
+        let mut d = data(&["Tauri"], &[("tari", "Tauri")]);
+        d.terms.push(Term {
+            text: "Jingxuan".into(),
+            learned: true,
+            uses: 1,
+        });
+        d.corrections.push(Correction {
+            heard: "jing shuan".into(),
+            meant: "Jingxuan".into(),
+            count: 1,
+        });
+        forget_in(&mut d, "tari", "Tauri");
+        assert!(
+            d.terms.iter().any(|t| t.text == "Tauri"),
+            "typed word survives undo"
+        );
+        assert_eq!(d.corrections.len(), 1);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Compile-time selection of native platform implementations.
 pub(crate) mod app_identity;
 pub(crate) mod clipboard_shared;
+pub(crate) mod field_reader;
 #[cfg(windows)]
 pub(crate) mod insertion_windows;
 #[cfg(windows)]

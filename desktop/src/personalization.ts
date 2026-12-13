@@ -14,9 +14,19 @@ export interface Correction {
 }
 export interface Personalization {
   appContext: boolean;
+  learnCorrections: boolean;
   terms: Term[];
   corrections: Correction[];
 }
+export interface Learned {
+  heard: string;
+  meant: string;
+  /** True once the fix replaces text automatically (seen twice). */
+  rule: boolean;
+}
+/** A learned replace rule is applied after this many sightings. */
+export const RULE_MIN_COUNT = 2;
+
 type Invoke = <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
 
 export const MAX_TERM_CHARS = 64;
@@ -47,4 +57,13 @@ export function addTerms(data: Personalization, input: string): Personalization 
     else terms.push({ text, learned: false, uses: 0 });
   }
   return { ...data, terms };
+}
+
+export function learnedMessage(learned: readonly Learned[]): string {
+  const items = learned.map((item) =>
+    item.heard.toLowerCase() === item.meant.toLowerCase()
+      ? `“${item.meant}”`
+      : `“${item.heard}” → “${item.meant}”`,
+  );
+  return `Learned ${items.join(", ")} from your edit.`;
 }

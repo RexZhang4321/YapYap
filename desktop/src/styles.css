@@ -138,3 +138,6 @@ dialog::backdrop { background: #25384b42; }
 
 
 .vocabulary-list button { padding: 2px 8px; min-height: 0; }
+
+.learned-notice { background: #fff; border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; margin-top: 12px; }
+.learned-notice p { margin: 0 0 8px; }

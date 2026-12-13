@@ -44,7 +44,9 @@ Open **Settings → Vocabulary and context** to add names and terms you use ofte
 
 With **Adapt to the app you're dictating into** on, YapYap notes which kind of app is in front when you start dictating. For a code editor, terminal, chat, email or document app, it adds a one-line description of that kind of app to the request, and adjusts cleanup for chat and code. Only the kind of app is sent, never its name, title or contents.
 
-Your vocabulary stays in a file in its app data folder on this device.
+YapYap also learns from words you fix yourself. For up to a minute after each paste, it rereads that text field on this device. When you change a word it misheard, like "tari" to "Tauri", it adds the spelling to your vocabulary. After you make the same fix twice, it corrects that word for you in later dictations. It only learns from short changes that sound like the original. Rewording, added sentences and edits like "Tuesday" to "Wednesday" are ignored. When it learns something, the main window shows **Learned … · Undo**. Learned fixes are listed in **Settings**, where you can remove them or turn off **Learn from words you correct after dictating**. The field's text is never saved or sent. Password fields and password managers are skipped. It works in apps that expose their text to screen readers, which covers most apps but not some terminals and games.
+
+Your vocabulary and learned fixes stay in a file in YapYap's app data folder on this device.
 
 ## Processing phases
 

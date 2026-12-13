@@ -6,6 +6,7 @@ use tauri::{
 
 mod audio_capture;
 mod cleanup;
+mod correction_watch;
 mod credentials;
 #[cfg(target_os = "macos")]
 mod macos_shortcuts;
@@ -64,7 +65,8 @@ pub fn run() {
         cleanup::cleanup_transcript,
         personalization::capture_dictation_context,
         personalization::personalize_transcript,
-        personalization::learn_correction,
+        personalization::forget_learned,
+        correction_watch::watch_corrections,
         personalization::get_personalization,
         personalization::save_personalization,
         streaming::start_live_stream,

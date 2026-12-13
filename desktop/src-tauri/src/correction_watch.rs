@@ -1,0 +1,383 @@
+//! Learns from corrections the user makes right after a paste. For up to a
+//! minute, the focused field is re-read through the OS accessibility API and
+//! the pasted span is tracked through the user's edits. Field text stays in
+//! memory on this thread and is dropped when the watch ends; only learned word
+//! pairs are stored, locally. Nothing read here is sent anywhere.
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+use tauri::Emitter;
+
+const SETTLE: Duration = Duration::from_millis(400);
+const POLL: Duration = Duration::from_millis(500);
+const WATCH_FOR: Duration = Duration::from_secs(60);
+const MAX_FIELD_CHARS: usize = 200_000;
+const MAX_INSERTED_BYTES: usize = 64 * 1024;
+
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Ends any running watch. The watch still learns from what it saw.
+pub fn cancel() {
+    GENERATION.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Reads the focused editable field. Implementations must return None for
+/// password fields and for fields they cannot read.
+pub trait FieldReader {
+    type Element;
+    fn focused(&self) -> Option<(Self::Element, String)>;
+    fn same(&self, a: &Self::Element, b: &Self::Element) -> bool;
+}
+
+fn normalize(text: &str) -> Vec<char> {
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .chars()
+        .collect()
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Step {
+    Continue,
+    /// The field was emptied (for example a chat message was sent).
+    Finished,
+    /// An edit crossed the pasted span's edges; its words can't be tracked.
+    Lost,
+}
+
+/// Follows the pasted span `[start, end)` through successive field readings.
+pub struct Tracker {
+    prev: Vec<char>,
+    start: usize,
+    end: usize,
+    /// Where text was just deleted inside the span: typing at that spot
+    /// right after (a retyped first or last word) still belongs to the span.
+    deleted_at: Option<usize>,
+}
+
+impl Tracker {
+    pub fn new(inserted: &str, baseline: &str) -> Option<Self> {
+        let needle = normalize(inserted.trim());
+        let hay = normalize(baseline);
+        if needle.is_empty() || hay.len() > MAX_FIELD_CHARS || needle.len() > hay.len() {
+            return None;
+        }
+        // The newest paste is most often the last occurrence.
+        let start = (0..=hay.len() - needle.len())
+            .rev()
+            .find(|&i| hay[i..i + needle.len()] == needle[..])?;
+        Some(Self {
+            end: start + needle.len(),
+            start,
+            prev: hay,
+            deleted_at: None,
+        })
+    }
+
+    pub fn update(&mut self, text: &str) -> Step {
+        let cur = normalize(text);
+        if cur.len() > MAX_FIELD_CHARS {
+            return Step::Lost;
+        }
+        if cur.iter().all(|c| c.is_whitespace()) {
+            return Step::Finished;
+        }
+        let prev = &self.prev;
+        let max = prev.len().min(cur.len());
+        let mut a = 0;
+        while a < max && prev[a] == cur[a] {
+            a += 1;
+        }
+        if a == prev.len() && a == cur.len() {
+            return Step::Continue;
+        }
+        let mut suffix = 0;
+        while suffix < max - a && prev[prev.len() - 1 - suffix] == cur[cur.len() - 1 - suffix] {
+            suffix += 1;
+        }
+        let b = prev.len() - suffix; // edited region in prev: [a, b)
+        let added = cur.len() - suffix - a;
+        let removed = b - a;
+        let pure_insert = removed == 0;
+        // Typing a word (no spaces) where one was just deleted is a retype.
+        let retyped = pure_insert
+            && self.deleted_at == Some(a)
+            && !cur[a..a + added].iter().any(|c| c.is_whitespace());
+        let at_end = a == self.end;
+        let inside = a >= self.start && b <= self.end;
+        let mut deleted_at = None;
+        let step = if retyped || (inside && !(pure_insert && (a == self.start || a == self.end))) {
+            self.end = self.end + added - removed;
+            if added == 0 {
+                deleted_at = Some(a);
+            } else if retyped && at_end {
+                // Keep extending the last word while it is being typed.
+                deleted_at = Some(self.end);
+            }
+            Step::Continue
+        } else if b <= self.start {
+            self.start = self.start + added - removed;
+            self.end = self.end + added - removed;
+            Step::Continue
+        } else if a >= self.end {
+            Step::Continue
+        } else {
+            Step::Lost
+        };
+        self.deleted_at = deleted_at;
+        self.prev = cur;
+        step
+    }
+
+    /// The pasted text as it reads now.
+    pub fn current(&self) -> String {
+        self.prev[self.start..self.end].iter().collect()
+    }
+}
+
+/// Watches one paste; returns the edited span, or None if it can't be told.
+pub fn watch<R: FieldReader>(
+    reader: &R,
+    inserted: &str,
+    stop: impl Fn() -> bool,
+    wait: impl Fn(Duration),
+    now: impl Fn() -> Instant,
+) -> Option<String> {
+    wait(SETTLE);
+    let (element, baseline) = reader.focused()?;
+    let mut tracker = Tracker::new(inserted, &baseline)?;
+    let deadline = now() + WATCH_FOR;
+    while !stop() && now() < deadline {
+        wait(POLL);
+        let Some((current, text)) = reader.focused() else {
+            break; // focus left or the field became unreadable
+        };
+        if !reader.same(&element, &current) {
+            break;
+        }
+        match tracker.update(&text) {
+            Step::Continue => {}
+            Step::Finished => break,
+            Step::Lost => return None,
+        }
+    }
+    Some(tracker.current())
+}
+
+/// Called by the UI after a paste was sent. Returns at once; the watch runs
+/// on its own thread and emits `personalization-learned` when it learns.
+#[tauri::command]
+pub fn watch_corrections(app: tauri::AppHandle, text: String) {
+    if text.len() > MAX_INSERTED_BYTES || !crate::personalization::learning_enabled() {
+        return;
+    }
+    if crate::platform::app_identity::frontmost_app_id().is_some_and(|id| private_app(&id)) {
+        return;
+    }
+    let generation = GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
+    std::thread::spawn(move || {
+        // The reader (and its COM apartment) ends with this block.
+        let edited = {
+            let Some(reader) = crate::platform::field_reader::Reader::new() else {
+                return;
+            };
+            watch(
+                &reader,
+                &text,
+                || GENERATION.load(Ordering::Acquire) != generation,
+                std::thread::sleep,
+                Instant::now,
+            )
+        };
+        let Some(edited) = edited else { return };
+        if edited.trim() == text.trim() {
+            return;
+        }
+        let learned = crate::personalization::learn_from_edit(&text, &edited);
+        if !learned.is_empty() {
+            let _ = app.emit("personalization-learned", learned);
+        }
+    });
+}
+
+/// Apps whose fields are never read, even when not marked as passwords.
+fn private_app(id: &str) -> bool {
+    let id = id.to_lowercase();
+    [
+        "1password",
+        "keepass",
+        "bitwarden",
+        "lastpass",
+        "dashlane",
+        "enpass",
+        "keeper",
+        "com.apple.keychainaccess",
+        "com.apple.passwords",
+        "agilebits",
+        "nordpass",
+        "proton",
+    ]
+    .iter()
+    .any(|name| id.contains(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    fn track(inserted: &str, readings: &[&str]) -> Option<String> {
+        let mut tracker = Tracker::new(inserted, readings[0])?;
+        for text in &readings[1..] {
+            match tracker.update(text) {
+                Step::Continue => {}
+                Step::Finished => break,
+                Step::Lost => return None,
+            }
+        }
+        Some(tracker.current())
+    }
+
+    #[test]
+    fn follows_a_replaced_word_inside_the_paste() {
+        assert_eq!(
+            track(
+                "built with tari today",
+                &["Hi, built with tari today", "Hi, built with Tauri today"]
+            ),
+            Some("built with Tauri today".into())
+        );
+    }
+
+    #[test]
+    fn typing_before_or_after_the_paste_is_not_part_of_it() {
+        assert_eq!(
+            track(
+                "uses tari",
+                &[
+                    "Note: uses tari",
+                    "Note: uses Tauri",
+                    "Big note: uses Tauri",
+                    "Big note: uses Tauri and Rust"
+                ]
+            ),
+            Some("uses Tauri".into())
+        );
+    }
+
+    #[test]
+    fn retyping_the_last_word_after_deleting_it_stays_in_the_span() {
+        assert_eq!(
+            track(
+                "built with tari",
+                &[
+                    "built with tari",
+                    "built with ",
+                    "built with Tau",
+                    "built with Tauri"
+                ]
+            ),
+            Some("built with Tauri".into())
+        );
+    }
+
+    #[test]
+    fn retyping_the_first_word_after_deleting_it_stays_in_the_span() {
+        assert_eq!(
+            track("tari rocks", &["> tari rocks", ">  rocks", "> Tauri rocks"]),
+            Some("Tauri rocks".into())
+        );
+    }
+
+    #[test]
+    fn an_edit_across_the_edge_cannot_be_tracked() {
+        assert_eq!(track("uses tari", &["Note: uses tari", "Notes tari"]), None);
+    }
+
+    #[test]
+    fn a_cleared_field_ends_the_watch_with_the_last_reading() {
+        assert_eq!(
+            track(
+                "see you at tari",
+                &["see you at tari", "see you at Tauri", ""]
+            ),
+            Some("see you at Tauri".into())
+        );
+    }
+
+    #[test]
+    fn windows_line_endings_match_the_pasted_newlines() {
+        assert_eq!(
+            track("one\ntwo tari", &["one\r\ntwo tari", "one\r\ntwo Tauri"]),
+            Some("one\ntwo Tauri".into())
+        );
+    }
+
+    #[test]
+    fn a_paste_missing_from_the_field_is_not_watched() {
+        assert!(Tracker::new("hello", "goodbye").is_none());
+    }
+
+    struct Fake {
+        readings: RefCell<Vec<(u32, String)>>,
+    }
+    impl FieldReader for Fake {
+        type Element = u32;
+        fn focused(&self) -> Option<(u32, String)> {
+            let mut r = self.readings.borrow_mut();
+            if r.len() > 1 {
+                Some(r.remove(0))
+            } else {
+                r.first().cloned()
+            }
+        }
+        fn same(&self, a: &u32, b: &u32) -> bool {
+            a == b
+        }
+    }
+
+    fn run(readings: &[(u32, &str)], stop_after: u32) -> Option<String> {
+        let fake = Fake {
+            readings: RefCell::new(readings.iter().map(|(e, t)| (*e, t.to_string())).collect()),
+        };
+        let polls = Cell::new(0u32);
+        let clock = Cell::new(Instant::now());
+        watch(
+            &fake,
+            "a tari b",
+            || polls.get() >= stop_after,
+            |d| {
+                polls.set(polls.get() + 1);
+                clock.set(clock.get() + d);
+            },
+            || clock.get(),
+        )
+    }
+
+    #[test]
+    fn watch_stops_when_focus_moves_and_keeps_what_it_saw() {
+        assert_eq!(
+            run(
+                &[(1, "a tari b"), (1, "a Tauri b"), (2, "other field")],
+                100
+            ),
+            Some("a Tauri b".into())
+        );
+    }
+
+    #[test]
+    fn watch_ends_on_a_new_dictation_and_after_its_time_limit() {
+        assert_eq!(
+            run(&[(1, "a tari b"), (1, "a Tauri b")], 3),
+            Some("a Tauri b".into())
+        );
+        // 60 s of 0.5 s polls ends the watch even if nothing else happens.
+        assert_eq!(run(&[(1, "a tari b")], u32::MAX), Some("a tari b".into()));
+    }
+
+    #[test]
+    fn password_managers_are_never_watched() {
+        assert!(private_app("1Password.exe"));
+        assert!(private_app("com.bitwarden.desktop"));
+        assert!(!private_app("slack.exe"));
+    }
+}

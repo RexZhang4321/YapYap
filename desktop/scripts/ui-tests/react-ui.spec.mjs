@@ -927,3 +927,26 @@ test("vocabulary settings add and remove terms, and dictation applies personaliz
   const saved = await page.evaluate(() => window.__fixtureIPC.state.personalization);
   expect(saved.terms.map((t) => t.text)).toEqual(["YapYap"]);
 });
+
+test("a paste starts a correction watch, and a learned fix can be undone from the home screen", async ({ page }) => {
+  await ready(page);
+  await dictate(page);
+  await expect.poll(async () => (await snapshot(page)).commands).toContain("watch_corrections");
+  await page.evaluate(() => {
+    const p = window.__fixtureIPC.state.personalization;
+    p.terms.push({ text: "Tauri", learned: true, uses: 1 });
+    p.corrections.push({ heard: "tari", meant: "Tauri", count: 1 });
+    window.__fixtureIPC.emitEvent("personalization-learned", [{ heard: "tari", meant: "Tauri", rule: false }]);
+  });
+  const notice = page.getByRole("status", { name: "Learned words" });
+  await expect(notice).toContainText("Learned “tari” → “Tauri” from your edit.");
+  await page.locator("#open-settings").click();
+  await expect(page.getByRole("list", { name: "Learned fixes" })).toContainText("seen once");
+  await expect(page.getByRole("checkbox", { name: /Learn from words you correct/ })).toBeChecked();
+  await page.locator("#settings-close").click();
+  await notice.getByRole("button", { name: "Undo" }).click();
+  await expect(notice).toContainText("Undone");
+  const saved = await page.evaluate(() => window.__fixtureIPC.state.personalization);
+  expect(saved.terms).toEqual([]);
+  expect(saved.corrections).toEqual([]);
+});
