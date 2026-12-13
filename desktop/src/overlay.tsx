@@ -4,10 +4,49 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { openApp } from "#platform";
 import {
+  OVERLAY_BASE,
   OverlayReceiver,
+  clampOverlay,
+  overlayGrows,
+  overlayLimits,
   overlayPresentation,
+  type OverlaySize,
   type OverlaySnapshot,
 } from "./overlayState";
+
+// Measure the size the content needs: its natural one-line width, then the
+// height it takes at the width the overlay may grow to.
+function measure(
+  main: HTMLElement,
+  text: HTMLElement,
+  grows: boolean,
+): OverlaySize {
+  const limits = overlayLimits({
+    width: screen.availWidth,
+    height: screen.availHeight,
+  });
+  const style = main.style.cssText;
+  main.style.height = "auto";
+  main.style.width = "max-content";
+  // A live transcript wraps at whatever width the title and hint need.
+  if (!grows) text.style.display = "none";
+  const width = clampOverlay(
+    main.getBoundingClientRect().width,
+    OVERLAY_BASE.width,
+    limits.width,
+  );
+  text.style.display = "";
+  main.style.width = `${width}px`;
+  const height = grows
+    ? clampOverlay(
+        main.getBoundingClientRect().height,
+        OVERLAY_BASE.height,
+        limits.height,
+      )
+    : OVERLAY_BASE.height;
+  main.style.cssText = style;
+  return { width, height };
+}
 import "./overlay.css";
 
 export function Overlay() {
@@ -24,7 +63,28 @@ export function Overlay() {
   });
   const [failed, setFailed] = useState(false);
   const text = useRef<HTMLParagraphElement>(null);
+  const main = useRef<HTMLElement>(null);
+  const fitted = useRef<string>("");
   const copy = overlayPresentation(snapshot);
+  const title = failed ? openApp : copy.title;
+  const grows = overlayGrows(snapshot, copy);
+  useLayoutEffect(() => {
+    if (snapshot.phase === "hidden") {
+      // The native side returns a hidden overlay to its base size.
+      fitted.current = "";
+      return;
+    }
+    if (!main.current || !text.current) return;
+    const size = measure(main.current, text.current, grows);
+    const key = `${size.width}x${size.height}`;
+    if (key === fitted.current) return;
+    fitted.current = key;
+    invoke("fit_overlay", { width: size.width, height: size.height }).catch(
+      () => {
+        fitted.current = "";
+      },
+    );
+  }, [snapshot.phase, title, copy.label, copy.text, copy.hint, grows]);
   useLayoutEffect(() => {
     if (text.current) text.current.scrollTop = text.current.scrollHeight;
   }, [copy.text]);
@@ -59,6 +119,7 @@ export function Overlay() {
   return (
     <main
       id="overlay"
+      ref={main}
       data-phase={snapshot.phase}
       data-warning={String(copy.warning)}
       role="status"
@@ -66,9 +127,7 @@ export function Overlay() {
     >
       <header>
         <span className="signal" aria-hidden="true" />
-        <h1 id="overlay-title">
-          {failed ? openApp : copy.title}
-        </h1>
+        <h1 id="overlay-title">{title}</h1>
         <span className="brand" id="overlay-label">
           {copy.label}
         </span>

@@ -31,7 +31,8 @@ fn show_main_window(app: &tauri::AppHandle) -> tauri::Result<()> {
 }
 
 fn command_available(webview: &str, command: &str) -> bool {
-    webview == "main" || (webview == "overlay" && command == "overlay_snapshot")
+    webview == "main"
+        || (webview == "overlay" && matches!(command, "overlay_snapshot" | "fit_overlay"))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -39,6 +40,7 @@ pub fn run() {
     let commands: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
         overlay::claim_overlay,
         overlay::overlay_snapshot,
+        overlay::fit_overlay,
         overlay::update_overlay,
         insertion::capture_target,
         insertion::capture_dictation_target,
@@ -167,8 +169,8 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn overlay_reads_only_its_snapshot() {
-        for command in ["overlay_snapshot"] {
+    fn overlay_reads_only_its_snapshot_and_fits_itself() {
+        for command in ["overlay_snapshot", "fit_overlay"] {
             assert!(super::command_available("overlay", command));
             assert!(!super::command_available("unknown", command));
         }
@@ -181,6 +183,7 @@ mod tests {
             "copy_test_text",
             "insert_dictation_text",
             "update_overlay",
+            "claim_overlay",
         ] {
             assert!(!super::command_available("overlay", command));
             assert!(super::command_available("main", command));

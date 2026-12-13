@@ -835,3 +835,58 @@ test("overlay renders literal text, ignores stale revisions, scrolls to the tail
   await expect(page.locator("#overlay-title")).toHaveText("Listening");
   await expect(page.locator("#overlay-text")).toHaveText("Recovered preview");
 });
+
+test.describe("overlay on a 1920x1080 screen", () => {
+test.use({ viewport: { width: 440, height: 148 } });
+test("overlay is see-through and grows to show a long message in full", async ({ page }) => {
+  await page.addInitScript(() => {
+    const callbacks = new Map();
+    let sequence = 0, handler;
+    window.__fits = [];
+    // The overlay window is small; the monitor it sits on is not.
+    Object.defineProperty(screen, "availWidth", { get: () => 1920 });
+    Object.defineProperty(screen, "availHeight", { get: () => 1040 });
+    window.__overlayFixture = {
+      receive(snapshot) {
+        callbacks.get(handler)?.({ event: "overlay-state", id: 1, payload: snapshot });
+      },
+    };
+    window.__TAURI_INTERNALS__ = {
+      transformCallback(callback) { const id = ++sequence; callbacks.set(id, callback); return id; },
+      unregisterCallback(id) { callbacks.delete(id); },
+      invoke(command, args) {
+        if (command === "plugin:event|listen") { handler = args.handler; return Promise.resolve(1); }
+        if (command === "fit_overlay") window.__fits.push(args);
+        if (command === "overlay_snapshot")
+          return Promise.resolve({ epoch: 1, revision: 0, phase: "hidden", text: "", preview: "off", hasGap: false, notice: "", pasteKey: "", escapeKey: false });
+        return Promise.resolve();
+      },
+    };
+  });
+  await page.goto("/overlay.html");
+  await expect(page.locator("#overlay-title")).toHaveText("Ready to dictate");
+  const base = { epoch: 1, text: "", preview: "off", hasGap: false, notice: "", pasteKey: "", escapeKey: true };
+  const background = await page.locator("#overlay").evaluate((element) => getComputedStyle(element).backgroundColor);
+  const alpha = Number(/rgba\(.*,\s*([\d.]+)\)/.exec(background)?.[1] ?? 1);
+  expect(alpha).toBeGreaterThan(0.5);
+  expect(alpha).toBeLessThan(1);
+  expect(await page.evaluate(() => getComputedStyle(document.body).backgroundColor)).toBe("rgba(0, 0, 0, 0)");
+
+  const live = "word ".repeat(300);
+  await page.evaluate((s) => window.__overlayFixture.receive(s), { ...base, revision: 1, phase: "recording", preview: "listening", text: live });
+  await expect.poll(() => page.evaluate(() => window.__fits.length)).toBe(1);
+  expect(await page.evaluate(() => window.__fits[0])).toEqual({ width: 440, height: 148 });
+
+  const notice = "OpenAI rejected the request because the account has reached its usage limit for this billing period and needs a new payment method before it can continue transcribing.";
+  await page.evaluate((s) => window.__overlayFixture.receive(s), { ...base, revision: 2, phase: "error", notice });
+  await expect.poll(() => page.evaluate(() => window.__fits.length)).toBe(2);
+  const { fit, screen } = await page.evaluate(() => ({ fit: window.__fits[1], screen: { width: window.screen.availWidth, height: window.screen.availHeight } }));
+  expect(fit.width).toBeGreaterThan(440);
+  expect(fit.width).toBeLessThanOrEqual(Math.floor(screen.width * 0.6));
+  expect(fit.height).toBeLessThanOrEqual(Math.max(148, Math.floor(screen.height * 0.4)));
+  // At the requested size the whole message shows without scrolling.
+  await page.setViewportSize(fit);
+  await expect(page.locator("#overlay-text")).toHaveText(notice);
+  expect(await page.locator("#overlay-text").evaluate((element) => element.scrollHeight <= element.clientHeight + 1)).toBe(true);
+});
+});

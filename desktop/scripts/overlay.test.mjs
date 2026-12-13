@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { OverlayController, OverlayReceiver, overlayPhase, overlayContent, overlayPresentation, overlayNotice, MAX_OVERLAY_TEXT, MAX_OVERLAY_NOTICE } from '../src/overlayState.ts';
+import { OverlayController, OverlayReceiver, overlayPhase, overlayContent, overlayPresentation, overlayNotice, overlayLimits, overlayGrows, clampOverlay, OVERLAY_BASE, MAX_OVERLAY_TEXT, MAX_OVERLAY_NOTICE } from '../src/overlayState.ts';
 import { TranscriptionSession } from '../src/transcriptionSession.ts';
 import { LiveTranscription } from '../src/liveTranscription.ts';
 import { encodeWav } from '../src/audioCapture.ts';
@@ -251,4 +251,21 @@ test('overlay notices are the first sentence, bounded, and validated by the rece
   assert.equal(receiver.accept({ ...error, escapeKey: 'yes' }), false);
   assert.equal(receiver.accept({ ...error, phase: 'hidden', revision: 2 }), false);
   assert.equal(receiver.accept(error), true);
+});
+
+test('overlay grows for messages up to a share of the screen, but not for a live transcript', () => {
+  assert.deepEqual(overlayLimits({ width: 1920, height: 1040 }), { width: 1152, height: 416 });
+  assert.deepEqual(overlayLimits({ width: 600, height: 200 }), OVERLAY_BASE);
+  assert.equal(clampOverlay(10, 440, 1152), 440);
+  assert.equal(clampOverlay(700.2, 440, 1152), 701);
+  assert.equal(clampOverlay(5000, 440, 1152), 1152);
+  const grows = (content) => overlayGrows(content, overlayPresentation(content));
+  const live = { state: 'listening', text: 'words so far', hasGap: false };
+  assert.equal(grows(overlayContent('recording', live)), false);
+  assert.equal(grows(overlayContent('processing', live)), false);
+  assert.equal(grows(overlayContent('recording')), true);
+  assert.equal(grows(overlayContent('hidden')), false);
+  assert.equal(grows(overlayContent('error', live, { notice: 'A long reason.', pasteKey: '', escapeKey: true })), true);
+  // A failed preview shows its notice instead of the words, so it may grow.
+  assert.equal(grows(overlayContent('recording', { ...live, state: 'failed', text: '' }, { notice: 'Live preview stopped.', pasteKey: '', escapeKey: false })), true);
 });

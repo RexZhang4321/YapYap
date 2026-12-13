@@ -1,7 +1,9 @@
-:root { font-family: "Segoe UI Variable Text", "Segoe UI", sans-serif; color: #f4faf9; background: #183c3c; font-synthesis: none; }
+:root { font-family: "Segoe UI Variable Text", "Segoe UI", sans-serif; color: #f4faf9; background: transparent; font-synthesis: none; }
+html, body { background: transparent; }
 * { box-sizing: border-box; }
-body { margin: 0; user-select: none; }
-main { height: 148px; padding: 13px 17px; border: 1px solid #4a7775; border-top: 3px solid #65d4c7; display: flex; flex-direction: column; gap: 8px; overflow: hidden; }
+body { margin: 0; user-select: none; overflow: hidden; }
+/* The window is transparent and click-through; only this panel is drawn, see-through so the app underneath stays visible. */
+main { width: 100vw; height: 100vh; padding: 13px 17px; background: rgba(24, 60, 60, 0.78); border: 1px solid rgba(101, 160, 155, 0.55); border-top: 3px solid #65d4c7; border-radius: 6px; text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45); display: flex; flex-direction: column; gap: 8px; overflow: hidden; }
 header { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
 h1 { font-size: 14px; font-weight: 600; margin: 0; }
 .brand { margin-left: auto; font-size: 11px; color: #c1dfda; flex-shrink: 0; padding: 2px 6px; border: 1px solid #568783; border-radius: 3px; }
