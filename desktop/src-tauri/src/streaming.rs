@@ -150,11 +150,12 @@ pub fn start_live_stream(
             _ = cancelled.changed() => {},
             result = async {
                 let requested = Instant::now();
-                let (socket, warm) = match take_warm().await {
-                    Some(socket) => (socket, true),
-                    None => (OpenAiStreamingSTT.connect().await?, false),
+                let (socket, configured) = match take_warm().await {
+                    Some((socket, config)) => (socket, Some(config)),
+                    None => (OpenAiStreamingSTT.connect().await?, None),
                 };
-                stream(socket, receiver, &id, &emit, Setup { warm, requested }).await
+                let setup = Setup { warm: configured.is_some(), requested, configured };
+                stream(socket, receiver, &id, &emit, setup).await
             } => {
                 if let Err(code) = result {
                     let mut event = LiveEvent::status(&id, "error"); event.code = Some(code);
@@ -353,10 +354,12 @@ fn provider_event(value: &Value, id: &str) -> Result<Option<LiveEvent>, String> 
     Ok(Some(event))
 }
 
-#[derive(Clone, Copy)]
 struct Setup {
     warm: bool,
     requested: Instant,
+    /// The session.update a pre-warmed socket was configured with. If the
+    /// configuration has changed since (for example personal hints), it is resent.
+    configured: Option<Message>,
 }
 impl Setup {
     fn ready(&self, id: &str) -> LiveEvent {
@@ -371,9 +374,10 @@ impl Setup {
 /// Any other provider event before that is ignored; errors are classified as usual.
 async fn configure<S: AsyncRead + AsyncWrite + Unpin>(
     socket: &mut WebSocketStream<S>,
-) -> Result<(), String> {
+) -> Result<Message, String> {
+    let config = configuration();
     timeout(NETWORK_TIMEOUT, async {
-        socket.send(configuration()).await.map_err(socket_error)?;
+        socket.send(config.clone()).await.map_err(socket_error)?;
         loop {
             match socket
                 .next()
@@ -385,7 +389,7 @@ async fn configure<S: AsyncRead + AsyncWrite + Unpin>(
                     let value: Value = serde_json::from_str(&text)
                         .map_err(|_| "live_response_invalid".to_string())?;
                     if provider_event(&value, "warm")?.is_some_and(|event| event.kind == "ready") {
-                        return Ok(());
+                        return Ok(config.clone());
                     }
                 }
                 Message::Close(_) => return Err("live_disconnected".to_string()),
@@ -465,6 +469,7 @@ async fn keep_warm<S: AsyncRead + AsyncWrite + Unpin>(
 
 struct Warm {
     epoch: u64,
+    config: Message,
     take: oneshot::Sender<oneshot::Sender<Socket>>,
     alive: Arc<Mutex<SystemTime>>,
 }
@@ -479,39 +484,33 @@ static WARMING: AtomicBool = AtomicBool::new(false);
 /// Bumped when the key changes, so a socket opened with an old key is discarded.
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 static FAILURES: AtomicU64 = AtomicU64::new(0);
-/// A text input has had focus recently (see `watch_text_focus`).
-static FOCUSED: AtomicBool = AtomicBool::new(false);
+/// The user has used the keyboard or mouse recently (see `watch_user_activity`).
+static USER_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Dictations in progress; the next connection is opened only after they end.
 static ACTIVE: AtomicU64 = AtomicU64::new(0);
 
-const FOCUS_POLL: Duration = Duration::from_millis(750);
-/// How long a connection stays ready after text input loses focus.
-const FOCUS_GRACE: Duration = Duration::from_secs(30);
+const ACTIVITY_POLL: Duration = Duration::from_secs(1);
+/// A connection stays ready until the user has been idle this long.
+const ACTIVE_WINDOW: Duration = Duration::from_secs(3 * 60);
 
-fn keep_ready(focused_now: bool, last_focused: Option<Instant>, now: Instant) -> bool {
-    focused_now || last_focused.is_some_and(|at| now.saturating_duration_since(at) < FOCUS_GRACE)
+fn keep_ready(idle: Option<Duration>) -> bool {
+    idle.is_some_and(|idle| idle < ACTIVE_WINDOW)
 }
 
-/// Keeps a connection ready only while a text input is focused, and for
-/// `FOCUS_GRACE` after focus leaves it. Polls a cheap platform focus hint only
-/// while live transcription is wanted.
-pub(crate) fn watch_text_focus(app: tauri::AppHandle) {
+/// Keeps a connection ready only while the user is at the computer: any
+/// keyboard or mouse input in the last `ACTIVE_WINDOW`, in any app. Once they
+/// have been idle that long, the connection is closed. Polls only a last-input
+/// timestamp, and only while live transcription is wanted.
+pub(crate) fn watch_user_activity() {
     tauri::async_runtime::spawn(async move {
-        let mut last_focused: Option<Instant> = None;
         loop {
-            tokio::time::sleep(FOCUS_POLL).await;
+            tokio::time::sleep(ACTIVITY_POLL).await;
             if !WANTED.load(Ordering::Acquire) {
-                last_focused = None;
-                FOCUSED.store(false, Ordering::Release);
+                USER_ACTIVE.store(false, Ordering::Release);
                 continue;
             }
-            let focused = crate::platform::insertion::text_input_focused(&app).await;
-            let now = Instant::now();
-            if focused {
-                last_focused = Some(now);
-            }
-            let ready = keep_ready(focused, last_focused, now);
-            FOCUSED.store(ready, Ordering::Release);
+            let ready = keep_ready(crate::user_activity::idle_for());
+            USER_ACTIVE.store(ready, Ordering::Release);
             if ready {
                 prewarm();
             } else {
@@ -539,7 +538,7 @@ fn warm_available() -> bool {
         .unwrap_or(false)
 }
 
-async fn take_warm() -> Option<Socket> {
+async fn take_warm() -> Option<(Socket, Message)> {
     let warm = WARM.lock().ok()?.take()?;
     if warm.epoch != EPOCH.load(Ordering::Acquire) {
         return None;
@@ -550,7 +549,8 @@ async fn take_warm() -> Option<Socket> {
     }
     let (reply, socket) = oneshot::channel();
     warm.take.send(reply).ok()?;
-    timeout(WARM_HANDOFF, socket).await.ok()?.ok()
+    let socket = timeout(WARM_HANDOFF, socket).await.ok()?.ok()?;
+    Some((socket, warm.config))
 }
 
 /// Permanent failures stop retrying until the key or preference changes.
@@ -571,7 +571,7 @@ fn retryable(code: &str) -> bool {
 /// one is being opened, or live transcription is not wanted.
 fn prewarm() {
     if !WANTED.load(Ordering::Acquire)
-        || !FOCUSED.load(Ordering::Acquire)
+        || !USER_ACTIVE.load(Ordering::Acquire)
         || ACTIVE.load(Ordering::Acquire) > 0
         || warm_available()
         || WARMING.swap(true, Ordering::AcqRel)
@@ -582,12 +582,12 @@ fn prewarm() {
     tauri::async_runtime::spawn(async move {
         let connected = async {
             let mut socket = OpenAiStreamingSTT.connect().await?;
-            configure(&mut socket).await?;
-            Ok::<_, String>(socket)
+            let config = configure(&mut socket).await?;
+            Ok::<_, String>((socket, config))
         }
         .await;
-        let socket = match connected {
-            Ok(socket) => socket,
+        let (socket, config) = match connected {
+            Ok(connected) => connected,
             Err(code) => {
                 WARMING.store(false, Ordering::Release);
                 if EPOCH.load(Ordering::Acquire) != epoch {
@@ -620,6 +620,7 @@ fn prewarm() {
             }
             *slot = Some(Warm {
                 epoch,
+                config,
                 take,
                 alive: alive.clone(),
             });
@@ -659,12 +660,14 @@ async fn stream<S: AsyncRead + AsyncWrite + Unpin>(
     emit: &impl Fn(LiveEvent) -> Result<(), String>,
     setup: Setup,
 ) -> Result<(), String> {
-    // A pre-warmed socket has already been configured and acknowledged.
-    let mut ready = setup.warm;
+    // A pre-warmed socket has already been configured and acknowledged, unless
+    // the configuration changed while it waited.
+    let config = configuration();
+    let mut ready = setup.configured.as_ref() == Some(&config);
     if ready {
         emit(setup.ready(id))?;
     } else {
-        timeout(NETWORK_TIMEOUT, socket.send(configuration()))
+        timeout(NETWORK_TIMEOUT, socket.send(config))
             .await
             .map_err(|_| "live_timeout".to_string())?
             .map_err(socket_error)?;
@@ -752,6 +755,7 @@ mod tests {
         Setup {
             warm: false,
             requested: Instant::now(),
+            configured: None,
         }
     }
 
@@ -784,6 +788,7 @@ mod tests {
         let setup = Setup {
             warm: true,
             requested: Instant::now(),
+            configured: Some(configuration()),
         };
         let task = tokio::spawn(async move {
             stream(
@@ -809,6 +814,34 @@ mod tests {
             assert_eq!(events[0].warm, Some(true));
             assert!(events[0].setup_ms.is_some());
         }
+        drop(sender);
+        assert!(task.await.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn warm_socket_with_outdated_configuration_is_reconfigured_before_audio() {
+        let (client, mut server) = sockets().await;
+        let (sender, receiver) = mpsc::channel(QUEUE_SIZE);
+        let setup = Setup {
+            warm: true,
+            requested: Instant::now(),
+            configured: Some(Message::Text("old configuration".into())),
+        };
+        let task =
+            tokio::spawn(
+                async move { stream(client, receiver, "fixture", &|_| Ok(()), setup).await },
+            );
+        sender.send(Input::Audio(vec![7; 4_800])).await.unwrap();
+        assert_eq!(server.next().await.unwrap().unwrap(), configuration());
+        server
+            .send(Message::Text(
+                json!({"type":"session.updated"}).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        let append: Value =
+            serde_json::from_str(server.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(append["type"], "input_audio_buffer.append");
         drop(sender);
         assert!(task.await.unwrap().is_ok());
     }
@@ -905,12 +938,11 @@ mod tests {
     }
 
     #[test]
-    fn connection_stays_ready_only_during_and_shortly_after_text_focus() {
-        let now = Instant::now() + Duration::from_secs(120);
-        assert!(keep_ready(true, None, now));
-        assert!(!keep_ready(false, None, now));
-        assert!(keep_ready(false, Some(now - Duration::from_secs(10)), now));
-        assert!(!keep_ready(false, Some(now - FOCUS_GRACE), now));
+    fn connection_stays_ready_only_while_the_user_is_active() {
+        assert!(keep_ready(Some(Duration::from_secs(5))));
+        assert!(keep_ready(Some(ACTIVE_WINDOW - Duration::from_secs(1))));
+        assert!(!keep_ready(Some(ACTIVE_WINDOW)));
+        assert!(!keep_ready(None));
     }
 
     #[test]

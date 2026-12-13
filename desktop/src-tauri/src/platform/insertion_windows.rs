@@ -59,7 +59,6 @@ struct Input {
 #[link(name = "user32")]
 unsafe extern "system" {
     fn GetForegroundWindow() -> isize;
-    fn GetClassNameW(hwnd: isize, name: *mut u16, max: i32) -> i32;
     fn GetWindowThreadProcessId(hwnd: isize, process_id: *mut u32) -> u32;
     fn GetGUIThreadInfo(thread_id: u32, info: *mut GuiThreadInfo) -> i32;
     fn GetAsyncKeyState(key: i32) -> i16;
@@ -146,38 +145,6 @@ fn target() -> Result<Target, String> {
             caret: (info.caret != 0).then_some(info.caret_rect),
         })
     }
-}
-
-/// Cheap hint that the user is probably about to type, used only to decide
-/// whether to keep a live connection ready. A system caret in the foreground
-/// thread marks a native text input. Chromium and Electron windows draw their
-/// own caret, so they count while in front. Never reads text or titles.
-pub(crate) async fn text_input_focused(_app: &tauri::AppHandle) -> bool {
-    unsafe {
-        let window = GetForegroundWindow();
-        if window == 0 {
-            return false;
-        }
-        let mut pid = 0u32;
-        let thread_id = GetWindowThreadProcessId(window, &mut pid);
-        if pid == std::process::id() {
-            return false;
-        }
-        let mut info = GuiThreadInfo {
-            size: size_of::<GuiThreadInfo>() as u32,
-            ..Default::default()
-        };
-        if GetGUIThreadInfo(thread_id, &mut info) != 0 && info.caret != 0 {
-            return true;
-        }
-        let mut class = [0u16; 64];
-        let length = GetClassNameW(window, class.as_mut_ptr(), class.len() as i32);
-        length > 0 && chromium_class(&String::from_utf16_lossy(&class[..length as usize]))
-    }
-}
-
-fn chromium_class(name: &str) -> bool {
-    name.starts_with("Chrome_WidgetWin_")
 }
 
 #[tauri::command]
@@ -741,12 +708,6 @@ mod tests {
                 bottom: 30,
             }),
         }
-    }
-
-    #[test]
-    fn chromium_windows_count_as_possible_text_input() {
-        assert!(chromium_class("Chrome_WidgetWin_1"));
-        assert!(!chromium_class("Notepad"));
     }
 
     #[test]

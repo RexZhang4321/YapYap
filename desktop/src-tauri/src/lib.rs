@@ -20,6 +20,7 @@ mod streaming;
 mod transcription;
 #[cfg(desktop)]
 mod updater;
+mod user_activity;
 
 fn show_main_window(app: &tauri::AppHandle) -> tauri::Result<()> {
     if let Some(window) = app.get_webview_window("main") {
@@ -135,7 +136,7 @@ pub fn run() {
                 })
                 .build(app)?;
             updater::start_background_checks(app.handle());
-            streaming::watch_text_focus(app.handle().clone());
+            streaming::watch_user_activity();
             Ok(())
         })
         .on_window_event(|window, event| {
