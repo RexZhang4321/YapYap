@@ -367,10 +367,27 @@ test(`live-only dictation retains recording and retries full audio on ${port}`, 
   expect((await snapshot(page)).commands.filter(command => command === "transcribe_recording")).toHaveLength(1);
 });
 
+test(`automatic mode uses completed live words and records its decision on ${port}`, async ({ page }) => {
+  await ready(page, "", port);
+  await page.locator("#full-audio-enabled").check();
+  await page.locator("#main-cleanup-enabled").check();
+  await expect(page.locator("#auto-decide-enabled")).toBeChecked();
+  await dictate(page);
+  await expect(page.locator("#dictation-status")).toHaveText("Inserted");
+  const state = await snapshot(page);
+  expect(state.commands).toContain("start_live_stream");
+  expect(state.commands).not.toContain("transcribe_recording");
+  expect(state.session.transcript).toBe(provisional);
+  await expect(page.locator("#timing-transcription")).toHaveText("Skipped");
+  await expect(page.locator("#timing-decision")).toContainText("used completed live words");
+  await expect(page.locator("#timing-auto-summary")).toContainText("1 automatic dictation");
+});
+
 test(`cleanup failure inserts the original and retains it on ${port}`, async ({ page }) => {
   await ready(page, "", port);
   await page.locator("#full-audio-enabled").check();
   await page.locator("#main-cleanup-enabled").check();
+  await page.locator("#auto-decide-enabled").uncheck();
   await dictate(page, "immediate", "error");
   await expect(page.locator("#dictation-status")).toHaveText("Inserted");
   const state = await snapshot(page);

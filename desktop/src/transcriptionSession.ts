@@ -1,5 +1,6 @@
 import { isInsertionCode } from "./insertion.ts";
 import { ProcessingTimings } from "./processingTimings.ts";
+import { decideCleanup, type CleanupDecision, type TranscriptSource } from "./autoDecision.ts";
 
 export const MAX_AUDIO_BYTES = 25_000_000;
 
@@ -66,6 +67,9 @@ export class TranscriptionSession {
   inserting = false;
   stalled = false;
   metrics: ProcessingTimings | null = null;
+  // Outcome of the on-device decisions for the current dictation. No text.
+  cleanupDecision: CleanupDecision | null = null;
+  transcriptSource: TranscriptSource | null = null;
   // Session-only recovery, deliberately never persisted as history.
   readonly retainedResults: RetainedResult[] = [];
   private generation = 0;
@@ -73,6 +77,7 @@ export class TranscriptionSession {
   private automaticInsertion = true;
   private cleanupEnabled = false;
   private fullAudioEnabled = true;
+  private autoDecide = false;
   private readonly pendingWaits = new Set<() => void>();
   private readonly provider: (audio: Uint8Array) => Promise<string>;
   private readonly changed: () => void;
@@ -91,6 +96,7 @@ export class TranscriptionSession {
   get outputText(): string { return this.cleanedTranscript ?? this.transcript; }
   get usesCleanup(): boolean { return this.cleanupEnabled; }
   get usesFullAudio(): boolean { return this.fullAudioEnabled; }
+  get decidesAutomatically(): boolean { return this.autoDecide; }
   get canStart(): boolean {
     return !this.busy && (this.state === "idle" || this.state === "discarded");
   }
@@ -213,7 +219,7 @@ export class TranscriptionSession {
     } }
   }
 
-  begin(captureTarget = true, cleanupEnabled = true, fullAudioEnabled = true) {
+  begin(captureTarget = true, cleanupEnabled = true, fullAudioEnabled = true, autoDecide = false) {
     if (!this.canStart && !this.canBeginNext) throw new Error("Resolve or discard the previous session first.");
     if (this.canBeginNext) {
       this.retainedResults.unshift({ sessionId: this.sessionId, transcript: this.transcript, outputText: this.outputText });
@@ -235,6 +241,9 @@ export class TranscriptionSession {
     this.automaticInsertion = captureTarget;
     this.cleanupEnabled = cleanupEnabled && this.cleanup !== undefined;
     this.fullAudioEnabled = fullAudioEnabled;
+    this.autoDecide = autoDecide;
+    this.cleanupDecision = null;
+    this.transcriptSource = null;
     // Capture before microphone startup. An unavailable destination uses Copy.
     try {
       const sessionId = this.sessionId;
@@ -294,17 +303,22 @@ export class TranscriptionSession {
     this.changed();
   }
 
-  async transcribe(liveTranscript?: () => Promise<string>) {
+  // fallbackToFullAudio: an automatic choice of the live transcript uploads
+  // the retained recording instead when live words are incomplete.
+  async transcribe(liveTranscript?: () => Promise<string>, fallbackToFullAudio = false) {
     if (this.busy || !this.audio) return;
     // An explicit recording retry uses full audio even if the next-session
     // preference is off. Automatic finalization supplies the live source.
     this.fullAudioEnabled = liveTranscript === undefined;
+    this.cleanupDecision = null;
+    this.transcriptSource = liveTranscript ? "live" : "full_audio";
     if (!this.metrics?.running) {
       this.metrics = new ProcessingTimings("Transcription attempt", this.now);
       this.metrics.start("preparation");
     }
     if (!this.cleanupEnabled) this.metrics.skip("cleanup");
-    if (liveTranscript) this.metrics.skip("transcription");
+    if (!this.cleanupEnabled || !this.autoDecide) this.metrics.skip("decision");
+    if (liveTranscript && !fallbackToFullAudio) this.metrics.skip("transcription");
     if (!this.destination || !this.automaticInsertion) {
       this.metrics.skip("destination");
       this.metrics.skip("insertion");
@@ -323,13 +337,27 @@ export class TranscriptionSession {
     this.error = null;
     this.changed();
     try {
-      let transcript: string;
+      let transcript: string | null = null;
       if (liveTranscript) {
-        transcript = await this.waitFor(liveTranscript(), generation,
-          this.timing.transcriptionMs, "transcription_live_unavailable");
+        try {
+          transcript = await this.waitFor(liveTranscript(), generation,
+            this.timing.transcriptionMs, "transcription_live_unavailable");
+          if (fallbackToFullAudio && (typeof transcript !== "string" || !transcript.trim())) transcript = null;
+        } catch (error) {
+          if (!fallbackToFullAudio || generation !== this.generation) throw error;
+        }
         if (generation !== this.generation) return;
-        this.metrics.end("preparation");
-      } else {
+        if (transcript !== null) {
+          this.metrics.end("preparation");
+          this.metrics.skip("transcription");
+        } else {
+          this.transcriptSource = "full_audio_fallback";
+          this.fullAudioEnabled = true;
+        }
+      }
+      if (transcript === null) {
+        if (audio.size <= 44 || audio.size > MAX_AUDIO_BYTES)
+          throw audio.size > MAX_AUDIO_BYTES ? "transcription_audio_too_large" : "transcription_audio_invalid";
         let bytes: Uint8Array | null = new Uint8Array(await this.waitFor(audio.arrayBuffer(), generation,
           this.timing.targetMs, "transcription_audio_invalid"));
         audio = null;
@@ -351,7 +379,15 @@ export class TranscriptionSession {
       this.audio = null;
       this.releaseAudio();
       this.changed();
-      if (this.cleanupEnabled && this.cleanup) {
+      let runCleanup = this.cleanupEnabled && this.cleanup !== undefined;
+      if (runCleanup && this.autoDecide) {
+        this.metrics.start("decision");
+        this.cleanupDecision = decideCleanup(transcript);
+        this.metrics.end("decision");
+        runCleanup = this.cleanupDecision.run;
+        if (!runCleanup) this.metrics.skip("cleanup");
+      }
+      if (runCleanup && this.cleanup) {
         this.cleaning = true;
         this.metrics.start("cleanup");
         this.changed();

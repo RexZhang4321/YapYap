@@ -40,6 +40,11 @@ export function bindPreferences(
     save();
     refresh();
   });
+  ui.on("auto-decide-enabled", "change", () => {
+    app.setPreferences({ autoDecide: ui.control("auto-decide-enabled").checked });
+    save();
+    refresh();
+  });
   ui.on("live-enabled", "change", () => {
     app.setPreferences({ live: ui.control("live-enabled").checked });
     save();

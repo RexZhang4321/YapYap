@@ -37,6 +37,13 @@ import {
 import { startShortcuts } from "./shortcutController";
 import { confirmRecoveryCopy, type RecoveryCopyChoice } from "./recoveryCopy";
 import { processingStages } from "./processingTimings";
+import { cleanupReasonText } from "./autoDecision";
+import {
+  latencyLedgerKey,
+  parseLedger,
+  recordDictation,
+  summarizeLedger,
+} from "./latencyLedger";
 import { NativePcmRecorder } from "./nativeCapture";
 
 import { application as app } from "./applicationModel";
@@ -55,6 +62,13 @@ export function initializeDictation(ports: {
   if (initialized) return;
   initialized = true;
   const cleanups: (() => void)[] = [];
+  let latencyLedger = (() => {
+    try {
+      return parseLedger(localStorage.getItem(latencyLedgerKey));
+    } catch {
+      return parseLedger(null);
+    }
+  })();
   const onDocument = <K extends keyof DocumentEventMap>(
     type: K,
     listener: (event: DocumentEventMap[K]) => void,
@@ -119,6 +133,21 @@ export function initializeDictation(ports: {
     console.info(line);
   }
 
+  function decisionText(): string {
+    const decision = transcription.cleanupDecision;
+    const source = transcription.transcriptSource;
+    const notes: string[] = [];
+    if (decision)
+      notes.push(
+        `${decision.run ? "cleanup ran" : "cleanup skipped"}: ${cleanupReasonText[decision.reason]}`,
+      );
+    if (transcription.decidesAutomatically && source === "live")
+      notes.push("used completed live words");
+    if (source === "full_audio_fallback")
+      notes.push("live words incomplete, uploaded full audio");
+    return notes.join(" · ");
+  }
+
   function readSnapshot(): SessionSnapshot {
     const metrics = transcription.metrics;
     return {
@@ -180,12 +209,30 @@ export function initializeDictation(ports: {
             values: Object.fromEntries(
               ([...processingStages, "total"] as const).map((stage) => [
                 stage,
-                metrics.display(stage),
+                stage === "decision" && decisionText()
+                  ? `${metrics.display(stage)} · ${decisionText()}`
+                  : metrics.display(stage),
               ]),
             ),
           }
         : null,
+      autoSummary: summarizeLedger(latencyLedger),
     };
+  }
+
+  function recordLatency(sessionId: string) {
+    const metrics = transcription.metrics;
+    if (sessionId !== transcription.sessionId || !metrics || metrics.running) return;
+    if (metrics.total.status !== "completed") return;
+    latencyLedger = recordDictation(latencyLedger, {
+      metrics,
+      autoDecide: transcription.decidesAutomatically,
+      cleanupDecision: transcription.cleanupDecision,
+      transcriptSource: transcription.transcriptSource,
+    });
+    try {
+      localStorage.setItem(latencyLedgerKey, JSON.stringify(latencyLedger));
+    } catch { /* The tally is optional; dictation is unaffected. */ }
   }
 
   function setHidden(id: Parameters<typeof ui.control>[0], hidden: boolean) {
@@ -604,14 +651,25 @@ export function initializeDictation(ports: {
       // Disconnected microphones retain partial capture for an explicit retry.
       if (!app.recovery.captureInterruptionMessage && autoTranscribe) {
         app.updateInteraction({ operationBusy: false });
+        // Automatic mode prefers completed live words when the live stream
+        // ran, and uploads the retained audio only if they are incomplete.
+        const preferLive =
+          transcription.usesFullAudio &&
+          transcription.decidesAutomatically &&
+          app.recovery.livePreviewSession === sessionId &&
+          live.state !== "idle" &&
+          live.state !== "failed" &&
+          live.state !== "discarded";
         await transcription.transcribe(
-          transcription.usesFullAudio
+          transcription.usesFullAudio && !preferLive
             ? undefined
             : () =>
                 app.recovery.livePreviewSession === sessionId
                   ? live.finishTranscript()
                   : Promise.reject("transcription_live_unavailable"),
+          preferLive,
         );
+        recordLatency(sessionId);
       }
     } catch (error) {
       if (owner !== app.operation || sessionId !== transcription.sessionId)
@@ -711,6 +769,7 @@ export function initializeDictation(ports: {
         app.interaction.heldAction === "record",
         app.interaction.heldAction !== "capture" && app.preferences.cleanup,
         app.preferences.fullAudio,
+        app.interaction.heldAction !== "capture" && app.preferences.autoDecide,
       );
       const sessionId = transcription.sessionId;
       ui.control("recovery-copy-status").text = "";

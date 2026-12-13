@@ -72,7 +72,7 @@ export function SettingsContent() {
             {"Light cleanup"}
             <span className="hint">
               {
-                "Tidy punctuation and spoken fillers. Keep the original transcript."
+                "Fix punctuation and grammar, drop fillers, and keep only what you meant when you correct yourself. The original transcript stays available."
               }
             </span>
           </span>

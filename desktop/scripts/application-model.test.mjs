@@ -12,16 +12,18 @@ test("existing preferences load without persisting readiness, recovery, or unkno
   model.setKeyState({ state: "saved", busy: false });
   model.updateRecovery({ livePreviewSession: "session-id", captureInterruptionMessage: "device issue" });
   assert.deepEqual(JSON.parse(model.serializePreferences()), {
-    shortcut: "Alt+F9", microphone: "chosen-device", cleanup: false, fullAudio: true, live: false,
+    shortcut: "Alt+F9", microphone: "chosen-device", cleanup: false, fullAudio: true, live: false, autoDecide: true,
   });
   assert.equal(model.readiness.selectedMicrophone, "chosen-device");
   assert.equal(model.interaction.shortcutDraft, "Alt+F9");
   for (const invalid of [null, "not json", "[]", "null", "42"]) {
-    assert.deepEqual(parsePreferences(invalid), { shortcut: "Ctrl+Alt+F8", microphone: "", cleanup: true, fullAudio: true, live: true });
+    assert.deepEqual(parsePreferences(invalid), { shortcut: "Ctrl+Alt+F8", microphone: "", cleanup: true, fullAudio: true, live: true, autoDecide: true });
   }
   assert.equal(parsePreferences('{"cleanup":false,"live":"false","microphone":42}').cleanup, false);
   assert.equal(parsePreferences('{"live":"false"}').live, true);
   assert.equal(parsePreferences('{"fullAudio":"false"}').fullAudio, true);
+  assert.equal(parsePreferences('{"autoDecide":false}').autoDecide, false);
+  assert.equal(parsePreferences('{"autoDecide":"false"}').autoDecide, true);
   model.setPreferences({ fullAudio: false });
   const restored = new ApplicationModel();
   restored.loadPreferences(model.serializePreferences());

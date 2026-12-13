@@ -9,6 +9,8 @@ export interface Preferences {
   cleanup: boolean;
   fullAudio: boolean;
   live: boolean;
+  // Let YapYap skip cleanup or full-audio upload when they would not help.
+  autoDecide: boolean;
 }
 export interface Readiness {
   key: Readonly<{ state: KeyState; busy: boolean }>;
@@ -42,6 +44,7 @@ const defaults: Readonly<Preferences> = Object.freeze({
   cleanup: true,
   fullAudio: true,
   live: true,
+  autoDecide: true,
 });
 
 // Settings are the only persisted application data. Audio, text, credentials,
@@ -64,6 +67,8 @@ export function parsePreferences(raw: string | null): Preferences {
       fullAudio:
         typeof saved.fullAudio === "boolean" ? saved.fullAudio : defaults.fullAudio,
       live: typeof saved.live === "boolean" ? saved.live : defaults.live,
+      autoDecide:
+        typeof saved.autoDecide === "boolean" ? saved.autoDecide : defaults.autoDecide,
     };
   } catch {
     return { ...defaults };
@@ -157,8 +162,8 @@ export class ApplicationModel {
     this.publish();
   }
   serializePreferences() {
-    const { shortcut, microphone, cleanup, fullAudio, live } = this.preferences;
-    return JSON.stringify({ shortcut, microphone, cleanup, fullAudio, live });
+    const { shortcut, microphone, cleanup, fullAudio, live, autoDecide } = this.preferences;
+    return JSON.stringify({ shortcut, microphone, cleanup, fullAudio, live, autoDecide });
   }
   updateReadiness(patch: Partial<Omit<Readiness, "key">>) {
     this.readinessValue = Object.freeze({ ...this.readiness, ...patch });

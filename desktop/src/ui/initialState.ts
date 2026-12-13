@@ -69,7 +69,9 @@ export const initialControls = {
   "processing-timings": { hidden: true },
   "timing-preparation": {},
   "timing-transcription": {},
+  "timing-decision": {},
   "timing-cleanup": {},
+  "timing-auto-summary": {},
   "timing-destination": {},
   "timing-insertion": {},
   "timing-total": {},
@@ -249,6 +251,7 @@ export const initialControls = {
   },
   "main-cleanup-enabled": { checked: true },
   "full-audio-enabled": { checked: true },
+  "auto-decide-enabled": { checked: true },
   "live-enabled-help": {
     text: "A preview while speaking. The final transcript may differ.",
   },
