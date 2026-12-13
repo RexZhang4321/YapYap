@@ -52,6 +52,10 @@ pub struct Tracker {
     /// Where text was just deleted inside the span: typing at that spot
     /// right after (a retyped first or last word) still belongs to the span.
     deleted_at: Option<usize>,
+    /// The span as of the last reading that matched the one before it. A
+    /// reading taken mid-typing (just before a send or a click away) can hold
+    /// a half-typed word, so only settled text is learned from.
+    settled: String,
 }
 
 impl Tracker {
@@ -70,6 +74,7 @@ impl Tracker {
             start,
             prev: hay,
             deleted_at: None,
+            settled: needle.iter().collect(),
         })
     }
 
@@ -88,6 +93,7 @@ impl Tracker {
             a += 1;
         }
         if a == prev.len() && a == cur.len() {
+            self.settled = self.current();
             return Step::Continue;
         }
         let mut suffix = 0;
@@ -132,6 +138,11 @@ impl Tracker {
     pub fn current(&self) -> String {
         self.prev[self.start..self.end].iter().collect()
     }
+
+    /// The pasted text as of the last reading that had stopped changing.
+    pub fn settled(&self) -> &str {
+        &self.settled
+    }
 }
 
 /// Watches one paste; returns the edited span, or None if it can't be told.
@@ -160,7 +171,7 @@ pub fn watch<R: FieldReader>(
             Step::Lost => return None,
         }
     }
-    Some(tracker.current())
+    Some(tracker.settled().to_owned())
 }
 
 /// Called by the UI after a paste was sent. Returns at once; the watch runs
@@ -234,7 +245,32 @@ mod tests {
                 Step::Lost => return None,
             }
         }
-        Some(tracker.current())
+        Some(tracker.settled().to_owned())
+    }
+
+    #[test]
+    fn a_word_still_being_typed_when_the_field_clears_is_not_learned() {
+        // "Taur" was read mid-typing, then the message was sent.
+        assert_eq!(
+            track(
+                "see you at tari",
+                &["see you at tari", "see you at ", "see you at Taur", ""]
+            ),
+            Some("see you at tari".into())
+        );
+        // Once a reading repeats, the fix is settled and kept.
+        assert_eq!(
+            track(
+                "see you at tari",
+                &[
+                    "see you at tari",
+                    "see you at Tauri",
+                    "see you at Tauri",
+                    ""
+                ]
+            ),
+            Some("see you at Tauri".into())
+        );
     }
 
     #[test]
@@ -242,7 +278,11 @@ mod tests {
         assert_eq!(
             track(
                 "built with tari today",
-                &["Hi, built with tari today", "Hi, built with Tauri today"]
+                &[
+                    "Hi, built with tari today",
+                    "Hi, built with Tauri today",
+                    "Hi, built with Tauri today"
+                ]
             ),
             Some("built with Tauri today".into())
         );
@@ -257,6 +297,7 @@ mod tests {
                     "Note: uses tari",
                     "Note: uses Tauri",
                     "Big note: uses Tauri",
+                    "Big note: uses Tauri and Rust",
                     "Big note: uses Tauri and Rust"
                 ]
             ),
@@ -273,6 +314,7 @@ mod tests {
                     "built with tari",
                     "built with ",
                     "built with Tau",
+                    "built with Tauri",
                     "built with Tauri"
                 ]
             ),
@@ -283,7 +325,10 @@ mod tests {
     #[test]
     fn retyping_the_first_word_after_deleting_it_stays_in_the_span() {
         assert_eq!(
-            track("tari rocks", &["> tari rocks", ">  rocks", "> Tauri rocks"]),
+            track(
+                "tari rocks",
+                &["> tari rocks", ">  rocks", "> Tauri rocks", "> Tauri rocks"]
+            ),
             Some("Tauri rocks".into())
         );
     }
@@ -298,7 +343,12 @@ mod tests {
         assert_eq!(
             track(
                 "see you at tari",
-                &["see you at tari", "see you at Tauri", ""]
+                &[
+                    "see you at tari",
+                    "see you at Tauri",
+                    "see you at Tauri",
+                    ""
+                ]
             ),
             Some("see you at Tauri".into())
         );
@@ -307,7 +357,10 @@ mod tests {
     #[test]
     fn windows_line_endings_match_the_pasted_newlines() {
         assert_eq!(
-            track("one\ntwo tari", &["one\r\ntwo tari", "one\r\ntwo Tauri"]),
+            track(
+                "one\ntwo tari",
+                &["one\r\ntwo tari", "one\r\ntwo Tauri", "one\r\ntwo Tauri"]
+            ),
             Some("one\ntwo Tauri".into())
         );
     }
@@ -357,7 +410,12 @@ mod tests {
     fn watch_stops_when_focus_moves_and_keeps_what_it_saw() {
         assert_eq!(
             run(
-                &[(1, "a tari b"), (1, "a Tauri b"), (2, "other field")],
+                &[
+                    (1, "a tari b"),
+                    (1, "a Tauri b"),
+                    (1, "a Tauri b"),
+                    (2, "other field")
+                ],
                 100
             ),
             Some("a Tauri b".into())
