@@ -47,11 +47,18 @@ fn validate_text(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn instructions(style: Option<&str>) -> String {
+    match style {
+        Some(style) => format!("{INSTRUCTIONS} {style}"),
+        None => INSTRUCTIONS.to_owned(),
+    }
+}
+
 fn request_body(text: &str) -> Result<Vec<u8>, String> {
     validate_text(text)?;
     serde_json::to_vec(&serde_json::json!({
         "model": crate::models::CLEANUP,
-        "instructions": INSTRUCTIONS,
+        "instructions": instructions(crate::personalization::cleanup_style()),
         "input": [{"role": "user", "content": [{"type": "input_text", "text": text}]}],
         "store": false,
         "service_tier": "fast",
@@ -439,6 +446,13 @@ mod tests {
         assert_eq!(payload["input"][0]["role"], "user");
         assert_eq!(payload["input"][0]["content"][0]["text"], text);
         assert_eq!(payload["instructions"], INSTRUCTIONS);
+    }
+
+    #[test]
+    fn app_style_is_appended_after_the_fixed_rules() {
+        assert_eq!(instructions(None), INSTRUCTIONS);
+        let styled = instructions(Some("Keep it casual."));
+        assert!(styled.starts_with(INSTRUCTIONS) && styled.ends_with(" Keep it casual."));
     }
 
     #[test]

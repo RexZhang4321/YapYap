@@ -305,10 +305,21 @@ fn socket_error(error: Error) -> String {
 }
 
 fn configuration() -> Message {
+    configuration_with(&crate::personalization::hints())
+}
+
+fn configuration_with(hints: &crate::personalization::Hints) -> Message {
+    let mut transcription = json!({"model":crate::models::LIVE_STT,"delay":"low"});
+    if let Some(prompt) = &hints.prompt {
+        transcription["prompt"] = json!(prompt);
+    }
+    if !hints.keywords.is_empty() {
+        transcription["keywords"] = json!(hints.keywords);
+    }
     Message::Text(
         json!({"type":"session.update","session":{"type":"transcription","audio":{"input":{
             "format":{"type":"audio/pcm","rate":24000},
-            "transcription":{"model":crate::models::LIVE_STT,"delay":"low"},"turn_detection":null
+            "transcription":transcription,"turn_detection":null
         }}}})
         .to_string()
         .into(),
@@ -734,6 +745,23 @@ mod tests {
         );
         assert_eq!(value["session"]["audio"]["input"]["format"]["rate"], 24_000);
         assert!(value["session"]["audio"]["input"]["turn_detection"].is_null());
+    }
+    #[test]
+    fn configuration_sends_personal_hints_only_when_present() {
+        let empty: Value =
+            serde_json::from_str(configuration_with(&Default::default()).to_text().unwrap())
+                .unwrap();
+        let t = &empty["session"]["audio"]["input"]["transcription"];
+        assert!(t.get("prompt").is_none() && t.get("keywords").is_none());
+        let hints = crate::personalization::Hints {
+            prompt: Some("A short, casual chat message.".into()),
+            keywords: vec!["YapYap".into(), "Tauri".into()],
+        };
+        let value: Value =
+            serde_json::from_str(configuration_with(&hints).to_text().unwrap()).unwrap();
+        let t = &value["session"]["audio"]["input"]["transcription"];
+        assert_eq!(t["prompt"], "A short, casual chat message.");
+        assert_eq!(t["keywords"], json!(["YapYap", "Tauri"]));
     }
     #[test]
     fn transcript_events_preserve_unicode_and_redact_failure_messages() {

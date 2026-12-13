@@ -38,6 +38,14 @@ After 12 seconds, a stalled stage shows an actionable alert. Final transcription
 
 Copy preserves supported clipboard contents for **Restore previous clipboard**. If preservation fails, **Clipboard options** offers an explicit **Replace clipboard** action. A newer user copy is not overwritten by automatic clipboard restoration.
 
+## Teach YapYap your words
+
+Open **Settings → Vocabulary and context** to add names and terms you use often, separated by commas. YapYap sends them to OpenAI as spelling hints with every transcription and fixes their casing in the result.
+
+With **Adapt to the app you're dictating into** on, YapYap notes which kind of app is in front when you start dictating. For a code editor, terminal, chat, email or document app, it adds a one-line description of that kind of app to the request, and adjusts cleanup for chat and code. Only the kind of app is sent, never its name, title or contents.
+
+Your vocabulary stays in a file in its app data folder on this device.
+
 ## Processing phases
 
 The main window's **Processing phases** controls independently enable **Full audio transcription** and **gpt-6-luna cleanup**. Both default to on and your choices persist. Turning full audio transcription off uses the completed live transcript, enables live transcription for that mode, and skips the full-recording upload. Cleanup can tidy either transcript; turning it off inserts the received words directly. A failed or gapped live stream keeps the recording for **Retry full audio transcription**, which explicitly runs the full-recording pass. Unfinished live words are never inserted automatically.

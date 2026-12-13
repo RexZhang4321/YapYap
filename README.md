@@ -158,6 +158,7 @@ YapYap/
 - Audio is kept in memory only. It is released after a successful insert or when you discard the session. Quitting the app or a crash loses any pending audio. The one exception is **Download WAV**, which you choose yourself: it saves the recording to your Downloads folder, and that file stays there until you delete it.
 - Audio and transcripts go only to OpenAI, under your own API account. OpenAI's [data controls](https://developers.openai.com/api/docs/guides/your-data) describe how long they keep API data. YapYap has no server of its own and no analytics.
 - Dictated text and keys are never logged.
+- Your vocabulary is saved only in `personalization.json` in YapYap's app data folder. Each request to OpenAI includes your vocabulary as spelling hints. With app context on, it also includes the kind of app you're dictating into (code editor, terminal, chat, email or document), never the app's name, window title or text. **Settings → Clear vocabulary and learned fixes** deletes them.
 - Uninstalling does not delete the saved key. Choose **Settings → Remove key** first, or delete `com.jingxuan-zhang.yapyap/openai-api-key` in Windows Credential Manager or Keychain Access.
 
 See [KEY_SECURITY.md](docs/KEY_SECURITY.md) for the repeatable local leak audit. To report a security problem, see [SECURITY.md](SECURITY.md).

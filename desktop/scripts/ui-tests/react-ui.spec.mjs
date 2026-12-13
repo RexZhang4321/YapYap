@@ -907,3 +907,23 @@ test("overlay is see-through and grows to show a long message in full", async ({
   expect(await page.locator("#overlay-text").evaluate((element) => element.scrollHeight <= element.clientHeight + 1)).toBe(true);
 });
 });
+
+test("vocabulary settings add and remove terms, and dictation applies personalization", async ({ page }) => {
+  await ready(page);
+  await dictate(page);
+  await expect(page.locator("#transcript")).not.toHaveValue("");
+  const commands = (await snapshot(page)).commands;
+  expect(commands).toContain("capture_dictation_context");
+  expect(commands).toContain("personalize_transcript");
+  await expect(page.getByRole("button", { name: "Fix a word" })).toHaveCount(0);
+  await page.locator("#open-settings").click();
+  await page.locator("#vocabulary-input").fill("YapYap, Tauri");
+  await page.getByRole("button", { name: "Add", exact: true }).click();
+  const vocabulary = page.getByRole("list", { name: "Your vocabulary" });
+  await expect(vocabulary).toContainText("YapYap");
+  await expect(vocabulary).toContainText("Tauri");
+  await page.getByRole("button", { name: "Remove Tauri" }).click();
+  await expect(vocabulary).not.toContainText("Tauri");
+  const saved = await page.evaluate(() => window.__fixtureIPC.state.personalization);
+  expect(saved.terms.map((t) => t.text)).toEqual(["YapYap"]);
+});
