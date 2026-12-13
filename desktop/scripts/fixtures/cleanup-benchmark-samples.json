@@ -10,5 +10,13 @@
   "Please add Jordan to the invite, and um, book the bigger room.",
   "Here is the summary of today's standup. Alex finished the updater. Sam is still blocked on signing. I'm picking up the transcription bug next and should have a fix by Thursday.",
   "open the settings file and change the timeout from thirty seconds to sixty seconds then restart the app and check the logs again",
-  "今天下午三点开会，请大家准时参加。"
+  "今天下午三点开会，请大家准时参加。",
+  "so um I was thinking we could uh maybe you know move the the standup to like ten thirty instead of ten because uh people keep showing up late",
+  "Send the invoice to Jordan on Tuesday, no wait, Wednesday, and copy finance.",
+  "set the retry limit to three sorry five and the timeout to like thirty seconds",
+  "I I think the the bug is in the overlay, I mean, the overlay resize code, not the insertion part.",
+  "okay so basically what I want is um the app to you know remember the words I correct and uh use them next time",
+  "Tell Sam the release is blocked. Scratch that, tell Sam it ships Friday but the notes are late.",
+  "we should we should probably um rewrite the the cleanup prompt so it it handles corrections better",
+  "Hey, can you, uh, can you check whether the Windows build is, like, signed properly? Actually, no, check the macOS one first."
 ]

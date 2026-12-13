@@ -103,7 +103,7 @@ export function ProcessingOptions() {
           {"gpt-6-luna cleanup"}
           <span className="hint">
             {
-              "Tidy punctuation and spoken fillers. Turn off to insert the transcript as received."
+              "Make your words read cleanly: fix punctuation and grammar, drop fillers and stutters, and keep only what you meant when you correct yourself. Turn off to insert the transcript as received."
             }
           </span>
         </span>

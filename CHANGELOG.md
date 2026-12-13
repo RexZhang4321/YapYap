@@ -6,10 +6,11 @@ All notable changes to YapYap are recorded here. The format follows [Keep a Chan
 
 ### Added
 
-- "Decide automatically" processing option, on by default. YapYap skips the cleanup request when the transcript already has tidy punctuation and no spoken fillers, and uses the completed live words instead of re-uploading the recording, falling back to full audio if live words are incomplete. Decisions happen on your device. Processing time shows what was decided, along with a running estimate of the waiting it saved.
+- "Decide automatically" processing option, on by default. YapYap skips the cleanup request when the transcript already reads cleanly, and runs it when it hears fillers, stutters, a self-correction ("no wait", "sorry,", "I mean", "scratch that") or missing punctuation. It uses the completed live words instead of re-uploading the recording, falling back to full audio if live words are incomplete. Decisions happen on your device. Processing time shows what was decided, along with a running estimate of the waiting it saved.
 
 ### Changed
 
+- Cleanup now edits lightly for readability instead of only fixing punctuation. It drops fillers and stutters, keeps only the corrected version when you correct yourself, and may smooth grammar or word order within a sentence. A safety check still keeps the original if the edit invents numbers, names or content, flips a negation, or cuts too much.
 - The overlay is now see-through, so you can still read what is underneath it.
 - The overlay grows wider (up to 60% of the screen, then taller up to 40%) to show a long error message in full. Live words keep the usual size.
 - Live words appear sooner after you press the shortcut. While you are using the computer (any keyboard or mouse input in the last 3 minutes), YapYap keeps one OpenAI live connection ready, as long as a key is saved and live transcription is on. It closes once you have been idle that long. No audio is sent until you dictate.

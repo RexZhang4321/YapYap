@@ -19,6 +19,17 @@ test("cleanup runs only when it can visibly help", () => {
     ["Send the report. then call Jane.", true, "capitalization"],
     ["Send the report , then call Jane.", true, "spacing"],
     [Array.from({ length: 30 }, () => "word").join(" ") + ".", true, "punctuation"],
+    ["Send it to Jane on Tuesday, no wait, Wednesday.", true, "self_correction"],
+    ["Set the timeout to 30, sorry, 60 seconds.", true, "self_correction"],
+    ["It's fine, I mean, mostly fine.", true, "self_correction"],
+    ["Scratch that, ship it next week.", true, "self_correction"],
+    ["I I think we should ship it.", true, "stutter"],
+    ["We should we should ship it.", true, "stutter"],
+    ["You know, the build is, like, broken.", true, "fillers"],
+    ["I'm sorry for the delay.", false, "already_clean"],
+    ["There is no milk left.", false, "already_clean"],
+    ["I like this plan.", false, "already_clean"],
+    ["That was very very good.", false, "already_clean"],
   ];
   for (const [text, run, reason] of cases) {
     assert.deepEqual(decideCleanup(text), { run, reason }, text);
