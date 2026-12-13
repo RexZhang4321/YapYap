@@ -17,7 +17,7 @@ import {
   type InsertionResult,
 } from "./transcriptionSession";
 import { insertionMessage, isInsertionCode } from "./insertion";
-import { LiveTranscription } from "./liveTranscription";
+import { LiveTranscription, startupSummary } from "./liveTranscription";
 import { nativeStreamingSTT } from "./liveTransport";
 import {
   OverlayController,
@@ -172,6 +172,7 @@ export function initializeDictation(ports: {
         error: live.error,
         hasGap: live.hasGap,
         firstVisibleMs: live.firstVisibleMs,
+        startup: { ...live.startup },
       },
       timings: metrics
         ? {
@@ -284,12 +285,31 @@ export function initializeDictation(ports: {
   }
 
   let loggedLiveFailure: string | null = null;
+  let loggedStartup = false;
   function showLiveState() {
     const failure = live.state === "failed" ? live.errorCode : null;
     if (failure && failure !== loggedLiveFailure) log(`live preview failed: ${failure}`);
     loggedLiveFailure = failure;
+    if (live.startup.firstWordsMs === null) loggedStartup = false;
+    else if (!loggedStartup) {
+      loggedStartup = true;
+      log("live startup: " + startupSummary(live.startup));
+    }
     showState();
   }
+
+  // Keep one configured live connection ready while a key is saved and live
+  // transcription is in use, so the hotkey skips connecting. No audio is sent.
+  let prewarmWanted: boolean | null = null;
+  function syncLivePrewarm() {
+    const wanted =
+      app.readiness.key.state === "saved" &&
+      (app.preferences.live || !app.preferences.fullAudio);
+    if (wanted === prewarmWanted) return;
+    prewarmWanted = wanted;
+    void nativeStreamingSTT.prewarm?.(wanted).catch(() => undefined);
+  }
+  cleanups.push(app.subscribe(syncLivePrewarm));
 
   const live = new LiveTranscription(nativeStreamingSTT, showLiveState);
   ui.on("hotkey-action", "change", () => {
@@ -1157,6 +1177,7 @@ export function initializeDictation(ports: {
   cleanups.push(() => clearInterval(timingRefresh));
 
   showState();
+  syncLivePrewarm();
   void refreshRestoreButton();
   void refreshMicrophones().catch((error: unknown) => {
     recordingStatus.text = "Could not list microphones: " + String(error);

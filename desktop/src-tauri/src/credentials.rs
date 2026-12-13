@@ -39,12 +39,17 @@ pub async fn unlock_api_key() -> Result<bool, String> {
 #[tauri::command]
 pub async fn save_api_key(key: String) -> Result<(), String> {
     let key = Zeroizing::new(key);
-    credential_task(move || PlatformCredentialStore::write(TARGET, key_text(&key)?)).await
+    let saved =
+        credential_task(move || PlatformCredentialStore::write(TARGET, key_text(&key)?)).await;
+    crate::streaming::key_changed();
+    saved
 }
 
 #[tauri::command]
 pub async fn delete_api_key() -> Result<(), String> {
-    credential_task(|| PlatformCredentialStore::delete(TARGET)).await
+    let deleted = credential_task(|| PlatformCredentialStore::delete(TARGET)).await;
+    crate::streaming::key_changed();
+    deleted
 }
 
 #[tauri::command]

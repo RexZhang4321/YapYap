@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setImmediate as tick } from "node:timers/promises";
-import { LiveTranscription, Pcm16Resampler, MAX_LIVE_QUEUE_BYTES, liveErrorMessage } from "../src/liveTranscription.ts";
+import { LiveTranscription, Pcm16Resampler, MAX_LIVE_QUEUE_BYTES, liveErrorMessage, startupSummary } from "../src/liveTranscription.ts";
 import { TranscriptionSession } from "../src/transcriptionSession.ts";
 
 function deferred() {
@@ -94,6 +94,22 @@ test("live deltas appear during capture; completion replaces deltas and latency 
   f.event("stream-1", { kind: "completed", itemId: "item1", text: "你好 world!" });
   f.event("stream-1", { kind: "delta", itemId: "item1", text: "late" });
   assert.equal(f.live.text, "你好 world!");
+});
+
+test("startup timeline measures microphone, connection, first audio and first words from the hotkey", async () => {
+  const f = fixture(); f.clock(1_000); f.live.begin();
+  assert.equal(startupSummary(f.live.startup).startsWith("First words …"), true);
+  f.clock(1_120); f.live.captureStarted();
+  await tick();
+  f.live.pushPcm16(new Uint8Array(480));
+  f.clock(1_150); f.event("stream-1", { kind: "ready", warm: true, setupMs: 2 });
+  await tick(); await tick();
+  f.clock(1_600); f.event("stream-1", { kind: "delta", itemId: "a", text: "Hi" });
+  assert.deepEqual(f.live.startup, { microphoneMs: 120, connectionMs: 150, warm: true, firstAudioMs: 150, firstWordsMs: 600 });
+  assert.equal(startupSummary(f.live.startup),
+    "First words 600 ms after the hotkey · microphone 120 ms · connection 150 ms (pre-warmed) · first audio chunk 150 ms");
+  f.live.begin();
+  assert.equal(f.live.startup.firstWordsMs, null);
 });
 
 test("finish sends queued PCM and the final partial sample before commit", async () => {
