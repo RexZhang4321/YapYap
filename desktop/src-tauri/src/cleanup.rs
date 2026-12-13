@@ -314,6 +314,23 @@ fn is_negation(word: &str) -> bool {
     ) || word.ends_with("n't")
 }
 
+// A hyphenated spelling of spoken words ("standup" or "stand up" written
+// as "stand-up") is formatting, not new content.
+fn is_spoken_compound(source: &[Word], token: &str) -> bool {
+    if !token.contains('-') || !token.chars().all(|c| c.is_alphabetic() || c == '-') {
+        return false;
+    }
+    let joined: String = token
+        .chars()
+        .filter(|c| *c != '-')
+        .flat_map(char::to_lowercase)
+        .collect();
+    source.iter().any(|w| w.text == joined)
+        || source
+            .windows(2)
+            .any(|pair| format!("{}{}", pair[0].text, pair[1].text) == joined)
+}
+
 /// The cleanup is a light edit for readability: it may delete fillers and
 /// retracted words, fix grammar and reorder within a sentence, but must keep
 /// the speaker's final intent. These checks reject output that drifts:
@@ -335,6 +352,7 @@ fn acceptable_edit(original: &str, cleaned: &str) -> bool {
             Some(index) => {
                 available.swap_remove(index);
             }
+            None if is_spoken_compound(&source, token) => {}
             None => return false,
         }
     }
@@ -535,6 +553,7 @@ mod tests {
             ("send the draft to jane", "I sent the draft to Jane yesterday and she loved it."),
             ("please review the pull request today", "Sure, I will review it."),
             ("set the timeout to 30 seconds", "Set the timeout to 60 seconds."),
+            ("use the old build", "Use the anti-old build."),
             ("ship it on friday", "Don't ship it on Friday."),
             ("we should move the launch to next week because the signing is not ready and the docs need another pass", "Move the launch."),
             ("hello", "Hello, friend."),
