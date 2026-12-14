@@ -606,6 +606,20 @@ public static class W {
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   public static string Title() { var s = new StringBuilder(512); GetWindowText(GetForegroundWindow(), s, 512); return s.ToString(); }
+  [StructLayout(LayoutKind.Sequential)] struct MOUSEINPUT { public int dx, dy; public uint data, flags, time; public IntPtr extra; }
+  [StructLayout(LayoutKind.Sequential)] struct KEYBDINPUT { public ushort vk, scan; public uint flags, time; public IntPtr extra; }
+  [StructLayout(LayoutKind.Explicit)] struct UNION { [FieldOffset(0)] public MOUSEINPUT mi; [FieldOffset(0)] public KEYBDINPUT ki; }
+  [StructLayout(LayoutKind.Sequential)] struct INPUT { public uint type; public UNION u; }
+  [DllImport("user32.dll", SetLastError = true)] static extern uint SendInput(uint n, INPUT[] inputs, int size);
+  static void Key(ushort vk, ushort scan, uint flags) {
+    var i = new INPUT[1]; i[0].type = 1; i[0].u.ki.vk = vk; i[0].u.ki.scan = scan; i[0].u.ki.flags = flags;
+    if (SendInput(1, i, Marshal.SizeOf(typeof(INPUT))) != 1) throw new Exception("SendInput failed");
+    System.Threading.Thread.Sleep(15);
+  }
+  // Each character goes in as itself (KEYEVENTF_UNICODE), so no Shift is
+  // involved and none can be dropped or stuck.
+  public static void Type(string text) { foreach (var c in text) { Key(0, c, 4); Key(0, c, 4 | 2); } }
+  public static void Back(int n) { for (var k = 0; k < n; k++) { Key(8, 0, 0); Key(8, 0, 2); } }
 }
 "@
 $p = Get-Process notepad -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -like "*MARKER*" } | Select-Object -First 1
@@ -636,22 +650,20 @@ if (-not ([W]::Title() -like "*MARKER*")) { Write-Error ("refusing to type: fore
                 "could not bring the test Notepad to the front; no keys were sent"
             );
         }
-        fn send(keys: &str) {
-            let script = format!(
-                "{}\n$w = New-Object -ComObject WScript.Shell; $w.SendKeys('{}')",
-                FRONT.replace("MARKER", marker()),
-                keys.replace('\'', "''")
-            );
+        fn send(call: &str) {
+            let script = format!("{}\n{call}", FRONT.replace("MARKER", marker()));
             assert!(
                 powershell(&script),
                 "test Notepad was not in front; no keys were sent"
             );
+            // Notepad handles input late; let it catch up.
+            sleep(Duration::from_millis(1000));
         }
         pub fn type_text(text: &str) {
-            send(text);
+            send(&format!("[W]::Type('{}')", text.replace('\'', "''")));
         }
         pub fn backspace(count: usize) {
-            send(&format!("{{BACKSPACE {count}}}"));
+            send(&format!("[W]::Back({count})"));
         }
         pub fn close() {
             // Empty the test document, then end only the test's Notepad.
@@ -756,7 +768,7 @@ end tell";
                     .expect("focused editor field is not readable");
                 assert!(
                     text.contains(&pasted),
-                    "field text did not contain the typed text"
+                    "field text {text:?} did not contain the typed text {pasted:?}"
                 );
                 watch(
                     &reader,
