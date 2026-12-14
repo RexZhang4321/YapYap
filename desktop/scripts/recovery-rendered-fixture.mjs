@@ -17,7 +17,7 @@ const bridge = `
   let callbackId = 0;
   const handlers = new Map();
   const gates = new Map();
-  const state = { hasKey: new URLSearchParams(location.search).get("key") !== "missing", keyBlocked: new URLSearchParams(location.search).get("key") === "blocked", transcription: "immediate", cleanup: "pending", lastPendingName: "", copies: [], insertions: [], calls: [], personalization: { appContext: true, terms: [], corrections: [] } };
+  const state = { hasKey: new URLSearchParams(location.search).get("key") !== "missing", keyBlocked: new URLSearchParams(location.search).get("key") === "blocked", transcription: "immediate", cleanup: "pending", lastPendingName: "", copies: [], insertions: [], calls: [], personalization: { appContext: true, learnCorrections: true, terms: [], corrections: [] } };
   const renderSnapshot = () => {
     const target = document.querySelector("#fixture-snapshot");
     const session = window.__recoveryFixture?.transcription;
@@ -54,6 +54,10 @@ const bridge = `
       navigator.mediaDevices.getUserMedia = () => new Promise(resolve => {
         window[name] = () => resolve({ getTracks: () => [{ stop() { state.lateReleased = true; } }] });
       });
+    },
+    emitEvent(name, payload) {
+      for (const call of state.calls.filter(call => call.command === "plugin:event|listen" && call.args.event === name))
+        callbacks.get(String(call.args.handler))?.({ event: name, id: 1, payload });
     },
     emitLive(event) {
       const start = state.calls.findLast(call => call.command === "start_live_stream");
@@ -124,6 +128,14 @@ const bridge = `
       if (command === "personalize_transcript") return Promise.resolve(args.text);
       if (command === "get_personalization") return Promise.resolve(structuredClone(state.personalization));
       if (command === "save_personalization") { state.personalization = structuredClone(args.data); return Promise.resolve(structuredClone(args.data)); }
+      if (command === "plugin:event|listen") return Promise.resolve(1);
+      if (command === "watch_corrections") return Promise.resolve();
+      if (command === "forget_learned") {
+        const p = state.personalization;
+        p.corrections = p.corrections.filter(c => !(c.heard === args.heard && c.meant === args.meant));
+        p.terms = p.terms.filter(t => !(t.learned && t.text === args.meant));
+        return Promise.resolve(structuredClone(p));
+      }
       if (command === "learn_correction") {
         const a = args.original.split(/\\s+/), b = args.corrected.split(/\\s+/);
         const learned = a.flatMap((word, i) => b[i] && b[i] !== word ? [{ heard: word, meant: b[i], rule: true }] : []);

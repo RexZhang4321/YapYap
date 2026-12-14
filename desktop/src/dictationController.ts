@@ -487,8 +487,16 @@ export function initializeDictation(ports: {
           }
         }
       },
-      insert: (sessionId, text) =>
-        invoke<InsertionResult>("insert_dictation_text", { sessionId, text }),
+      insert: async (sessionId, text) => {
+        const result = await invoke<InsertionResult>("insert_dictation_text", {
+          sessionId,
+          text,
+        });
+        // Watch the field briefly so YapYap can learn from the user's fixes.
+        if (result?.pasteSent)
+          void invoke("watch_corrections", { text }).catch(() => undefined);
+        return result;
+      },
       discard: (sessionId) =>
         invoke<void>("discard_dictation_target", { sessionId }),
     },

@@ -1,11 +1,23 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { addTerms, type Personalization } from "../personalization";
+import { listen } from "@tauri-apps/api/event";
+import {
+  addTerms,
+  learnedMessage,
+  RULE_MIN_COUNT,
+  type Learned,
+  type Personalization,
+} from "../personalization";
 import { ui } from "./store";
 import { useUi } from "./View";
 
 const CHANGED = "yapyap-personalization-changed";
-const empty: Personalization = { appContext: true, terms: [], corrections: [] };
+const empty: Personalization = {
+  appContext: true,
+  learnCorrections: true,
+  terms: [],
+  corrections: [],
+};
 
 export function VocabularySettings() {
   const [data, setData] = useState<Personalization | null>(null);
@@ -106,6 +118,9 @@ export function VocabularySettings() {
             {fixes.map((fix) => (
               <li key={fix.heard}>
                 <span>{`“${fix.heard}” → “${fix.meant}”`}</span>
+                {fix.count < RULE_MIN_COUNT && (
+                  <span className="hint">{" seen once"}</span>
+                )}
                 <button
                   type="button"
                   className="quiet-button"
@@ -125,6 +140,29 @@ export function VocabularySettings() {
           </ul>
         </>
       )}
+      <label className="check-row">
+        <input
+          type="checkbox"
+          checked={data.learnCorrections}
+          disabled={active}
+          onChange={(event) =>
+            void save(
+              { ...data, learnCorrections: event.target.checked },
+              event.target.checked
+                ? "Learning from your corrections is on."
+                : "Learning from your corrections is off.",
+            )
+          }
+        />
+        <span>
+          {"Learn from words you correct after dictating"}
+          <span className="hint">
+            {
+              "For a minute after each paste, YapYap rereads that text field on this device. When you fix a misheard word, it learns the spelling, and after the same fix twice it corrects it for you. Field text is never saved or sent; password fields and password managers are skipped."
+            }
+          </span>
+        </span>
+      </label>
       <label className="check-row">
         <input
           type="checkbox"
@@ -174,6 +212,75 @@ export function VocabularySettings() {
       <p className="hint" role="status">
         {status}
       </p>
+    </section>
+  );
+}
+
+/** Shows what YapYap just learned from an edit, with Undo. */
+export function LearnedNotice() {
+  const [learned, setLearned] = useState<Learned[] | null>(null);
+  const [status, setStatus] = useState("");
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    listen<Learned[]>("personalization-learned", (event) => {
+      if (!Array.isArray(event.payload) || event.payload.length === 0) return;
+      setLearned(event.payload);
+      setStatus("");
+      window.dispatchEvent(new Event(CHANGED));
+    })
+      .then((stop) => {
+        if (disposed) stop();
+        else unlisten = stop;
+      })
+      .catch(() => undefined);
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+  if (!learned && !status) return null;
+  return (
+    <section
+      className="learned-notice"
+      role="status"
+      aria-label="Learned words"
+    >
+      <p>{learned ? learnedMessage(learned) : status}</p>
+      {learned && (
+        <div className="row">
+          <button
+            type="button"
+            onClick={() => {
+              const items = learned;
+              setLearned(null);
+              void Promise.all(
+                items.map((item) =>
+                  invoke("forget_learned", {
+                    heard: item.heard,
+                    meant: item.meant,
+                  }),
+                ),
+              )
+                .then(() => {
+                  setStatus("Undone. YapYap forgot that fix.");
+                  setTimeout(() => setStatus(""), 5000);
+                })
+                .catch(() => setStatus("Undo failed. Remove it in Settings."))
+                .finally(() => window.dispatchEvent(new Event(CHANGED)));
+            }}
+          >
+            {"Undo"}
+          </button>
+          <button
+            type="button"
+            className="quiet-button"
+            onClick={() => setLearned(null)}
+          >
+            {"Dismiss"}
+          </button>
+        </div>
+      )}
     </section>
   );
 }

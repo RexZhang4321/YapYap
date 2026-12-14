@@ -1,3 +1,4 @@
+import { LearnedNotice } from "./Personalization";
 import { useEffect, useRef } from "react";
 import { initializeDictation } from "../dictationController";
 import { ui } from "./store";
@@ -56,6 +57,7 @@ export function App() {
         <UpdateBar />
         <PlatformNotice />
         <Readiness />
+        <LearnedNotice />
         <SetupCallout />
         <ProcessingOptions />
         <ProcessingTimes />
