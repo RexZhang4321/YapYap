@@ -12,6 +12,9 @@ const POLL: Duration = Duration::from_millis(500);
 const WATCH_FOR: Duration = Duration::from_secs(60);
 const MAX_FIELD_CHARS: usize = 200_000;
 const MAX_INSERTED_BYTES: usize = 64 * 1024;
+/// Extra characters a retyped word may have over the text it replaces.
+const RETYPE_SLACK: usize = 8;
+const MAX_RETYPE: usize = 200;
 
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
@@ -49,9 +52,10 @@ pub struct Tracker {
     prev: Vec<char>,
     start: usize,
     end: usize,
-    /// Where text was just deleted inside the span: typing at that spot
-    /// right after (a retyped first or last word) still belongs to the span.
-    deleted_at: Option<usize>,
+    /// Where text was just deleted inside the span, and how many characters
+    /// typed there next still belong to the span (retyped words at its start
+    /// or end, which would otherwise look like typing before or after it).
+    retype: Option<(usize, usize)>,
     /// The span as of the last reading that matched the one before it. A
     /// reading taken mid-typing (just before a send or a click away) can hold
     /// a half-typed word, so only settled text is learned from.
@@ -73,7 +77,7 @@ impl Tracker {
             end: start + needle.len(),
             start,
             prev: hay,
-            deleted_at: None,
+            retype: None,
             settled: needle.iter().collect(),
         })
     }
@@ -104,20 +108,46 @@ impl Tracker {
         let added = cur.len() - suffix - a;
         let removed = b - a;
         let pure_insert = removed == 0;
-        // Typing a word (no spaces) where one was just deleted is a retype.
-        let retyped = pure_insert
-            && self.deleted_at == Some(a)
-            && !cur[a..a + added].iter().any(|c| c.is_whitespace());
-        let at_end = a == self.end;
         let inside = a >= self.start && b <= self.end;
-        let mut deleted_at = None;
-        let step = if retyped || (inside && !(pure_insert && (a == self.start || a == self.end))) {
+        let mut retype = None;
+        let typed = &cur[a..a + added];
+        // Typing where text was just deleted is a retype inside the span, up
+        // to the deleted amount plus slack; past that, only the rest of the
+        // word being typed counts.
+        let retake = match self.retype {
+            Some((pos, remaining)) if pure_insert && a == pos => {
+                let allowed = if remaining > 0 {
+                    remaining + RETYPE_SLACK
+                } else {
+                    typed
+                        .iter()
+                        .take_while(|c| c.is_alphanumeric())
+                        .count()
+                        .min(RETYPE_SLACK)
+                };
+                if a == self.end {
+                    Some((added.min(allowed), remaining))
+                } else if added <= allowed {
+                    Some((added, 0)) // at the start: all of it or none
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let step = if let Some((taken, remaining)) = retake.filter(|(taken, _)| *taken > 0) {
+            let at_end = a == self.end;
+            self.end += taken;
+            let left = remaining.saturating_sub(taken);
+            if at_end && taken == added && (left > 0 || typed[taken - 1].is_alphanumeric()) {
+                retype = Some((self.end, left));
+            }
+            Step::Continue
+        } else if inside && !(pure_insert && (a == self.start || a == self.end)) {
             self.end = self.end + added - removed;
             if added == 0 {
-                deleted_at = Some(a);
-            } else if retyped && at_end {
-                // Keep extending the last word while it is being typed.
-                deleted_at = Some(self.end);
+                let carried = self.retype.map_or(0, |(_, left)| left);
+                retype = Some((a, (carried + removed).min(MAX_RETYPE)));
             }
             Step::Continue
         } else if b <= self.start {
@@ -129,7 +159,7 @@ impl Tracker {
         } else {
             Step::Lost
         };
-        self.deleted_at = deleted_at;
+        self.retype = retype;
         self.prev = cur;
         step
     }
@@ -334,6 +364,42 @@ mod tests {
     }
 
     #[test]
+    fn retyping_several_words_at_the_end_stays_in_the_span() {
+        assert_eq!(
+            track(
+                "built with tari today",
+                &[
+                    "built with tari today",
+                    "built with ",
+                    "built with Tauri today",
+                    "built with Tauri today. More",
+                    "built with Tauri today. More",
+                ]
+            ),
+            Some("built with Tauri today".into())
+        );
+    }
+
+    #[test]
+    fn a_retype_spread_over_several_readings_ends_with_its_word() {
+        assert_eq!(
+            track(
+                "built with tari today",
+                &[
+                    "built with tari today",
+                    "built with ",
+                    "built with Tauri to",
+                    "built with Tauri toda",
+                    "built with Tauri today",
+                    "built with Tauri today. More",
+                    "built with Tauri today. More",
+                ]
+            ),
+            Some("built with Tauri today".into())
+        );
+    }
+
+    #[test]
     fn an_edit_across_the_edge_cannot_be_tracked() {
         assert_eq!(track("uses tari", &["Note: uses tari", "Notes tari"]), None);
     }
@@ -437,5 +503,189 @@ mod tests {
         assert!(private_app("1Password.exe"));
         assert!(private_app("com.bitwarden.desktop"));
         assert!(!private_app("slack.exe"));
+    }
+}
+
+/// End-to-end checks against a real editor on this machine. They type into a
+/// new Notepad (Windows) or TextEdit (macOS) document, fix a word the way a
+/// user would, and run the real field reader, tracker and learning code.
+/// Run on a desktop session: `cargo test --lib device_ -- --ignored --nocapture`.
+/// Close other Notepad windows first. On macOS the terminal running the test
+/// needs the Accessibility permission.
+#[cfg(all(test, any(windows, target_os = "macos")))]
+mod device_tests {
+    use super::*;
+    use crate::platform::field_reader::Reader;
+    use std::process::Command;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use std::thread::sleep;
+
+    #[cfg(windows)]
+    mod editor {
+        use super::*;
+        pub fn open() {
+            Command::new("notepad.exe").spawn().expect("start Notepad");
+            sleep(Duration::from_secs(3));
+        }
+        fn send(keys: &str) {
+            let script = format!(
+                "$w = New-Object -ComObject WScript.Shell; $null = $w.AppActivate('Notepad'); Start-Sleep -Milliseconds 300; $w.SendKeys('{}')",
+                keys.replace('\'', "''")
+            );
+            let ok = Command::new("powershell")
+                .args(["-NoProfile", "-Command", &script])
+                .status()
+                .expect("run SendKeys")
+                .success();
+            assert!(ok, "SendKeys failed");
+        }
+        pub fn type_text(text: &str) {
+            send(text);
+        }
+        pub fn backspace(count: usize) {
+            send(&format!("{{BACKSPACE {count}}}"));
+        }
+        pub fn close() {
+            // Discard the test document without a save prompt.
+            let _ = Command::new("powershell")
+                .args(["-NoProfile", "-Command", "$w = New-Object -ComObject WScript.Shell; $null = $w.AppActivate('Notepad'); Start-Sleep -Milliseconds 300; $w.SendKeys('^a{DELETE}')"])
+                .status();
+            let _ = Command::new("taskkill")
+                .args(["/IM", "notepad.exe", "/F"])
+                .status();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    mod editor {
+        use super::*;
+        fn osascript(lines: &[&str]) {
+            let mut command = Command::new("osascript");
+            for line in lines {
+                command.args(["-e", line]);
+            }
+            let ok = command.status().expect("run osascript").success();
+            assert!(
+                ok,
+                "osascript failed (does the terminal have Accessibility permission?)"
+            );
+        }
+        pub fn open() {
+            osascript(&[
+                "tell application \"TextEdit\" to activate",
+                "tell application \"TextEdit\" to make new document",
+            ]);
+            sleep(Duration::from_secs(2));
+        }
+        pub fn type_text(text: &str) {
+            let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
+            osascript(&[
+                "tell application \"TextEdit\" to activate",
+                &format!("tell application \"System Events\" to keystroke \"{escaped}\""),
+            ]);
+        }
+        pub fn backspace(count: usize) {
+            osascript(&[
+                "tell application \"TextEdit\" to activate",
+                &format!("tell application \"System Events\" to repeat {count} times\nkey code 51\nend repeat"),
+            ]);
+        }
+        pub fn close() {
+            let _ = Command::new("osascript")
+                .args([
+                    "-e",
+                    "tell application \"TextEdit\" to close front document saving no",
+                ])
+                .status();
+        }
+    }
+
+    /// Types `pasted`, starts a watch, runs `edit`, and returns what the
+    /// watch saw the pasted text become.
+    fn observe(pasted: &str, edit: impl FnOnce()) -> Option<String> {
+        editor::open();
+        editor::type_text(pasted);
+        sleep(Duration::from_millis(800));
+        let stop = Arc::new(AtomicBool::new(false));
+        let watcher = {
+            let stop = stop.clone();
+            let pasted = pasted.to_owned();
+            std::thread::spawn(move || {
+                let reader = Reader::new().expect(
+                    "field reader unavailable (macOS: grant Accessibility to this terminal)",
+                );
+                let (_, text) = reader
+                    .focused()
+                    .expect("focused editor field is not readable");
+                assert!(
+                    text.contains(&pasted),
+                    "field text did not contain the typed text"
+                );
+                watch(
+                    &reader,
+                    &pasted,
+                    || stop.load(Ordering::Acquire),
+                    std::thread::sleep,
+                    Instant::now,
+                )
+            })
+        };
+        sleep(Duration::from_millis(1500));
+        edit();
+        // Let at least two readings see the settled edit.
+        sleep(Duration::from_millis(2000));
+        stop.store(true, Ordering::Release);
+        let seen = watcher.join().expect("watch thread panicked");
+        editor::close();
+        seen
+    }
+
+    #[test]
+    #[ignore = "drives a real editor; run on a desktop"]
+    fn device_learns_a_fixed_last_word() {
+        let seen = observe("We built it with tari", || {
+            editor::backspace(4);
+            editor::type_text("Tauri");
+        });
+        assert_eq!(seen.as_deref(), Some("We built it with Tauri"));
+        let mut data = crate::personalization::Personalization::default();
+        let learned = crate::personalization::learn_observed(
+            &mut data,
+            "We built it with tari",
+            seen.as_deref().unwrap(),
+        );
+        assert_eq!(learned.len(), 1);
+        assert_eq!(
+            (learned[0].heard.as_str(), learned[0].meant.as_str()),
+            ("tari", "Tauri")
+        );
+        println!("device: learned {:?}", learned);
+    }
+
+    #[test]
+    #[ignore = "drives a real editor; run on a desktop"]
+    fn device_learns_when_retyping_two_words_and_ignores_text_typed_after() {
+        let seen = observe("see you at tari today", || {
+            editor::backspace(10);
+            editor::type_text("Tauri today. Thanks");
+        });
+        assert_eq!(seen.as_deref(), Some("see you at Tauri today"));
+        println!("device: saw {:?}", seen);
+    }
+
+    #[test]
+    #[ignore = "drives a real editor; run on a desktop"]
+    fn device_learns_nothing_from_a_change_of_mind() {
+        let seen = observe("meet on Tuesday", || {
+            editor::backspace(7);
+            editor::type_text("Wednesday");
+        })
+        .expect("watch saw the field");
+        let mut data = crate::personalization::Personalization::default();
+        assert!(
+            crate::personalization::learn_observed(&mut data, "meet on Tuesday", &seen).is_empty()
+        );
+        println!("device: saw {seen:?}, learned nothing");
     }
 }
