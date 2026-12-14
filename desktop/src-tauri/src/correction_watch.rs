@@ -31,6 +31,10 @@ pub trait FieldReader {
     fn same(&self, a: &Self::Element, b: &Self::Element) -> bool;
 }
 
+fn is_break(c: char) -> bool {
+    matches!(c, '.' | '!' | '?' | '\n' | '。' | '！' | '？')
+}
+
 fn normalize(text: &str) -> Vec<char> {
     text.replace("\r\n", "\n")
         .replace('\r', "\n")
@@ -55,7 +59,8 @@ pub struct Tracker {
     /// Where text was just deleted inside the span, and how many characters
     /// typed there next still belong to the span (retyped words at its start
     /// or end, which would otherwise look like typing before or after it).
-    retype: Option<(usize, usize)>,
+    /// (position, characters still owed, sentence breaks that were deleted)
+    retype: Option<(usize, usize, usize)>,
     /// The span as of the last reading that matched the one before it. A
     /// reading taken mid-typing (just before a send or a click away) can hold
     /// a half-typed word, so only settled text is learned from.
@@ -115,7 +120,15 @@ impl Tracker {
         // to the deleted amount plus slack; past that, only the rest of the
         // word being typed counts.
         let retake = match self.retype {
-            Some((pos, remaining)) if pure_insert && a == pos => {
+            Some((pos, remaining, breaks)) if pure_insert && a == pos => {
+                // A sentence break the deleted text didn't have starts new
+                // text, so the retype stops there whatever its timing.
+                let cut = typed
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| is_break(**c))
+                    .nth(breaks)
+                    .map_or(usize::MAX, |(i, _)| i);
                 let allowed = if remaining > 0 {
                     remaining + RETYPE_SLACK
                 } else {
@@ -124,41 +137,51 @@ impl Tracker {
                         .take_while(|c| c.is_alphanumeric())
                         .count()
                         .min(RETYPE_SLACK)
-                };
+                }
+                .min(cut);
                 if a == self.end {
-                    Some((added.min(allowed), remaining))
+                    Some((added.min(allowed), remaining, breaks))
                 } else if added <= allowed {
-                    Some((added, 0)) // at the start: all of it or none
+                    Some((added, 0, 0)) // at the start: all of it or none
                 } else {
                     None
                 }
             }
             _ => None,
         };
-        let step = if let Some((taken, remaining)) = retake.filter(|(taken, _)| *taken > 0) {
-            let at_end = a == self.end;
-            self.end += taken;
-            let left = remaining.saturating_sub(taken);
-            if at_end && taken == added && (left > 0 || typed[taken - 1].is_alphanumeric()) {
-                retype = Some((self.end, left));
-            }
-            Step::Continue
-        } else if inside && !(pure_insert && (a == self.start || a == self.end)) {
-            self.end = self.end + added - removed;
-            if added == 0 {
-                let carried = self.retype.map_or(0, |(_, left)| left);
-                retype = Some((a, (carried + removed).min(MAX_RETYPE)));
-            }
-            Step::Continue
-        } else if b <= self.start {
-            self.start = self.start + added - removed;
-            self.end = self.end + added - removed;
-            Step::Continue
-        } else if a >= self.end {
-            Step::Continue
-        } else {
-            Step::Lost
-        };
+        let step =
+            if let Some((taken, remaining, breaks)) = retake.filter(|(taken, _, _)| *taken > 0) {
+                let at_end = a == self.end;
+                self.end += taken;
+                let left = remaining.saturating_sub(taken);
+                if at_end && taken == added && (left > 0 || typed[taken - 1].is_alphanumeric()) {
+                    let used = typed[..taken].iter().filter(|c| is_break(**c)).count();
+                    retype = Some((self.end, left, breaks.saturating_sub(used)));
+                }
+                Step::Continue
+            } else if inside && !(pure_insert && (a == self.start || a == self.end)) {
+                self.end = self.end + added - removed;
+                if added == 0 {
+                    let (carried, carried_breaks) = self
+                        .retype
+                        .map_or((0, 0), |(_, left, breaks)| (left, breaks));
+                    let breaks = prev[a..b].iter().filter(|c| is_break(**c)).count();
+                    retype = Some((
+                        a,
+                        (carried + removed).min(MAX_RETYPE),
+                        carried_breaks + breaks,
+                    ));
+                }
+                Step::Continue
+            } else if b <= self.start {
+                self.start = self.start + added - removed;
+                self.end = self.end + added - removed;
+                Step::Continue
+            } else if a >= self.end {
+                Step::Continue
+            } else {
+                Step::Lost
+            };
         self.retype = retype;
         self.prev = cur;
         step
@@ -381,6 +404,42 @@ mod tests {
     }
 
     #[test]
+    fn a_retype_typed_straight_into_a_new_sentence_stops_at_the_break() {
+        // Seen on Windows: one reading caught the retype mid-way into the
+        // next sentence.
+        assert_eq!(
+            track(
+                "see you at tari today",
+                &[
+                    "see you at tari today",
+                    "see you at ",
+                    "see you at Tauri today. Thank",
+                    "see you at Tauri today. Thanks",
+                    "see you at Tauri today. Thanks",
+                ]
+            ),
+            Some("see you at Tauri today".into())
+        );
+    }
+
+    #[test]
+    fn a_retype_keeps_a_sentence_break_it_replaced() {
+        assert_eq!(
+            track(
+                "Built it with tari. Done",
+                &[
+                    "Built it with tari. Done",
+                    "Built it with tari. ",
+                    "Built it with ",
+                    "Built it with Tauri. Done",
+                    "Built it with Tauri. Done",
+                ]
+            ),
+            Some("Built it with Tauri. Done".into())
+        );
+    }
+
+    #[test]
     fn a_retype_spread_over_several_readings_ends_with_its_word() {
         assert_eq!(
             track(
@@ -524,21 +583,69 @@ mod device_tests {
     #[cfg(windows)]
     mod editor {
         use super::*;
+        use std::sync::OnceLock;
+
+        /// A unique file name, so the test's Notepad window can be told apart
+        /// from any other window, including the user's own Notepad.
+        fn marker() -> &'static str {
+            static MARKER: OnceLock<String> = OnceLock::new();
+            MARKER.get_or_init(|| format!("yapyap-device-test-{}", std::process::id()))
+        }
+        fn file() -> std::path::PathBuf {
+            std::env::temp_dir().join(format!("{}.txt", marker()))
+        }
+
+        /// Brings the test window to the front, then sends keys only if it is
+        /// really in front. Never types into another window.
+        const FRONT: &str = r#"
+Add-Type @"
+using System; using System.Runtime.InteropServices; using System.Text;
+public static class W {
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int c);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  public static string Title() { var s = new StringBuilder(512); GetWindowText(GetForegroundWindow(), s, 512); return s.ToString(); }
+}
+"@
+$p = Get-Process notepad -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -like "*MARKER*" } | Select-Object -First 1
+if (-not $p) { Write-Error "test Notepad window not found"; exit 2 }
+for ($i = 0; $i -lt 5 -and -not ([W]::Title() -like "*MARKER*"); $i++) {
+  [void][W]::ShowWindow($p.MainWindowHandle, 6); [void][W]::ShowWindow($p.MainWindowHandle, 9)
+  [void][W]::SetForegroundWindow($p.MainWindowHandle); Start-Sleep -Milliseconds 300
+}
+if (-not ([W]::Title() -like "*MARKER*")) { Write-Error ("refusing to type: foreground is '" + [W]::Title() + "'"); exit 3 }
+"#;
+
+        fn powershell(script: &str) -> bool {
+            Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", script])
+                .status()
+                .is_ok_and(|status| status.success())
+        }
+
         pub fn open() {
-            Command::new("notepad.exe").spawn().expect("start Notepad");
+            std::fs::write(file(), "").expect("create test file");
+            Command::new("notepad.exe")
+                .arg(file())
+                .spawn()
+                .expect("start Notepad");
             sleep(Duration::from_secs(3));
+            assert!(
+                powershell(&FRONT.replace("MARKER", marker())),
+                "could not bring the test Notepad to the front; no keys were sent"
+            );
         }
         fn send(keys: &str) {
             let script = format!(
-                "$w = New-Object -ComObject WScript.Shell; $null = $w.AppActivate('Notepad'); Start-Sleep -Milliseconds 300; $w.SendKeys('{}')",
+                "{}\n$w = New-Object -ComObject WScript.Shell; $w.SendKeys('{}')",
+                FRONT.replace("MARKER", marker()),
                 keys.replace('\'', "''")
             );
-            let ok = Command::new("powershell")
-                .args(["-NoProfile", "-Command", &script])
-                .status()
-                .expect("run SendKeys")
-                .success();
-            assert!(ok, "SendKeys failed");
+            assert!(
+                powershell(&script),
+                "test Notepad was not in front; no keys were sent"
+            );
         }
         pub fn type_text(text: &str) {
             send(text);
@@ -547,57 +654,75 @@ mod device_tests {
             send(&format!("{{BACKSPACE {count}}}"));
         }
         pub fn close() {
-            // Discard the test document without a save prompt.
-            let _ = Command::new("powershell")
-                .args(["-NoProfile", "-Command", "$w = New-Object -ComObject WScript.Shell; $null = $w.AppActivate('Notepad'); Start-Sleep -Milliseconds 300; $w.SendKeys('^a{DELETE}')"])
-                .status();
-            let _ = Command::new("taskkill")
-                .args(["/IM", "notepad.exe", "/F"])
-                .status();
+            // Empty the test document, then end only the test's Notepad.
+            let script = format!(
+                "{}\n$w = New-Object -ComObject WScript.Shell; $w.SendKeys('^a{{DELETE}}^s')",
+                FRONT.replace("MARKER", marker())
+            );
+            let _ = powershell(&script);
+            sleep(Duration::from_millis(500));
+            let _ = powershell(&format!(
+                "Get-Process notepad -ErrorAction SilentlyContinue | Where-Object {{ $_.MainWindowTitle -like '*{}*' }} | Stop-Process -Force",
+                marker()
+            ));
+            let _ = std::fs::remove_file(file());
+        }
+        /// The window in front must be the test's before its field is read.
+        pub fn assert_in_front() {
+            assert!(
+                powershell(&FRONT.replace("MARKER", marker())),
+                "test Notepad is not in front"
+            );
         }
     }
 
     #[cfg(target_os = "macos")]
     mod editor {
         use super::*;
-        fn osascript(lines: &[&str]) {
-            let mut command = Command::new("osascript");
-            for line in lines {
-                command.args(["-e", line]);
-            }
-            let ok = command.status().expect("run osascript").success();
+
+        /// Brings TextEdit to the front and stops the script, before any key
+        /// is sent, unless it really is in front. Never types elsewhere.
+        const FRONT: &str = "tell application \"TextEdit\" to activate
+delay 0.3
+tell application \"System Events\"
+  if name of first application process whose frontmost is true is not \"TextEdit\" then error \"refusing to type: TextEdit is not in front\"
+end tell";
+
+        fn osascript(script: &str) -> bool {
+            Command::new("osascript")
+                .args(["-e", script])
+                .status()
+                .is_ok_and(|status| status.success())
+        }
+        fn send(keys: &str) {
             assert!(
-                ok,
-                "osascript failed (does the terminal have Accessibility permission?)"
+                osascript(&format!(
+                    "{FRONT}\ntell application \"System Events\"\n{keys}\nend tell"
+                )),
+                "TextEdit was not in front, or the terminal lacks Accessibility; no keys were sent"
             );
         }
         pub fn open() {
-            osascript(&[
-                "tell application \"TextEdit\" to activate",
-                "tell application \"TextEdit\" to make new document",
-            ]);
+            assert!(
+                osascript("tell application \"TextEdit\" to make new document"),
+                "could not open a TextEdit document"
+            );
             sleep(Duration::from_secs(2));
+            assert_in_front();
         }
         pub fn type_text(text: &str) {
             let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
-            osascript(&[
-                "tell application \"TextEdit\" to activate",
-                &format!("tell application \"System Events\" to keystroke \"{escaped}\""),
-            ]);
+            send(&format!("keystroke \"{escaped}\""));
         }
         pub fn backspace(count: usize) {
-            osascript(&[
-                "tell application \"TextEdit\" to activate",
-                &format!("tell application \"System Events\" to repeat {count} times\nkey code 51\nend repeat"),
-            ]);
+            send(&format!("repeat {count} times\nkey code 51\nend repeat"));
         }
         pub fn close() {
-            let _ = Command::new("osascript")
-                .args([
-                    "-e",
-                    "tell application \"TextEdit\" to close front document saving no",
-                ])
-                .status();
+            let _ = osascript("tell application \"TextEdit\" to close front document saving no");
+        }
+        /// The app in front must be TextEdit before its field is read.
+        pub fn assert_in_front() {
+            assert!(osascript(FRONT), "TextEdit is not in front");
         }
     }
 
@@ -607,6 +732,7 @@ mod device_tests {
         editor::open();
         editor::type_text(pasted);
         sleep(Duration::from_millis(800));
+        editor::assert_in_front();
         let stop = Arc::new(AtomicBool::new(false));
         let watcher = {
             let stop = stop.clone();

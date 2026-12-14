@@ -92,10 +92,12 @@ mod imp {
     #[link(name = "ApplicationServices", kind = "framework")]
     unsafe extern "C" {
         fn AXUIElementCreateSystemWide() -> CFTypeRef;
+        fn AXUIElementCreateApplication(pid: i32) -> CFTypeRef;
         fn AXUIElementSetMessagingTimeout(element: CFTypeRef, seconds: f32) -> i32;
+        // Same signature as insertion_macos.rs, so the declarations agree.
         fn AXUIElementCopyAttributeValue(
             element: CFTypeRef,
-            name: CFStringRef,
+            name: CFTypeRef,
             value: *mut CFTypeRef,
         ) -> i32;
         fn AXIsProcessTrusted() -> bool;
@@ -111,9 +113,8 @@ mod imp {
     fn copy(element: CFTypeRef, name: &str) -> Option<Owned> {
         let name = CFString::new(name);
         let mut value: CFTypeRef = std::ptr::null();
-        let status = unsafe {
-            AXUIElementCopyAttributeValue(element, name.as_concrete_TypeRef(), &mut value)
-        };
+        let status =
+            unsafe { AXUIElementCopyAttributeValue(element, name.as_CFTypeRef(), &mut value) };
         (status == 0 && !value.is_null()).then(|| Owned(value))
     }
 
@@ -148,11 +149,34 @@ mod imp {
         }
     }
 
+    /// The frontmost app's accessibility element. Asking the app directly
+    /// works where the system-wide element answers kAXErrorCannotComplete
+    /// (seen on macOS 27 with TextEdit).
+    fn frontmost_app() -> Option<Owned> {
+        use objc2::{class, msg_send, runtime::AnyObject};
+        unsafe {
+            let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+            let application: *mut AnyObject = msg_send![workspace, frontmostApplication];
+            if application.is_null() {
+                return None;
+            }
+            let pid: i32 = msg_send![application, processIdentifier];
+            let element = AXUIElementCreateApplication(pid);
+            if element.is_null() {
+                return None;
+            }
+            AXUIElementSetMessagingTimeout(element, 0.3);
+            Some(Owned(element))
+        }
+    }
+
     impl FieldReader for Reader {
         type Element = Owned;
 
         fn focused(&self) -> Option<(Owned, String)> {
-            let element = copy(self.system.0, "AXFocusedUIElement")?;
+            let element = frontmost_app()
+                .and_then(|app| copy(app.0, "AXFocusedUIElement"))
+                .or_else(|| copy(self.system.0, "AXFocusedUIElement"))?;
             for attribute in ["AXRole", "AXSubrole"] {
                 if copy(element.0, attribute)
                     .and_then(|v| string(&v))
