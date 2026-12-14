@@ -4,6 +4,8 @@ All notable changes to YapYap are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.2.0] — 2026-12-14
+
 ### Added
 
 - Personal vocabulary in Settings, sent to OpenAI as spelling hints for both live and full transcription.
@@ -44,5 +46,6 @@ First public release.
 
 - A strict Content Security Policy for packaged builds.
 
-[Unreleased]: https://github.com/RexZhang4321/YapYap/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/RexZhang4321/YapYap/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/RexZhang4321/YapYap/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/RexZhang4321/YapYap/releases/tag/v0.1.0
