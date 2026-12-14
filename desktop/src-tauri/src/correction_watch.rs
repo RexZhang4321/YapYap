@@ -685,7 +685,7 @@ if (-not ([W]::Title() -like "*MARKER*")) { Write-Error ("refusing to type: fore
         const FRONT: &str = "tell application \"TextEdit\" to activate
 delay 0.3
 tell application \"System Events\"
-  if name of first application process whose frontmost is true is not \"TextEdit\" then error \"refusing to type: TextEdit is not in front\"
+  if (name of first application process whose frontmost is true) is not \"TextEdit\" then error \"refusing to type: TextEdit is not in front\"
 end tell";
 
         fn osascript(script: &str) -> bool {
