@@ -729,7 +729,17 @@ end tell";
     /// Types `pasted`, starts a watch, runs `edit`, and returns what the
     /// watch saw the pasted text become.
     fn observe(pasted: &str, edit: impl FnOnce()) -> Option<String> {
+        /// Closes the test document even when an assertion fails.
+        struct Close;
+        impl Drop for Close {
+            fn drop(&mut self) {
+                editor::close();
+            }
+        }
+        // Editors may capitalize a sentence's first letter, so test text
+        // starts with a capital.
         editor::open();
+        let _close = Close;
         editor::type_text(pasted);
         sleep(Duration::from_millis(800));
         editor::assert_in_front();
@@ -762,9 +772,7 @@ end tell";
         // Let at least two readings see the settled edit.
         sleep(Duration::from_millis(2000));
         stop.store(true, Ordering::Release);
-        let seen = watcher.join().expect("watch thread panicked");
-        editor::close();
-        seen
+        watcher.join().expect("watch thread panicked")
     }
 
     #[test]
@@ -792,25 +800,25 @@ end tell";
     #[test]
     #[ignore = "drives a real editor; run on a desktop"]
     fn device_learns_when_retyping_two_words_and_ignores_text_typed_after() {
-        let seen = observe("see you at tari today", || {
+        let seen = observe("See you at tari today", || {
             editor::backspace(10);
             editor::type_text("Tauri today. Thanks");
         });
-        assert_eq!(seen.as_deref(), Some("see you at Tauri today"));
+        assert_eq!(seen.as_deref(), Some("See you at Tauri today"));
         println!("device: saw {:?}", seen);
     }
 
     #[test]
     #[ignore = "drives a real editor; run on a desktop"]
     fn device_learns_nothing_from_a_change_of_mind() {
-        let seen = observe("meet on Tuesday", || {
+        let seen = observe("Meet on Tuesday", || {
             editor::backspace(7);
             editor::type_text("Wednesday");
         })
         .expect("watch saw the field");
         let mut data = crate::personalization::Personalization::default();
         assert!(
-            crate::personalization::learn_observed(&mut data, "meet on Tuesday", &seen).is_empty()
+            crate::personalization::learn_observed(&mut data, "Meet on Tuesday", &seen).is_empty()
         );
         println!("device: saw {seen:?}, learned nothing");
     }
