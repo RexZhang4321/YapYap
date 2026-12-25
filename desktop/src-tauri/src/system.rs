@@ -27,11 +27,24 @@ pub enum Permission {
     Typing,
 }
 
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "lowercase")]
+#[allow(dead_code)]
+pub enum TypingSetting {
+    /// "Accessibility": YapYap is in the list and has a switch.
+    Accessibility,
+    /// "System & App Protection Override", macOS 27.3 and later: the user adds
+    /// YapYap with the + button and chooses the apps.
+    Override,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemStatus {
     microphone: Access,
     typing: Access,
+    /// The Mac setting that allows typing, which was renamed. None on Windows.
+    typing_setting: Option<TypingSetting>,
     /// None where YapYap can't open at sign-in.
     opens_at_login: Option<bool>,
 }
@@ -72,6 +85,7 @@ pub fn system_status(app: AppHandle) -> SystemStatus {
     SystemStatus {
         microphone: native::access(Permission::Microphone),
         typing: native::access(Permission::Typing),
+        typing_setting: native::typing_setting(),
         opens_at_login: native::opens_at_login(&app),
     }
 }
@@ -143,11 +157,12 @@ mod tests {
         let status = SystemStatus {
             microphone: Access::Ask,
             typing: Access::Blocked,
+            typing_setting: Some(TypingSetting::Override),
             opens_at_login: Some(false),
         };
         assert_eq!(
             serde_json::to_value(status).unwrap(),
-            serde_json::json!({"microphone": "ask", "typing": "blocked", "opensAtLogin": false})
+            serde_json::json!({"microphone": "ask", "typing": "blocked", "typingSetting": "override", "opensAtLogin": false})
         );
     }
 }

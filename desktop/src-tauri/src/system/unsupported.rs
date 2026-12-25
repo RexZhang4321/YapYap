@@ -1,8 +1,11 @@
-use super::{Access, Permission};
+use super::{Access, Permission, TypingSetting};
 use tauri::AppHandle;
 
 pub(super) fn access(_: Permission) -> Access {
     Access::Blocked
+}
+pub(super) fn typing_setting() -> Option<TypingSetting> {
+    None
 }
 pub(super) fn request_access(_: Permission) -> Access {
     Access::Blocked
