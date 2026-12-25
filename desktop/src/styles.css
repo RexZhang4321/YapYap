@@ -33,8 +33,8 @@
     sans-serif;
 }
 :root[data-platform="macos"] {
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui,
-    sans-serif;
+  font-family:
+    -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -113,8 +113,8 @@ h1 {
   text-wrap: balance;
 }
 [data-platform="macos"] h1 {
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", system-ui,
-    sans-serif;
+  font-family:
+    -apple-system, BlinkMacSystemFont, "SF Pro Display", system-ui, sans-serif;
 }
 .sub {
   margin-top: 6px;
@@ -254,9 +254,14 @@ footer {
 }
 .field-row {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
 }
+.field-row .field {
+  flex: 1 1 200px;
+}
 .field-row .button {
+  flex: none;
   min-height: 36px;
 }
 .key-form {
@@ -285,8 +290,10 @@ kbd {
   border-radius: 6px;
   background: var(--cap);
   color: var(--ink);
-  font: 600 var(--small) / 18px inherit;
   font-family: inherit;
+  font-size: var(--small);
+  font-weight: 600;
+  line-height: 18px;
   letter-spacing: 0;
   text-align: center;
   transition:

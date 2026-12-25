@@ -6,6 +6,7 @@
     key: "saved",
     microphone: "ready",
     typing: "ready",
+    setting: "accessibility",
     ...Object.fromEntries(new URLSearchParams(location.search)),
   };
   // Someone who has used YapYap before, unless ?new.
@@ -40,7 +41,11 @@
     text(36, "data");
     wav.setUint32(40, rate * 2, true);
     for (let i = 0; i < rate; i++)
-      wav.setInt16(44 + i * 2, Math.sin((i * 440 * 2 * Math.PI) / rate) * 900, true);
+      wav.setInt16(
+        44 + i * 2,
+        Math.sin((i * 440 * 2 * Math.PI) / rate) * 900,
+        true,
+      );
     return wav.buffer;
   }
 
@@ -97,7 +102,11 @@
       if (!capture) throw "microphone_not_recording";
       const { events, levels } = capture;
       later(() => events.onmessage({ type: "flushed" }));
-      return { callbacks: levels, frameCount: levels * 2400, sampleRate: 48_000 };
+      return {
+        callbacks: levels,
+        frameCount: levels * 2400,
+        sampleRate: 48_000,
+      };
     },
     take_native_live_audio: () => new ArrayBuffer(0),
     native_capture_wav: tone,
@@ -123,7 +132,11 @@
 
     insert_dictation_text({ text }) {
       fake.pasted.push(text);
-      return { pasteAttempted: true, pasteSent: true, message: "insertion_pasted" };
+      return {
+        pasteAttempted: true,
+        pasteSent: true,
+        message: "insertion_pasted",
+      };
     },
     copy_text({ text }) {
       fake.copied.push(text);
@@ -161,7 +174,9 @@
       return ++nextId;
     },
     "plugin:global-shortcut|register"({ shortcuts: names, handler }) {
-      if (names.some((name) => fake.taken.includes(name) || shortcuts.has(name)))
+      if (
+        names.some((name) => fake.taken.includes(name) || shortcuts.has(name))
+      )
         throw "shortcut_taken";
       for (const name of names) shortcuts.set(name, handler);
     },
@@ -183,6 +198,7 @@
     system: {
       microphone: setup.microphone,
       typing: setup.typing,
+      typingSetting: setup.setting,
       opensAtLogin: false,
     },
     names: ["Built-in microphone", "Desk microphone"],

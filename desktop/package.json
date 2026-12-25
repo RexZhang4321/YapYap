@@ -17,7 +17,7 @@
     "dev:macos": "tauri dev --config src-tauri/tauri.macos.conf.json",
     "build:macos": "tauri build --config src-tauri/tauri.macos.conf.json --bundles app,dmg",
     "install:macos": "node scripts/install-macos.mjs",
-    "test:ui": "node scripts/run-ui-tests.mjs",
+    "test:ui": "playwright test",
     "test:group3": "node scripts/group3-regression.mjs",
     "test:windows-native": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/windows-native-smoke.ps1",
     "release:windows": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release-windows.ps1",

@@ -88,6 +88,35 @@ test("while a permission is being changed, YapYap keeps looking", async () => {
   assert.equal(w.native.count("systemStatus"), looks);
 });
 
+test("what to allow on the Mac follows its version, and can cover some apps only", async () => {
+  const sub = (w) => homeView(w.app).sub;
+  const typing = "blocked";
+  const before = await open({ system: { typing, typingSetting: "accessibility" } });
+  assert.equal(sub(before), "Turn on YapYap under Accessibility.");
+  const w = await open({ system: { typing, typingSetting: "override" } });
+  assert.match(sub(w), /^Click \+, add YapYap,/);
+
+  // The user chose a few apps, and talks in another one.
+  w.native.system.typing = "ready";
+  w.app.returned();
+  await settle();
+  assert.equal(homeView(w.app).say, null);
+  w.native.fail("rememberPlace", "insertion_accessibility_denied");
+  await w.talk();
+  assert.equal(w.overlay.hint, "Open YapYap to allow it.");
+  assert.equal(homeView(w.app).say, "YapYap can't type in that app.");
+  assert.deepEqual(homeView(w.app).actions, ["typing"]);
+  assert.equal(w.app.dictations.entries.length, 1, "the words are in the list");
+  await w.app.allow("typing");
+  assert.equal(homeView(w.app).say, null, "System Settings is in front now");
+
+  await w.talk();
+  assert.equal(homeView(w.app).say, "YapYap can't type in that app.");
+  w.native.reply("rememberPlace", null);
+  await w.talk();
+  assert.equal(homeView(w.app).say, null, "the next app was fine");
+});
+
 test("a key OpenAI turns down isn't saved, and one that can't be checked is", async () => {
   const w = await open({ key: "missing" });
   w.native.fail("saveKey", "validation_unauthorized");

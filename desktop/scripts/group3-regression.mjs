@@ -1,40 +1,25 @@
-// Deterministic Group 3 checks. Saved-key provider calls and native UI
-// acceptance are deliberately separate so this command is safe to repeat.
+// Every check that is safe to repeat, in one go: both platforms' logic, native
+// code, both windows in a browser, and the search for leaked keys. Nothing here
+// reaches OpenAI, a microphone or another app.
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const tests = [
-  "scripts/application-model.test.mjs",
-  "scripts/audio-capture-worklet.test.mjs",
-  "scripts/native-capture.test.mjs",
-  "scripts/transcription-session.test.mjs",
-  "scripts/live-transcription.test.mjs",
-  "scripts/recovery-audit.test.mjs",
-  "scripts/actionable-recovery.test.mjs",
-  "scripts/provisional-recovery.test.mjs",
-  "scripts/overlay.test.mjs",
-  "scripts/api-key-privacy.test.mjs",
-  "scripts/platform.test.mjs",
-];
 
 function run(label, command, args, cwd = root) {
-  console.log(`\nGroup 3 regression: ${label}`);
+  console.log(`\nChecking: ${label}`);
   const result = spawnSync(command, args, { cwd, stdio: "inherit", env: process.env });
   if (result.error) throw result.error;
   if (result.status !== 0) process.exit(result.status ?? 1);
 }
 
-for (const platform of ["windows", "macos"]) {
-  run(`${platform} shared logic`, process.execPath, [
-    `--conditions=yapyap-${platform}`, "--experimental-transform-types", "--test", ...tests,
-  ]);
-}
-run("native contracts", "cargo", ["test", "--lib", "--locked", "--offline"], `${root}src-tauri`);
-// --quick limits the run to shared logic and native contracts.
+run("Windows logic", process.execPath, ["--run", "test"]);
+run("Mac logic", process.execPath, ["--run", "test:macos"]);
+run("native code", "cargo", ["test", "--lib", "--locked", "--offline"], `${root}src-tauri`);
+// --quick limits the run to logic and native code.
 const quick = process.argv.includes("--quick");
 if (!quick) {
-  run("rendered UI fixtures", process.execPath, ["scripts/run-ui-tests.mjs"]);
+  run("both windows", process.execPath, ["--run", "test:ui"]);
 }
 // Host primitives use disposable credentials, invalid fixture keys and, on Mac, a
 // disposable aggregate microphone that is unplugged mid-capture: no saved key,

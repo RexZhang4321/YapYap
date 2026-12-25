@@ -3,11 +3,7 @@ import * as platform from "#platform";
 import { type Clock, pause, systemClock } from "./clock.ts";
 import { isKeyProblem } from "./dictation.ts";
 import { Dictations, type Entry } from "./dictations.ts";
-import {
-  microphoneNotice,
-  type Notice,
-  pasteTestResult,
-} from "./messages.ts";
+import { microphoneNotice, type Notice, pasteTestResult } from "./messages.ts";
 import type {
   Microphones,
   Native,
@@ -29,7 +25,11 @@ import {
   writePreferences,
 } from "./preferences.ts";
 import { Recorder, type Recording, type Take } from "./recorder.ts";
-import { cancelShortcuts, ScopedShortcut, ShortcutBinding } from "./shortcuts.ts";
+import {
+  cancelShortcuts,
+  ScopedShortcut,
+  ShortcutBinding,
+} from "./shortcuts.ts";
 import type { Checked, UpdateStatus } from "./updateStatus.ts";
 
 /** What is known about the saved OpenAI key. */
@@ -86,6 +86,8 @@ export class App {
   key: KeyState = "loading";
   checkingKey = false;
   system: SystemStatus | null = null;
+  /** The app the last words were for isn't one the user allowed. */
+  typingRefused = false;
   shortcut: "starting" | "ready" | "taken" | "paused" = "starting";
   screen: Screen = "home";
   /** Enough is known to draw something that won't change right away. */
@@ -142,7 +144,10 @@ export class App {
         preferences: () => this.preferences,
         obstacle: () => this.obstacle(),
         recheck: () => this.lookAgain(),
-        starting: () => this.stopMicrophoneTest(),
+        starting: () => {
+          this.typingRefused = false;
+          this.stopMicrophoneTest();
+        },
         level: (rms) => this.hear(rms),
         typeHere: (text) => this.typeHere(text),
         worked: () => this.worked(),
@@ -249,7 +254,11 @@ export class App {
     void this.bringMicrophone();
     await Promise.race([looked, pause(this.clock, FIRST_LOOK_MS)]);
     // Someone who used YapYap before these steps existed doesn't need them.
-    if (this.returning && this.key !== "missing" && !this.preferences.welcomed) {
+    if (
+      this.returning &&
+      this.key !== "missing" &&
+      !this.preferences.welcomed
+    ) {
       this.setPreferences({ welcomed: true });
       this.firstRun = false;
     }
@@ -371,8 +380,7 @@ export class App {
     try {
       this.key = (await this.native.hasKey()) ? "saved" : "missing";
     } catch (code) {
-      this.key =
-        code === "credential_access_denied" ? "locked" : "unreadable";
+      this.key = code === "credential_access_denied" ? "locked" : "unreadable";
     }
     this.changed();
   }
@@ -394,6 +402,7 @@ export class App {
   }
 
   async allow(kind: Permission): Promise<void> {
+    if (kind === "typing") this.typingRefused = false;
     await this.native.requestAccess(kind).catch(ignore);
     await this.lookAtSystem();
   }
@@ -485,11 +494,9 @@ export class App {
     else if (code === "key_missing") this.key = "missing";
     else if (code === "credential_access_denied") this.key = "locked";
     else if (isKeyProblem(code)) this.key = "unreadable";
-    if (
-      code === "microphone_denied" ||
-      code === "insertion_accessibility_denied"
-    )
-      void this.lookAtSystem();
+    const untyped = code === "insertion_accessibility_denied";
+    if (untyped) this.typingRefused = true;
+    if (untyped || code === "microphone_denied") void this.lookAtSystem();
   }
 
   openPage(page: Page): void {

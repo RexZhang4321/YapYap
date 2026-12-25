@@ -122,7 +122,8 @@ export class Pill {
     // Entirely different words, such as "Still working…", get their own size.
     const fresh = same === 0;
     if (fresh) this.flow.replaceChildren();
-    while (this.flow.childElementCount > same) this.flow.lastElementChild!.remove();
+    while (this.flow.childElementCount > same)
+      this.flow.lastElementChild!.remove();
     for (const word of words.slice(same))
       this.flow.append(element("b", "", `${word} `));
     this.said = words;

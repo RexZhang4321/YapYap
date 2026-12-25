@@ -8,8 +8,7 @@ export type UpdateStatus =
 
 /** The answer to "Check again". Mirrors updater::Checked. */
 export type Checked =
-  | { state: "latest" | "failed" | "busy" }
-  | { state: "ready"; version: string };
+  { state: "latest" | "failed" | "busy" } | { state: "ready"; version: string };
 
 export interface UpdateBarView {
   text: string;

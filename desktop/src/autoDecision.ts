@@ -17,15 +17,44 @@ export interface CleanupDecision {
 // Hesitation sounds. Quoted or embedded forms are content, not filler.
 const FILLER = /(^|[^\p{L}\p{N}_'`"“”])(uh|um|erm)(?=$|[^\p{L}\p{N}_'`"“”])/iu;
 // Spoken self-corrections: the speaker retracts what came just before.
-const CORRECTION = /(^|[^\p{L}'])(no,? wait|wait,? no|no no|i mean|scratch that|strike that|sorry,|actually,? no|or rather|let me rephrase|correction:?|what i meant)(?=$|[^\p{L}'])/iu;
+const CORRECTION =
+  /(^|[^\p{L}'])(no,? wait|wait,? no|no no|i mean|scratch that|strike that|sorry,|actually,? no|or rather|let me rephrase|correction:?|what i meant)(?=$|[^\p{L}'])/iu;
 // Hesitation phrases that carry no content when used as filler.
-const SOFT_FILLER = /(^|[^\p{L}'])(you know|like,|kind of like|basically|i guess)(?=$|[^\p{L}'])/giu;
+const SOFT_FILLER =
+  /(^|[^\p{L}'])(you know|like,|kind of like|basically|i guess)(?=$|[^\p{L}'])/giu;
 // Short function words a speaker repeats while restarting ("I I think").
-const STUTTER_WORDS = new Set(["i", "the", "a", "an", "to", "and", "we", "it", "you", "he", "she", "they",
-  "that", "this", "is", "of", "in", "on", "so", "but", "my", "if", "for", "with", "can", "will"]);
+const STUTTER_WORDS = new Set([
+  "i",
+  "the",
+  "a",
+  "an",
+  "to",
+  "and",
+  "we",
+  "it",
+  "you",
+  "he",
+  "she",
+  "they",
+  "that",
+  "this",
+  "is",
+  "of",
+  "in",
+  "on",
+  "so",
+  "but",
+  "my",
+  "if",
+  "for",
+  "with",
+  "can",
+  "will",
+]);
 const TERMINAL = /[.!?…。！？]["'”’)\]]*$/u;
 // Han and kana are written without spaces; count each character as a word.
-const WORD = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]|[\p{L}\p{N}]+/gu;
+const WORD =
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]|[\p{L}\p{N}]+/gu;
 const CASED_START = /^[^\p{L}\p{N}]*\p{Ll}/u;
 // A sentence end followed by a lowercase letter (but not e.g. "3.5" or "a.m.").
 const LOWER_AFTER_STOP = /\p{L}{2,}[.!?]\s+\p{Ll}/u;
@@ -37,8 +66,13 @@ function hasStutter(text: string): boolean {
   for (let i = 1; i < words.length; i++) {
     if (words[i] === words[i - 1] && STUTTER_WORDS.has(words[i])) return true;
     // Restarted phrase: "we should we should go".
-    if (i >= 3 && words[i] === words[i - 2] && words[i - 1] === words[i - 3]
-      && (STUTTER_WORDS.has(words[i - 1]) || STUTTER_WORDS.has(words[i]))) return true;
+    if (
+      i >= 3 &&
+      words[i] === words[i - 2] &&
+      words[i - 1] === words[i - 3] &&
+      (STUTTER_WORDS.has(words[i - 1]) || STUTTER_WORDS.has(words[i]))
+    )
+      return true;
   }
   return false;
 }

@@ -36,8 +36,7 @@ export function Vocabulary() {
   // A word that was only learned, without a mistake to correct.
   const words = data.terms.filter(
     (term) =>
-      term.learned &&
-      !data.corrections.some((fix) => fix.meant === term.text),
+      term.learned && !data.corrections.some((fix) => fix.meant === term.text),
   );
 
   return (

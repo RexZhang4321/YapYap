@@ -1,14 +1,10 @@
 // Which one thing the main window's headline is about.
 import * as platform from "#platform";
 import type { App } from "./app.ts";
-import { type Fix, troubleFor, troubleNext } from "./messages.ts";
+import { type Fix, troubleFor, troubleNext, typingSteps } from "./messages.ts";
 
 export type HomeAction =
-  | Fix
-  | "check-key"
-  | "microphone"
-  | "typing"
-  | "shortcut";
+  Fix | "check-key" | "microphone" | "typing" | "shortcut";
 
 export interface HomeView {
   kind: "ready" | "kept" | "finishing" | "key" | "system" | "unsupported";
@@ -105,7 +101,17 @@ export function homeView(app: App): HomeView {
     return {
       kind: "system",
       say: "YapYap can't type in other apps.",
-      sub: `Turn on YapYap under Accessibility in ${platform.systemSettings}.`,
+      sub: typingSteps(system.typingSetting),
+      actions: ["typing"],
+    };
+  if (app.typingRefused)
+    return {
+      kind: "system",
+      say: "YapYap can't type in that app.",
+      sub:
+        system?.typingSetting === "override"
+          ? "Click the info button next to YapYap, then add the app."
+          : "Turn YapYap off and on again under Accessibility.",
       actions: ["typing"],
     };
   if (app.shortcut === "taken")

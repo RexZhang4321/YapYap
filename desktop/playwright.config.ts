@@ -1,29 +1,18 @@
 import { defineConfig } from "@playwright/test";
 
+// Every test runs twice: with the Windows and with the Mac version.
 export default defineConfig({
   testDir: "./scripts/ui-tests",
-  workers: 1,
+  globalSetup: "./scripts/ui-tests/serve.mjs",
+  fullyParallel: true,
+  timeout: 15_000,
+  reporter: "dot",
   use: {
-    baseURL: "http://localhost:1424",
     channel: process.env.YAPYAP_UI_CHANNEL ?? "chrome",
     viewport: { width: 600, height: 640 },
-    headless: true,
   },
-  webServer:
-    process.env.YAPYAP_UI_EXTERNAL_SERVER === "1"
-      ? undefined
-      : [
-          {
-            command: "node scripts/recovery-rendered-fixture.mjs",
-            url: "http://localhost:1424/recovery-fixture.html",
-            env: { UI_FIXTURE_PORT: "1424", UI_FIXTURE_PLATFORM: "windows" },
-            reuseExistingServer: false,
-          },
-          {
-            command: "node scripts/recovery-rendered-fixture.mjs",
-            url: "http://localhost:1425/recovery-fixture.html",
-            env: { UI_FIXTURE_PORT: "1425", UI_FIXTURE_PLATFORM: "macos" },
-            reuseExistingServer: false,
-          },
-        ],
+  projects: [
+    { name: "windows", use: { baseURL: "http://127.0.0.1:1424" } },
+    { name: "macos", use: { baseURL: "http://127.0.0.1:1425" } },
+  ],
 });

@@ -143,9 +143,10 @@ export class Dictation {
       this.interrupt = resolve;
     });
     const outcome = await Promise.race([
-      work().catch(
-        (code: unknown): Outcome => ({ kind: "trouble", code: String(code) }),
-      ),
+      work().catch((code: unknown): Outcome => ({
+        kind: "trouble",
+        code: String(code),
+      })),
       interrupted,
     ]);
     this.interrupt = null;

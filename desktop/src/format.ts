@@ -31,7 +31,10 @@ export function waveform(
 ): number[] {
   return Array.from({ length: bars }, (_, index) => {
     const from = Math.floor((index * levels.length) / bars);
-    const to = Math.max(from + 1, Math.floor(((index + 1) * levels.length) / bars));
+    const to = Math.max(
+      from + 1,
+      Math.floor(((index + 1) * levels.length) / bars),
+    );
     return loudness(Math.max(0, ...levels.slice(from, to)));
   });
 }

@@ -292,8 +292,7 @@ export class Dictations {
         if (this.notice?.again) this.clearNotice();
         await this.turn(dictation);
         // After Esc they stay in the list, and nothing is pasted.
-        if (this.active.includes(dictation))
-          await this.place(dictation, entry);
+        if (this.active.includes(dictation)) await this.place(dictation, entry);
         if (ending && entry.placed) this.show(endedNotice(ending, dictation));
       }
     }
@@ -581,10 +580,11 @@ export class Dictations {
         !entry.placed && !entry.copied && now - entry.at < UNFINISHED_MS,
     );
     const unfinished = this.active.length > 0 || this.kept.length > 0 || loose;
-    if (loose) this.unfinishedTimer ??= this.clock.after(30_000, () => {
-      this.unfinishedTimer = null;
-      this.reportUnfinishedWork();
-    });
+    if (loose)
+      this.unfinishedTimer ??= this.clock.after(30_000, () => {
+        this.unfinishedTimer = null;
+        this.reportUnfinishedWork();
+      });
     if (unfinished === this.unfinished) return;
     this.unfinished = unfinished;
     void this.services.setUnfinishedWork(unfinished).catch(ignore);

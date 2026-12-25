@@ -17,9 +17,17 @@ import type { Checked, UpdateStatus } from "./updateStatus.ts";
 /** Allowed, the system will ask, or only the user can change it in Settings. */
 export type Access = "ready" | "ask" | "blocked";
 export type Permission = "microphone" | "typing";
+/**
+ * The Mac setting that lets YapYap type in other apps. macOS 27.3 replaced the
+ * Accessibility switch with "System & App Protection Override".
+ */
+export type TypingSetting = "accessibility" | "override";
 export interface SystemStatus {
   microphone: Access;
+  /** Also ready when the user chose only some apps. */
   typing: Access;
+  /** Null on Windows, where nothing has to be allowed. */
+  typingSetting: TypingSetting | null;
   /** Null where YapYap can't open at sign-in. */
   opensAtLogin: boolean | null;
 }
@@ -69,7 +77,9 @@ export interface Native {
 function bytes(value: unknown): Uint8Array {
   if (value instanceof ArrayBuffer) return new Uint8Array(value);
   if (value instanceof Uint8Array) return value;
-  return Array.isArray(value) ? Uint8Array.from(value as number[]) : new Uint8Array();
+  return Array.isArray(value)
+    ? Uint8Array.from(value as number[])
+    : new Uint8Array();
 }
 
 async function raw(blob: Blob): Promise<Uint8Array> {
@@ -108,7 +118,9 @@ export const native: Native = {
     tidy: (text, profile) => invoke("cleanup_transcript", { text, profile }),
     async personalize(text) {
       try {
-        const result = await invoke<unknown>("personalize_transcript", { text });
+        const result = await invoke<unknown>("personalize_transcript", {
+          text,
+        });
         return typeof result === "string" && result.trim() ? result : text;
       } catch {
         return text;
@@ -138,8 +150,7 @@ export const native: Native = {
   saveRecording: async (wav) => invoke("download_recording", await raw(wav)),
   vocabulary: () => invoke("get_personalization"),
   saveVocabulary: (data) => invoke("save_personalization", { data }),
-  forgetLearned: (heard, meant) =>
-    invoke("forget_learned", { heard, meant }),
+  forgetLearned: (heard, meant) => invoke("forget_learned", { heard, meant }),
   claimOverlay: () => invoke("claim_overlay"),
   updateOverlay: (snapshot) => invoke("update_overlay", { snapshot }),
   register: (shortcut, handler) =>
@@ -152,5 +163,6 @@ export const native: Native = {
   restartToUpdate: () => invoke("restart_to_update"),
   version: getVersion,
   ready: () => invoke("main_ready"),
-  on: (event, handler) => listen(event, ({ payload }) => handler(payload as never)),
+  on: (event, handler) =>
+    listen(event, ({ payload }) => handler(payload as never)),
 };

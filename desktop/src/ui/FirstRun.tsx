@@ -1,6 +1,7 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import * as platform from "#platform";
 import type { StepName } from "../app.ts";
+import { typingSteps } from "../messages.ts";
 import { Footer } from "./Footer.tsx";
 import { Tick } from "./icons.tsx";
 import { KeyForm } from "./KeyForm.tsx";
@@ -87,7 +88,13 @@ export function FirstRun() {
           Open {platform.systemSettings}
         </button>
       ),
-      more: "Turn on YapYap under Accessibility.",
+      more: (
+        <>
+          {typingSteps(system?.typingSetting)}{" "}
+          {system?.typingSetting === "override" &&
+            "Your Mac warns you about everything this allows. YapYap uses it to paste your words and to learn from your corrections."}
+        </>
+      ),
     },
     try: {
       todo: "Try it",

@@ -1,6 +1,7 @@
 // The sentences for native result codes. Codes never reach the user, and an
 // unknown one gets the general sentence.
 import { isKeyProblem } from "./dictation.ts";
+import type { TypingSetting } from "./native.ts";
 import type { Tone } from "./overlayState.ts";
 
 /** Something short the overlay says. */
@@ -169,7 +170,11 @@ export function refusedNotice(code: string, entry: string): Notice {
     case "insertion_caret_moved":
       return say("Your cursor moved.", "Click where the words go, then press");
     case "insertion_accessibility_denied":
-      return say("YapYap can't type here yet.", "Open YapYap to allow it.", false);
+      return say(
+        "YapYap can't type here yet.",
+        "Open YapYap to allow it.",
+        false,
+      );
     case "insertion_modifiers_held":
       return say("Keys were held down.", "Let go of them, then press");
     case "insertion_clipboard_busy":
@@ -184,6 +189,13 @@ export function refusedNotice(code: string, entry: string): Notice {
   }
 }
 
+/** How to let YapYap type in other apps, once System Settings is open. */
+export function typingSteps(setting: TypingSetting | null | undefined): string {
+  return setting === "override"
+    ? "Click +, add YapYap, then choose Override System Protections."
+    : "Turn on YapYap under Accessibility.";
+}
+
 /** Why the microphone didn't start. */
 export function microphoneNotice(code: string): Notice {
   const say = (text: string, hint: string): Notice => ({
@@ -194,12 +206,18 @@ export function microphoneNotice(code: string): Notice {
   });
   switch (code) {
     case "microphone_denied":
-      return say("YapYap can't hear you.", "Open YapYap to allow the microphone.");
+      return say(
+        "YapYap can't hear you.",
+        "Open YapYap to allow the microphone.",
+      );
     case "microphone_device_missing":
     case "microphone_unavailable":
       return say("No microphone found.", "Connect one, then try again.");
     default:
-      return say("Your microphone didn't start.", "Try again, or pick another one in Settings.");
+      return say(
+        "Your microphone didn't start.",
+        "Try again, or pick another one in Settings.",
+      );
   }
 }
 

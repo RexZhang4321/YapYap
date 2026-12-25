@@ -12,8 +12,8 @@
   background: transparent;
 }
 :root[data-platform="macos"] {
-  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui,
-    sans-serif;
+  font-family:
+    -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
 }
 * {
   box-sizing: border-box;
@@ -140,8 +140,10 @@ body {
   padding: 1px 8px;
   border-radius: 6px;
   background: rgb(255 255 255 / 0.13);
-  font: 600 13px/18px inherit;
   font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 18px;
   text-align: center;
 }
 .keys svg {

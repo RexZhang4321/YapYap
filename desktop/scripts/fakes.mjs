@@ -1,5 +1,6 @@
 // Stand-ins shared by the tests: time that only passes when told to, and
 // native code that reaches no microphone, OpenAI account or clipboard.
+import * as platform from "#platform";
 import { App } from "../src/app.ts";
 import { preferencesKey } from "../src/preferences.ts";
 
@@ -53,7 +54,12 @@ export const room = 0.001;
 export function fakeNative(clock) {
   const native = {
     key: "saved",
-    system: { microphone: "ready", typing: "ready", opensAtLogin: false },
+    system: {
+      microphone: "ready",
+      typing: "ready",
+      typingSetting: platform.asksToType ? "accessibility" : null,
+      opensAtLogin: false,
+    },
     /** What the live connection and the full recording are understood as. */
     said: "Let's meet at ten.",
     recorded: "Let's meet at ten.",
