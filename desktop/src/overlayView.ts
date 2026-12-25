@@ -7,7 +7,8 @@ export function overlayView(
   showWords: boolean,
   shortcut: string[],
 ): OverlayContent {
-  const { recording, processing, notice, clock } = dictations;
+  const { recording, processing, clock, cutShort } = dictations;
+  const notice = cutShort ?? dictations.notice;
   const now = clock.now();
   // A press that may turn out to be the tap that pastes leaves the notice up.
   const undecided =
@@ -20,7 +21,7 @@ export function overlayView(
       phase: "listening",
       text: showWords ? recording.heard : "",
     };
-  if (!recording && (processing || dictations.pastingAgain)) {
+  if (!recording && !cutShort && (processing || dictations.pastingAgain)) {
     const slow =
       processing !== null && dictations.waited(processing) >= STILL_WORKING_MS;
     // The last words arrive just before the tick. The pill would leap to their

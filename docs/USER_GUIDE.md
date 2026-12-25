@@ -25,7 +25,7 @@ Good to know:
 
 - **Esc** cancels while you talk, and for three seconds after you let go. The rest of the time Esc belongs to your other apps.
 - **You don't have to wait.** Start the next dictation right away. Words arrive in the order you said them, with a space in between.
-- **One recording can last about four minutes** with most microphones. After that YapYap stops by itself and pastes what it has.
+- **One recording can last about four minutes** with most microphones. After that, or if your microphone disconnects, YapYap stops by itself and says so. Let go, and it pastes what it has.
 - **Rather not hold the keys?** Under **Settings › General**, set **How to talk** to **Tap**: press once to start, again to stop.
 - **In YapYap's own window** the words go into the text box you're in, or just into the list.
 

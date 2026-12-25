@@ -3,6 +3,7 @@
 import { type Clock, pause, within } from "./clock.ts";
 import { Dictation, type Outcome, type WordServices } from "./dictation.ts";
 import {
+  endedNotice,
   keptNotice,
   microphoneNotice,
   type Notice,
@@ -113,8 +114,8 @@ export class Dictations {
   private unfinishedTimer: (() => void) | null = null;
   private readonly places = new Map<string, Promise<string | null>>();
   private readonly settled = new Map<string, Promise<void>>();
-  /** Why a recording stopped by itself, to mention once its words are in. */
-  private readonly endings = new Map<string, "lost" | "limit">();
+  /** What to say about recordings that stopped by themselves. */
+  private readonly endings = new Map<string, Notice>();
 
   constructor(
     private readonly services: DictationServices,
@@ -150,6 +151,16 @@ export class Dictations {
     );
   }
 
+  /** The keys are still held, but the recording stopped by itself. */
+  get cutShort(): Notice | null {
+    const { recording, processing } = this;
+    if (!this.held || recording || !processing) return null;
+    const ending = this.endings.get(processing.id);
+    return ending
+      ? { ...ending, hint: "Let go to paste what YapYap heard." }
+      : null;
+  }
+
   waited(dictation: Dictation): number {
     return this.clock.now() - dictation.stoppedAt;
   }
@@ -175,6 +186,7 @@ export class Dictations {
   release(): void {
     this.held = false;
     const { recording } = this;
+    if (!recording) this.around.changed();
     if (!recording || this.around.preferences().talk === "tap") return;
     if (this.clock.now() - recording.pressedAt >= TAP_MS) {
       void this.finish(recording);
@@ -231,7 +243,8 @@ export class Dictations {
         ended: (reason) => {
           if (dictation.phase !== "recording") return;
           this.stoppedItselfAt = this.clock.now();
-          this.endings.set(dictation.id, reason);
+          const minutes = Math.round(dictation.take.levels.length / 20 / 60);
+          this.endings.set(dictation.id, endedNotice(reason, minutes));
           void this.finish(dictation);
         },
       },
@@ -291,14 +304,13 @@ export class Dictations {
       case "words": {
         this.around.worked();
         const entry = this.enter(dictation, outcome);
-        // New words replace an older question about where words should go. One
-        // that came up while they were being said hasn't been seen yet.
-        if (this.notice?.again && this.noticeAt < dictation.pressedAt)
-          this.clearNotice();
+        // New words replace an older message. One that came up while they were
+        // being said hasn't been seen yet.
+        if (this.noticeAt < dictation.pressedAt) this.clearNotice();
         await this.turn(dictation);
         // After Esc they stay in the list, and nothing is pasted.
         if (this.active.includes(dictation)) await this.place(dictation, entry);
-        if (ending && entry.placed) this.show(endedNotice(ending, dictation));
+        if (ending && entry.placed) this.show(ending);
       }
     }
   }
@@ -306,6 +318,7 @@ export class Dictations {
   private nothing(dictation: Dictation) {
     const { recording, take } = dictation;
     const again = this.notice?.again;
+    const ending = this.endings.get(dictation.id);
     this.around.log(
       `Nothing heard, loudest ${(20 * Math.log10(take.peak || 1e-6)).toFixed(0)} dB`,
     );
@@ -315,6 +328,8 @@ export class Dictations {
     } else if (recording && recording.seconds >= WORTH_KEEPING_S) {
       this.keep(dictation, "transcription_empty");
       this.show(keptNotice("transcription_empty"));
+    } else if (ending) {
+      this.show({ ...ending, hint: "Check it, then try again." });
     } else if (take.peak < 0.0002 && take.levels.length >= 20) {
       this.show({
         text: "Your microphone is silent.",
@@ -341,6 +356,8 @@ export class Dictations {
   async retry(): Promise<void> {
     if (this.retrying || this.kept.length === 0) return;
     this.retrying = true;
+    // What went wrong is being dealt with. Words that wait stay on offer.
+    if (!this.notice?.again) this.clearNotice();
     this.around.log("Trying again");
     this.around.changed();
     let finished: Entry | null = null;
@@ -428,9 +445,10 @@ export class Dictations {
     dictation.timings.skip();
   }
 
-  /** Keys held for the next dictation would get mixed up with the paste's. */
+  /** Keys that are still held would get mixed up with the paste's. */
   private async keysUp(): Promise<void> {
-    while (this.held && this.recording) await pause(this.clock, 20);
+    while (this.held && (this.recording || this.cutShort))
+      await pause(this.clock, 20);
   }
 
   private async place(dictation: Dictation, entry: Entry): Promise<void> {
@@ -603,21 +621,4 @@ export class Dictations {
     this.unfinished = unfinished;
     void this.services.setUnfinishedWork(unfinished).catch(ignore);
   }
-}
-
-function endedNotice(reason: "lost" | "limit", dictation: Dictation): Notice {
-  const minutes = Math.round(dictation.take.levels.length / 20 / 60);
-  return reason === "limit"
-    ? {
-        text: `Stopped after ${minutes} minutes.`,
-        hint: "YapYap can't record longer than that.",
-        tone: "warn",
-        ms: 6000,
-      }
-    : {
-        text: "Your microphone disconnected.",
-        hint: "That's what YapYap heard until then.",
-        tone: "warn",
-        ms: 6000,
-      };
 }

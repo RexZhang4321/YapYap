@@ -160,6 +160,27 @@ test("a failure leaves the shortcut working and Esc to other apps", async () => 
   assert.deepEqual([...w.native.shortcuts.keys()], [main]);
 });
 
+test("a message about an earlier failure is gone once words have landed, or while trying again", async () => {
+  const w = await open({ preferences: { welcomed: true, check: "always" } });
+  w.native.fail("transcribe", "validation_network_failed");
+  await w.talk();
+  assert.equal(w.overlay.text, "YapYap can't reach OpenAI.");
+  await w.clock.advance(500);
+  w.native.reply("transcribe", "Let's meet at ten.");
+  await w.talk();
+  assert.equal(w.overlay.phase, "done");
+  await w.clock.advance(DONE_MS + 5);
+  assert.equal(w.overlay.phase, "hidden");
+  assert.equal(w.app.dictations.kept.length, 1, "the window still offers to finish it");
+
+  w.native.fail("transcribe", "validation_network_failed");
+  await w.talk();
+  w.native.reply("transcribe", () => {});
+  void w.app.dictations.retry();
+  await settle();
+  assert.equal(w.overlay.phase, "hidden");
+});
+
 test("Esc stops a recording and forgets it", async () => {
   const w = await open();
   await w.press();
@@ -474,9 +495,60 @@ test("a microphone that disconnects still gets its words pasted", async () => {
   w.native.microphone.receive({ type: "ended" });
   await settle();
   await w.release();
+  await w.clock.advance(30);
   assert.deepEqual(w.native.pasted, ["Let's meet at ten."]);
   assert.equal(w.overlay.text, "Your microphone disconnected.");
   assert.equal(w.app.dictations.active.length, 0);
+});
+
+test("while the keys are held it says the microphone disconnected, and the words wait", async () => {
+  const w = await open();
+  await w.press();
+  await w.speak();
+  w.native.microphone.receive({ type: "ended" });
+  await settle();
+  assert.deepEqual(
+    [w.overlay.phase, w.overlay.text, w.overlay.hint],
+    ["notice", "Your microphone disconnected.", "Let go to paste what YapYap heard."],
+  );
+  await w.clock.advance(6000);
+  assert.equal(w.overlay.text, "Your microphone disconnected.", "for as long as they are held");
+  assert.deepEqual(w.native.pasted, []);
+  await w.release();
+  await w.clock.advance(30);
+  assert.deepEqual(w.native.pasted, ["Let's meet at ten."]);
+  assert.equal(w.overlay.hint, "That's what YapYap heard until then.");
+
+  // Words that aren't back yet when the keys go up.
+  const slow = await open();
+  slow.native.reply("live.finish", () => {});
+  await slow.press();
+  await slow.speak();
+  slow.native.microphone.receive({ type: "ended" });
+  await settle();
+  await slow.release();
+  assert.equal(slow.overlay.phase, "working");
+
+  // Esc takes the message away together with the recording.
+  const cancelled = await open();
+  await cancelled.press();
+  await cancelled.speak();
+  cancelled.native.microphone.receive({ type: "ended" });
+  await settle();
+  await cancelled.press("Escape");
+  assert.equal(cancelled.overlay.phase, "hidden");
+  assert.deepEqual(cancelled.native.pasted, []);
+});
+
+test("a microphone that disconnects before anything was heard says that, not 'try again'", async () => {
+  const w = await open();
+  w.native.said = "";
+  await w.press();
+  await w.speak(1, 0);
+  w.native.microphone.receive({ type: "ended" });
+  await settle();
+  await w.release();
+  assert.deepEqual([w.overlay.text, w.overlay.hint], ["Your microphone disconnected.", "Check it, then try again."]);
 });
 
 test("the longest recording is finished and pasted, not thrown away", async () => {
@@ -485,6 +557,9 @@ test("the longest recording is finished and pasted, not thrown away", async () =
   await w.speak(130);
   w.native.microphone.receive({ type: "ended", reason: "limit" });
   await settle();
+  assert.deepEqual([w.overlay.text, w.overlay.hint], ["Stopped after 2 minutes.", "Let go to paste what YapYap heard."]);
+  await w.release();
+  await w.clock.advance(30);
   assert.deepEqual(w.native.pasted, ["Let's meet at ten."]);
   assert.equal(w.overlay.text, "Stopped after 2 minutes.");
 });

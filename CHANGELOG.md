@@ -30,6 +30,7 @@ A new look for the overlay, the main window and Settings, and a dictation flow t
 - Your OpenAI key is checked before it's saved, and a key OpenAI turns down is never stored.
 - Dictated words stay out of the Windows clipboard history and aren't synced to your other devices.
 - Quitting asks first if a dictation isn't finished. A recording that reaches the longest possible length is finished and pasted.
+- If your microphone disconnects while you talk, the overlay says so at once, and you still get the words until then.
 - The main window remembers its place and size.
 
 ### Fixed

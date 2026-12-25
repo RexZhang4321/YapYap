@@ -221,6 +221,21 @@ export function microphoneNotice(code: string): Notice {
   }
 }
 
+/** A recording that stopped by itself, once its words are in. */
+export function endedNotice(reason: "lost" | "limit", minutes: number): Notice {
+  const [text, hint] =
+    reason === "lost"
+      ? [
+          "Your microphone disconnected.",
+          "That's what YapYap heard until then.",
+        ]
+      : [
+          `Stopped after ${minutes} minutes.`,
+          "YapYap can't record longer than that.",
+        ];
+  return { text, hint, tone: "warn", ms: 6000 };
+}
+
 /** The result of the paste test, in Settings. */
 export function pasteTestResult(code: string | null): string {
   if (code === null) return "It works. YapYap pasted a short line there.";
