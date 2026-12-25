@@ -1,4 +1,5 @@
 //! Secrets stay in the OS credential store and are never returned through IPC.
+use serde::Serialize;
 use zeroize::Zeroizing;
 
 // Keep the original credential target so existing saved keys survive the rename.
@@ -36,12 +37,40 @@ pub async fn unlock_api_key() -> Result<bool, String> {
     credential_task(|| PlatformCredentialStore::unlock(TARGET)).await
 }
 
+/// What is known about a key that was just saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SavedKey {
+    /// OpenAI accepted it.
+    Working,
+    /// OpenAI couldn't be asked, or didn't say either way.
+    Unchecked,
+}
+
+/// Only a key OpenAI turns down is refused: it can't work, and the one already
+/// saved might. Being offline must not stop anyone from setting up.
+fn judge(check: Result<(), String>) -> Result<SavedKey, String> {
+    match check {
+        Ok(()) => Ok(SavedKey::Working),
+        Err(code) if code == "validation_unauthorized" => Err(code),
+        Err(_) => Ok(SavedKey::Unchecked),
+    }
+}
+
+/// Checks a key with OpenAI, then saves it.
 #[tauri::command]
-pub async fn save_api_key(key: String) -> Result<(), String> {
+pub async fn save_api_key(key: String) -> Result<SavedKey, String> {
     let key = Zeroizing::new(key);
-    let saved =
-        credential_task(move || PlatformCredentialStore::write(TARGET, key_text(&key)?)).await;
-    crate::streaming::key_changed();
+    let saved = credential_task(move || {
+        let key = key_text(&key)?;
+        let known = judge(crate::openai::validate_key(key))?;
+        PlatformCredentialStore::write(TARGET, key)?;
+        Ok(known)
+    })
+    .await;
+    if saved.is_ok() {
+        crate::streaming::key_changed();
+    }
     saved
 }
 
@@ -151,6 +180,30 @@ mod tests {
         assert_eq!(
             key_text(&"x".repeat(MAX_KEY_BYTES + 1)).unwrap_err(),
             "key_format"
+        );
+    }
+
+    #[test]
+    fn only_a_rejected_key_is_not_saved() {
+        assert_eq!(judge(Ok(())), Ok(SavedKey::Working));
+        assert_eq!(
+            judge(Err("validation_unauthorized".into())),
+            Err("validation_unauthorized".into())
+        );
+        for unclear in [
+            "validation_network_failed",
+            "validation_timeout",
+            "validation_tls_failed",
+            "validation_forbidden",
+            "validation_rate_limited",
+            "validation_provider_unavailable",
+            "validation_unexpected_response",
+        ] {
+            assert_eq!(judge(Err(unclear.into())), Ok(SavedKey::Unchecked));
+        }
+        assert_eq!(
+            serde_json::to_value([SavedKey::Working, SavedKey::Unchecked]).unwrap(),
+            serde_json::json!(["working", "unchecked"])
         );
     }
 

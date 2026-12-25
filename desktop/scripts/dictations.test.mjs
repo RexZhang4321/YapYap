@@ -1,0 +1,604 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { DONE_MS, ESCAPE_MS, STALLED_MS } from "../src/dictations.ts";
+import { open, room, settle } from "./fakes.mjs";
+
+const refused = (message) => ({
+  pasteAttempted: false,
+  pasteSent: false,
+  message,
+});
+const main = "Ctrl+Alt+F8";
+
+test("holding the shortcut, talking and letting go pastes the words once", async () => {
+  const w = await open();
+  await w.press();
+  assert.equal(w.overlay.phase, "listening");
+  assert.equal(w.native.count("rememberPlace"), 1, "the place is remembered at the start");
+  await w.speak();
+  await w.hears("Let's meet");
+  assert.equal(w.overlay.text, "Let's meet");
+  assert.deepEqual(w.native.pasted, [], "words that can still change are never pasted");
+  await w.release();
+  assert.deepEqual(w.native.pasted, ["Let's meet at ten."]);
+  assert.equal(w.overlay.phase, "done");
+  assert.equal(w.native.microphone, null, "the microphone is off");
+  assert.equal(w.native.count("transcribe"), 0);
+  assert.equal(w.native.count("watchCorrections"), 1);
+  await w.clock.advance(DONE_MS + 5);
+  assert.equal(w.overlay.phase, "hidden");
+  assert.equal(w.app.dictations.entries[0].text, "Let's meet at ten.");
+  assert.equal(w.app.dictations.entries[0].placed, true);
+});
+
+test("each choice in Settings makes only the requests it needs", async () => {
+  const untidy = "um let's meet at ten";
+  for (const [preferences, live, uploads] of [
+    [{ check: "needed", showWords: true }, 1, 0],
+    [{ check: "needed", showWords: false }, 1, 0],
+    [{ check: "never", showWords: false }, 1, 0],
+    [{ check: "always", showWords: true }, 1, 1],
+    [{ check: "always", showWords: false }, 0, 1],
+  ])
+    for (const tidy of [true, false]) {
+      const w = await open({ preferences: { welcomed: true, ...preferences, tidy } });
+      w.native.recorded = untidy;
+      w.native.reply("tidy", "Let's meet at ten.");
+      await w.press();
+      await w.speak();
+      await w.hears("um let's");
+      const name = JSON.stringify({ ...preferences, tidy });
+      assert.equal(w.overlay.text, preferences.showWords ? "um let's" : "", name);
+      w.native.said = untidy;
+      await w.release();
+      assert.equal(w.native.count("live.start"), live, name);
+      assert.equal(w.native.count("transcribe"), uploads, name);
+      assert.equal(w.native.count("tidy"), Number(tidy), name);
+      assert.deepEqual(w.native.pasted, [tidy ? "Let's meet at ten." : untidy], name);
+    }
+});
+
+test("a change in Settings doesn't affect the dictation that is running", async () => {
+  const w = await open({ preferences: { welcomed: true, check: "always", tidy: false } });
+  await w.press();
+  await w.speak();
+  w.app.setPreferences({ check: "never", tidy: true });
+  await w.release();
+  assert.equal(w.native.count("transcribe"), 1);
+  assert.equal(w.native.count("tidy"), 0);
+});
+
+test("when the live words fail, the whole recording is used instead", async () => {
+  const w = await open();
+  w.native.recorded = "The whole recording.";
+  await w.press();
+  await w.speak();
+  await w.hears("The who");
+  const [receive] = w.native.streams.values();
+  receive({ streamId: [...w.native.streams.keys()][0], kind: "error", code: "live_disconnected" });
+  await w.release();
+  assert.deepEqual(w.native.pasted, ["The whole recording."]);
+});
+
+test("a connection that goes quiet is given up after a moment", async () => {
+  const w = await open();
+  w.native.reply("live.finish", () => {});
+  await w.talk();
+  assert.equal(w.overlay.phase, "working");
+  await w.clock.advance(1100);
+  assert.equal(w.overlay.text, "Still working…");
+  await w.clock.advance(1300);
+  assert.equal(w.native.count("transcribe"), 0);
+  await w.clock.advance(200);
+  assert.deepEqual(w.native.pasted, ["Let's meet at ten."]);
+});
+
+test("'Never' keeps a recording rather than sending it unasked", async () => {
+  const w = await open({ preferences: { welcomed: true, check: "never" } });
+  w.native.fail("live.finish", "live_disconnected");
+  await w.talk();
+  assert.equal(w.native.count("transcribe"), 0);
+  assert.equal(w.app.dictations.kept.length, 1);
+  assert.equal(w.overlay.text, "YapYap can't reach OpenAI.");
+  await w.app.dictations.retry();
+  assert.equal(w.native.count("transcribe"), 1);
+  assert.equal(w.app.dictations.kept.length, 0);
+
+  // Sound that wasn't understood isn't sent either.
+  const unclear = await open({ preferences: { welcomed: true, check: "never" } });
+  await unclear.talk("");
+  assert.equal(unclear.native.count("transcribe"), 0);
+  assert.equal(unclear.overlay.text, "Didn't catch that. Try again.");
+});
+
+test("a kept recording is finished later, and the shortcut pastes its words", async () => {
+  const w = await open({ preferences: { welcomed: true, check: "always" } });
+  w.native.fail("transcribe", "transcription_network_failed");
+  await w.talk();
+  assert.deepEqual(w.app.dictations.kept.map((kept) => kept.code), ["transcription_network_failed"]);
+  assert.deepEqual(w.native.pasted, []);
+  assert.equal(w.native.unfinished.at(-1), true, "quitting now would lose it");
+
+  w.native.reply("transcribe", "Better late than never.");
+  await w.app.dictations.retry();
+  await settle();
+  assert.equal(w.app.dictations.kept.length, 0);
+  assert.equal(w.overlay.text, "Your words are ready.");
+  assert.deepEqual(w.native.pasted, [], "they wait for a place");
+  await w.tap();
+  assert.deepEqual(w.native.pasted, ["Better late than never."]);
+  assert.equal(w.overlay.phase, "done");
+  assert.equal(w.native.unfinished.at(-1), false);
+});
+
+test("a failure leaves the shortcut working and Esc to other apps", async () => {
+  const w = await open({ preferences: { welcomed: true, check: "always" } });
+  w.native.fail("transcribe", "transcription_timeout");
+  await w.talk();
+  assert.deepEqual([...w.native.shortcuts.keys()], [main]);
+  w.native.reply("transcribe", "Next one.");
+  await w.talk();
+  assert.deepEqual(w.native.pasted, ["Next one."]);
+  assert.equal(w.app.dictations.kept.length, 1, "the first recording is still there");
+  assert.deepEqual([...w.native.shortcuts.keys()], [main]);
+});
+
+test("Esc stops a recording and forgets it", async () => {
+  const w = await open();
+  await w.press();
+  assert.deepEqual([...w.native.shortcuts.keys()], [main, "Escape", "Ctrl+Alt+Escape"]);
+  await w.speak();
+  await w.press("Ctrl+Alt+Escape");
+  await w.release();
+  assert.equal(w.overlay.phase, "hidden");
+  assert.equal(w.native.microphone, null);
+  assert.deepEqual(w.native.pasted, []);
+  assert.deepEqual(w.app.dictations.entries, []);
+  assert.deepEqual(w.app.dictations.kept, []);
+  assert.equal(w.native.count("transcribe"), 0);
+  assert.deepEqual([...w.native.shortcuts.keys()], [main]);
+  assert.equal(w.native.unfinished.at(-1), false);
+});
+
+test("Esc still works for a moment while the words are on their way", async () => {
+  const w = await open({ preferences: { welcomed: true, check: "always" } });
+  const slow = w.native.hold("transcribe");
+  await w.talk();
+  assert.ok(w.native.shortcuts.has("Escape"));
+  await w.press("Escape");
+  slow.answer("Too late.");
+  await settle();
+  assert.deepEqual(w.native.pasted, []);
+  assert.deepEqual(w.app.dictations.entries, []);
+
+  const slower = w.native.hold("transcribe");
+  await w.talk();
+  await w.clock.advance(ESCAPE_MS + 5);
+  assert.ok(!w.native.shortcuts.has("Escape"), "it belongs to other apps again");
+  slower.answer("In time.");
+  await settle();
+  assert.deepEqual(w.native.pasted, ["In time."]);
+});
+
+test("when another app has Esc, holding the shortcut's keys with it still cancels", async () => {
+  const w = await open();
+  w.native.shortcuts.set("Escape", () => {});
+  await w.press();
+  assert.ok(w.native.shortcuts.has("Ctrl+Alt+Escape"));
+  await w.press("Ctrl+Alt+Escape");
+  assert.equal(w.app.dictations.recording, null);
+  assert.deepEqual([...w.native.shortcuts.keys()], [main, "Escape"]);
+});
+
+test("the next dictation can start while the last one is finishing, and words keep their order", async () => {
+  const w = await open();
+  const waiting = [];
+  w.native.reply("live.finish", (id) => void waiting.push(id));
+  await w.talk();
+  await w.talk();
+  assert.equal(w.app.dictations.active.length, 2);
+  w.native.finishWords(waiting[1], "Second.");
+  await settle();
+  assert.deepEqual(w.native.pasted, []);
+  w.native.finishWords(waiting[0], "First.");
+  await settle();
+  assert.deepEqual(w.native.pasted, ["First.", "Second."]);
+  assert.deepEqual(w.app.dictations.entries.map((entry) => entry.text).sort(), ["First.", "Second."]);
+});
+
+test("words don't wait forever for earlier ones", async () => {
+  const w = await open({ preferences: { welcomed: true, check: "never" } });
+  const waiting = [];
+  w.native.reply("live.finish", (id) => void waiting.push(id));
+  await w.talk();
+  await w.talk();
+  w.native.finishWords(waiting[1], "Second.");
+  await w.clock.advance(4100);
+  assert.deepEqual(w.native.pasted, ["Second."]);
+});
+
+test("pressing again when letting go was missed starts a new dictation", async () => {
+  const w = await open();
+  await w.press();
+  await w.speak();
+  await w.press();
+  await w.speak();
+  await w.release();
+  assert.equal(w.native.pasted.length, 2);
+  assert.equal(w.app.dictations.active.length, 0);
+});
+
+test("a short tap explains how it works and records nothing", async () => {
+  const w = await open();
+  await w.tap();
+  assert.equal(w.overlay.text, "Keep holding while you talk.");
+  assert.equal(w.native.microphone, null);
+  assert.deepEqual(w.app.dictations.kept, []);
+  assert.equal(w.native.count("transcribe"), 0);
+});
+
+test("in Tap mode one press starts and the next one stops", async () => {
+  const w = await open({ preferences: { welcomed: true, talk: "tap" } });
+  await w.press();
+  await w.release();
+  await w.speak(2);
+  assert.equal(w.overlay.phase, "listening");
+  await w.press();
+  await w.release();
+  assert.deepEqual(w.native.pasted, ["Let's meet at ten."]);
+  assert.equal(w.app.dictations.active.length, 0);
+});
+
+test("in Tap mode, pressing to stop just after it stopped by itself doesn't start again", async () => {
+  const w = await open({ preferences: { welcomed: true, talk: "tap" } });
+  await w.press();
+  await w.speak();
+  w.native.microphone.receive({ type: "ended" });
+  await settle();
+  await w.press();
+  assert.equal(w.app.dictations.recording, null);
+  await w.clock.advance(1600);
+  await w.press();
+  assert.notEqual(w.app.dictations.recording, null);
+});
+
+test("switching between Hold and Tap finishes what is being recorded", async () => {
+  const w = await open();
+  await w.press();
+  await w.speak();
+  w.app.setPreferences({ talk: "tap" });
+  await settle();
+  assert.equal(w.app.dictations.recording, null);
+  assert.deepEqual(w.native.pasted, ["Let's meet at ten."]);
+});
+
+test("silence sends nothing more and says so briefly", async () => {
+  const w = await open();
+  await w.talk("", { level: room });
+  assert.equal(w.overlay.text, "Didn't catch that. Try again.");
+  assert.equal(w.native.count("transcribe"), 0);
+  assert.deepEqual(w.app.dictations.kept, []);
+  await w.clock.advance(1600);
+  assert.equal(w.overlay.phase, "hidden");
+
+  await w.talk("", { level: 0 });
+  assert.equal(w.overlay.text, "Your microphone is silent.");
+});
+
+test("sound without words gets a second look, and longer recordings are kept", async () => {
+  const w = await open();
+  w.native.recorded = "";
+  await w.talk("");
+  assert.equal(w.native.count("transcribe"), 1);
+  assert.deepEqual(w.app.dictations.kept, []);
+  await w.talk("", { seconds: 6 });
+  assert.deepEqual(w.app.dictations.kept.map((kept) => kept.code), ["transcription_empty"]);
+});
+
+test("with nowhere to paste, the words wait and the shortcut pastes them", async () => {
+  const w = await open();
+  w.native.reply("paste", refused("insertion_nowhere_to_paste"));
+  await w.talk();
+  const [entry] = w.app.dictations.entries;
+  assert.equal(entry.placed, false);
+  assert.equal(w.overlay.text, "Nowhere to paste that.");
+  assert.equal(w.overlay.hint, "Click a text box, then press");
+  assert.equal(w.overlay.keys.length, 3);
+  assert.equal(w.native.unfinished.at(-1), true);
+
+  w.native.reply("paste", (_id, text) => {
+    w.native.pasted.push(text);
+    return { pasteAttempted: true, pasteSent: true, message: "insertion_pasted" };
+  });
+  await w.press();
+  assert.equal(w.overlay.text, "Nowhere to paste that.", "it stays while a tap may still become talking");
+  await w.clock.advance(100);
+  await w.release();
+  assert.deepEqual(w.native.pasted, ["Let's meet at ten."]);
+  const places = w.native.calls.filter((call) => call.name === "rememberPlace");
+  assert.deepEqual(places.at(-1).args, [entry.id, true], "the user insists on this place");
+  assert.equal(entry.placed, true);
+  assert.equal(w.overlay.phase, "done");
+});
+
+test("holding the shortcut instead starts a new dictation and leaves the old words in the list", async () => {
+  const w = await open();
+  w.native.reply("paste", refused("insertion_nowhere_to_paste"));
+  await w.talk("Older words.");
+  await w.press();
+  await w.speak();
+  assert.equal(w.overlay.phase, "listening");
+  await w.release();
+  assert.deepEqual(w.app.dictations.entries.map((entry) => entry.placed), [false, false]);
+});
+
+test("keys held a little long, without talking, still paste the waiting words", async () => {
+  const w = await open();
+  w.native.reply("paste", refused("insertion_nowhere_to_paste"));
+  await w.talk("Waiting words.");
+  w.native.reply("paste", (_id, text) => {
+    w.native.pasted.push(text);
+    return { pasteAttempted: true, pasteSent: true, message: "insertion_pasted" };
+  });
+  await w.talk("", { level: room });
+  assert.deepEqual(w.native.pasted, ["Waiting words."]);
+});
+
+test("copying words that weren't pasted settles them", async () => {
+  const w = await open();
+  w.native.reply("paste", refused("insertion_caret_moved"));
+  await w.talk();
+  const [entry] = w.app.dictations.entries;
+  assert.equal(await w.app.copy(entry.text, entry), true);
+  assert.deepEqual(w.native.copied, ["Let's meet at ten."]);
+  assert.equal(entry.copied, true);
+  assert.equal(w.native.unfinished.at(-1), false);
+});
+
+test("a text box clicked while talking is as good as one from the start", async () => {
+  const w = await open();
+  let looks = 0;
+  w.native.reply("rememberPlace", () => {
+    if (++looks === 1) throw "insertion_nowhere_to_paste";
+  });
+  await w.talk();
+  assert.equal(looks, 2);
+  assert.deepEqual(w.native.pasted, ["Let's meet at ten."]);
+});
+
+test("in YapYap's own window the words are typed at the cursor", async () => {
+  const w = await open();
+  w.native.fail("rememberPlace", "insertion_self_focused");
+  w.browser.front = w.browser.box = true;
+  await w.talk();
+  assert.deepEqual(w.browser.typed, ["Let's meet at ten."]);
+  assert.deepEqual(w.native.pasted, []);
+  assert.equal(w.overlay.phase, "done");
+  assert.equal(w.app.dictations.entries[0].placed, true);
+});
+
+test("a paste nobody can be sure of is not repeated by itself", async () => {
+  const w = await open();
+  w.native.hold("paste");
+  await w.talk();
+  await w.clock.advance(15_100);
+  assert.equal(w.overlay.text, "YapYap can't tell if that pasted.");
+  assert.equal(w.native.count("paste"), 1);
+  await w.clock.advance(30_000);
+  assert.equal(w.native.count("paste"), 1);
+});
+
+test("a clipboard that couldn't be put back is mentioned, but the words are in place", async () => {
+  const w = await open();
+  w.native.reply("paste", { pasteAttempted: true, pasteSent: true, message: "insertion_pasted_clipboard_lost" });
+  await w.talk();
+  assert.equal(w.overlay.text, "Pasted.");
+  assert.equal(w.app.dictations.entries[0].placed, true);
+});
+
+test("Esc while the words are being placed leaves them in the list", async () => {
+  const w = await open();
+  const waiting = [];
+  w.native.reply("live.finish", (id) => void waiting.push(id));
+  await w.talk();
+  await w.talk();
+  w.native.finishWords(waiting[1], "Second.");
+  await settle();
+  await w.press("Escape");
+  w.native.finishWords(waiting[0], "First.");
+  await settle();
+  await w.clock.advance(4100);
+  assert.deepEqual(w.native.pasted, ["First."]);
+  assert.deepEqual(
+    w.app.dictations.entries.map(({ text, placed }) => [text, placed]).sort(),
+    [["First.", true], ["Second.", false]],
+  );
+});
+
+test("a microphone that disconnects still gets its words pasted", async () => {
+  const w = await open();
+  await w.press();
+  await w.speak();
+  w.native.microphone.receive({ type: "ended" });
+  await settle();
+  await w.release();
+  assert.deepEqual(w.native.pasted, ["Let's meet at ten."]);
+  assert.equal(w.overlay.text, "Your microphone disconnected.");
+  assert.equal(w.app.dictations.active.length, 0);
+});
+
+test("the longest recording is finished and pasted, not thrown away", async () => {
+  const w = await open();
+  await w.press();
+  await w.speak(130);
+  w.native.microphone.receive({ type: "ended", reason: "limit" });
+  await settle();
+  assert.deepEqual(w.native.pasted, ["Let's meet at ten."]);
+  assert.equal(w.overlay.text, "Stopped after 2 minutes.");
+});
+
+test("a microphone that doesn't start says why and leaves nothing behind", async () => {
+  const w = await open();
+  w.native.fail("capture.start", "microphone_denied");
+  await w.press();
+  assert.equal(w.overlay.text, "YapYap can't hear you.");
+  await w.release();
+  assert.equal(w.app.dictations.active.length, 0);
+  assert.deepEqual(w.app.dictations.kept, []);
+  assert.equal(w.native.count("live.cancel"), 1);
+  assert.deepEqual([...w.native.shortcuts.keys()], [main]);
+});
+
+test("what can't be used stops a dictation before the microphone opens", async () => {
+  for (const [options, text] of [
+    [{ key: "missing" }, "Add your OpenAI key first."],
+    [{ key: "locked" }, "Your saved key is locked."],
+    [{ system: { microphone: "blocked" } }, "YapYap can't hear you."],
+  ]) {
+    const w = await open(options);
+    await w.press();
+    assert.equal(w.overlay.text, text);
+    assert.equal(w.native.count("capture.start"), 0);
+    await w.release();
+    assert.equal(w.overlay.text, text, "letting go doesn't replace the reason");
+  }
+});
+
+test("a permission that was just given works with the same press", async () => {
+  const w = await open({ system: { microphone: "blocked" } });
+  w.native.system.microphone = "ready";
+  await w.press();
+  assert.equal(w.overlay.phase, "listening");
+});
+
+test("a rejected key keeps the recording, and a new key finishes it", async () => {
+  const w = await open();
+  w.native.fail("live.finish", "live_unauthorized");
+  await w.talk();
+  assert.equal(w.native.count("transcribe"), 0, "the same key would be rejected again");
+  assert.equal(w.app.key, "rejected");
+  assert.equal(w.app.dictations.kept.length, 1);
+  assert.equal(await w.app.saveKey("sk-disposable-new-key"), null);
+  await settle();
+  assert.equal(w.app.key, "working");
+  assert.equal(w.app.dictations.kept.length, 0);
+  assert.equal(w.overlay.text, "Your words are ready.");
+});
+
+test("when one kept recording can't be finished, the others aren't tried in vain", async () => {
+  const w = await open({ preferences: { welcomed: true, check: "always" } });
+  w.native.fail("transcribe", "transcription_network_failed");
+  await w.talk();
+  await w.talk();
+  await w.talk();
+  const before = w.native.count("transcribe");
+  await w.app.dictations.retry();
+  assert.equal(w.native.count("transcribe"), before + 1);
+  assert.equal(w.app.dictations.kept.length, 3);
+  assert.equal(w.app.dictations.retrying, false);
+});
+
+test("a recording discarded while it is tried again stays gone", async () => {
+  const w = await open({ preferences: { welcomed: true, check: "always" } });
+  w.native.fail("transcribe", "transcription_timeout");
+  await w.talk();
+  const slow = w.native.hold("transcribe");
+  const retrying = w.app.dictations.retry();
+  await settle();
+  w.app.dictations.discard(w.app.dictations.kept[0].dictation);
+  slow.answer("Unwanted.");
+  await retrying;
+  assert.deepEqual(w.app.dictations.entries, []);
+  assert.deepEqual(w.app.dictations.kept, []);
+  assert.equal(w.native.unfinished.at(-1), false);
+  assert.equal(w.app.events[0].text, "Recording discarded");
+});
+
+test("after a while the window offers to stop waiting, which keeps the recording", async () => {
+  const w = await open({ preferences: { welcomed: true, check: "always" } });
+  w.native.hold("transcribe");
+  await w.talk();
+  await w.clock.advance(STALLED_MS - 100);
+  assert.equal(w.app.dictations.stalled, false);
+  await w.clock.advance(200);
+  assert.equal(w.app.dictations.stalled, true);
+  w.app.dictations.stopWaiting();
+  await settle();
+  assert.deepEqual(w.app.dictations.kept.map((kept) => kept.code), ["stopped"]);
+  assert.equal(w.app.dictations.stalled, false);
+});
+
+test("tidying that fails, hangs or returns something odd never costs the words", async () => {
+  const said = "um let's meet at ten";
+  for (const answer of [
+    () => { throw "cleanup_timeout"; },
+    () => "",
+    () => 42,
+    () => "rm -rf\u001b[2J",
+    () => new Promise(() => {}),
+  ]) {
+    const w = await open();
+    w.native.reply("tidy", answer);
+    await w.talk(said);
+    await w.clock.advance(10_100);
+    assert.deepEqual(w.native.pasted, [said]);
+    assert.equal(w.app.dictations.entries[0].original, null);
+  }
+  const w = await open();
+  w.native.reply("tidy", "Let's meet at ten.");
+  await w.talk(said);
+  assert.equal(w.app.dictations.entries[0].original, said, "what was said can be looked up");
+});
+
+test("tidying matches the app in front, and learned words are applied first", async () => {
+  const w = await open();
+  w.native.reply("appProfile", "chat");
+  w.native.reply("personalize", (text) => text.replace("tari", "Tauri"));
+  await w.talk("um open tari");
+  const [call] = w.native.calls.filter((item) => item.name === "tidy");
+  assert.deepEqual(call.args, ["um open Tauri", "chat"]);
+});
+
+test("a busy connection to OpenAI is tried again for a while", async () => {
+  const w = await open({ preferences: { welcomed: true, check: "always" } });
+  let tries = 0;
+  w.native.reply("transcribe", () => {
+    if (++tries < 3) throw "transcription_busy";
+    return "Third time lucky.";
+  });
+  await w.talk();
+  await w.clock.advance(1500);
+  assert.deepEqual(w.native.pasted, ["Third time lucky."]);
+});
+
+test("words nobody pasted or copied hold up quitting only for a while", async (t) => {
+  const w = await open();
+  w.native.reply("paste", refused("insertion_nowhere_to_paste"));
+  await w.talk();
+  assert.equal(w.native.unfinished.at(-1), true);
+  t.mock.method(Date, "now", () => w.app.dictations.entries[0].at + 11 * 60_000);
+  await w.clock.advance(31_000);
+  assert.equal(w.native.unfinished.at(-1), false);
+});
+
+test("only the ten latest dictations are remembered", async () => {
+  const w = await open();
+  for (let i = 1; i <= 12; i++) await w.talk(`Number ${i}.`);
+  assert.equal(w.app.dictations.entries.length, 10);
+});
+
+test("the list of what happened never contains what was said", async () => {
+  const w = await open();
+  const secret = "Marzipan heliotrope.";
+  await w.talk(secret);
+  w.native.reply("paste", refused("insertion_nowhere_to_paste"));
+  await w.talk(secret);
+  w.native.fail("live.finish", "live_disconnected");
+  w.native.fail("transcribe", "transcription_timeout");
+  await w.talk(secret);
+  await w.app.saveKey("sk-disposable-marker");
+  const log = JSON.stringify(w.app.events);
+  assert.ok(w.app.events.length > 8);
+  for (const word of ["arzipan", "eliotrope", "disposable"])
+    assert.equal(log.includes(word), false);
+});

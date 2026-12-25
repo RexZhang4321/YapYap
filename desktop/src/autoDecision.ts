@@ -1,5 +1,4 @@
-// On-device decisions about optional processing passes. No network, no text
-// leaves this module: callers record only the outcome, reason and duration.
+// Decides on this computer whether tidying is worth a request.
 
 export type CleanupReason =
   | "fillers"
@@ -56,8 +55,9 @@ function longestUnpunctuatedRun(text: string): number {
 /**
  * Decide whether the cleanup pass is worth a request. Cleanup fixes
  * punctuation, capitalization and spacing, and may delete fillers, stutters
- * and words the speaker retracted, so it runs only when one of those shows. Transcription models usually return punctuated
- * text, so most dictations skip a round trip.
+ * and words the speaker retracted, so it runs only when one of those shows.
+ * Transcription models usually return punctuated text, so most dictations
+ * skip a round trip.
  */
 export function decideCleanup(transcript: string): CleanupDecision {
   const text = transcript.trim();
@@ -75,16 +75,3 @@ export function decideCleanup(transcript: string): CleanupDecision {
   if (BAD_SPACING.test(text)) return { run: true, reason: "spacing" };
   return { run: false, reason: "already_clean" };
 }
-
-export type TranscriptSource = "live" | "full_audio" | "full_audio_fallback";
-
-export const cleanupReasonText: Record<CleanupReason, string> = {
-  fillers: "spoken fillers found",
-  self_correction: "you corrected yourself",
-  stutter: "repeated or restarted words",
-  punctuation: "punctuation missing",
-  capitalization: "capitalization off",
-  spacing: "spacing off",
-  already_clean: "already clean",
-  too_short: "too short to need it",
-};

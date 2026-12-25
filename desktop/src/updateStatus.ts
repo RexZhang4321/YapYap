@@ -6,6 +6,11 @@ export type UpdateStatus =
   | { state: "waiting"; version: string }
   | { state: "installing"; version: string };
 
+/** The answer to "Check again". Mirrors updater::Checked. */
+export type Checked =
+  | { state: "latest" | "failed" | "busy" }
+  | { state: "ready"; version: string };
+
 export interface UpdateBarView {
   text: string;
   /** Label of the restart button, or null when there is no action. */

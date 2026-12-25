@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { resolve, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
-import { createRecoveryFixtureServer } from "./recovery-rendered-fixture.mjs";
+import { createFixtureServer } from "./ui-fixture.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 test("browser fixtures cannot invalidate modules served to the native overlay", async () => {
@@ -23,7 +23,7 @@ test("browser fixtures cannot invalidate modules served to the native overlay", 
     return `http://127.0.0.1:${server.httpServer.address().port}${path}`;
   }
   async function eventModule(server) {
-    const response = await fetch(url(server, "/src/overlay.tsx"));
+    const response = await fetch(url(server, "/src/overlay.ts"));
     assert.equal(response.status, 200);
     const source = await response.text();
     const path = source.match(
@@ -39,7 +39,7 @@ test("browser fixtures cannot invalidate modules served to the native overlay", 
     assert.equal(originalResponse.status, 200);
     const originalSource = await originalResponse.text();
 
-    fixture = await createRecoveryFixtureServer(0);
+    fixture = await createFixtureServer(0, "windows");
     assert.notEqual(
       fixture.config.cacheDir,
       resolve(root, "node_modules/.vite"),

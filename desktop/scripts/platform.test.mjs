@@ -23,44 +23,36 @@ test("build target selection honors Tauri's target, rejects conflicts and suppor
   assert.throws(() => platformAlias("typo"), /Unknown/);
 });
 
-test("selected modules preserve platform labels, supported features and canonical shortcut inputs", () => {
-  assert.equal(windows.supportsCredentialStorage, true);
-  assert.equal(windows.platformNotice, null);
-  assert.match(windows.credentialHint, /Windows Credential Manager/);
-  assert.equal(windows.pasteShortcut, "Ctrl+V");
-  assert.equal(macos.supportsCredentialStorage, true);
-  assert.match(macos.credentialHint, /macOS Keychain/);
-  assert.equal(macos.platformNotice, null);
-  assert.equal(macos.pasteShortcut, "Command+V");
-  assert.equal(windows.insertionTestText, "YapYap dictation insertion probe");
-  assert.match(macos.insertionTestText, /你好 😀.*\nsecond line/);
-  const canonical = "Ctrl+Alt+Super+F8";
-  assert.equal(macos.formatShortcut(canonical), "Control+Option+Command+F8");
-  assert.equal(windows.formatShortcut(canonical), "Ctrl+Alt+Windows+F8");
-  assert.equal(unsupported.supportsCredentialStorage, false);
-  // Windows and macOS both record natively. The unsupported build has no backend.
-  assert.equal(macos.nativeMicrophoneCapture, true);
-  assert.equal(windows.nativeMicrophoneCapture, true);
-  assert.equal(unsupported.nativeMicrophoneCapture, false);
-  for (const implementation of [windows, macos, unsupported]) {
-    for (const code of ["__proto__", "constructor", "private-fixture-marker"])
-      assert.equal(implementation.credentialErrorMessage(code), undefined);
-    assert.match(implementation.credentialErrorMessage("credential_platform_unsupported"), /unavailable/);
-  }
+test("each platform names keys and system apps the way its users know them", () => {
+  const shortcut = "Ctrl+Alt+Super+F8";
+  assert.deepEqual(windows.shortcutKeys(shortcut), ["Ctrl", "Alt", "Win", "F8"]);
+  assert.deepEqual(macos.shortcutKeys(shortcut), ["⌃", "⌥", "⌘", "F8"]);
+  assert.equal(windows.shortcutName(shortcut), "Ctrl+Alt+Win+F8");
+  assert.equal(macos.shortcutName(shortcut), "Control+Option+Command+F8");
+  assert.deepEqual(macos.shortcutKeys("Shift+Super+PageUp"), ["⇧", "⌘", "Page Up"]);
+  assert.deepEqual(windows.shortcutKeys("Ctrl+Up"), ["Ctrl", "↑"]);
+  assert.deepEqual(windows.shortcutKeys(""), []);
+  assert.match(windows.keyStore, /Windows Credential Manager/);
+  assert.match(macos.keyStore, /macOS Keychain/);
+  assert.equal(windows.asksToType, false);
+  assert.equal(macos.asksToType, true);
+  assert.equal(unsupported.supported, false);
+  // The Mac test also covers what is hard to paste: Chinese, emoji, a new line.
+  assert.match(macos.insertionTestText, /\n你好 😀/);
 });
 
 test("Node conditions select the same named modules for non-bundled tests", () => {
   for (const target of ["windows", "macos", "unsupported"]) {
     const result = spawnSync(process.execPath, [
       "--experimental-transform-types", `--conditions=yapyap-${target}`, "--input-type=module", "-e",
-      'import { platformName, pasteShortcut } from "#platform"; process.stdout.write(JSON.stringify({ platformName, pasteShortcut }));',
+      'import { platformName } from "#platform"; process.stdout.write(platformName);',
     ], { cwd: root, encoding: "utf8" });
     assert.equal(result.status, 0, result.stderr);
-    assert.equal(JSON.parse(result.stdout).platformName, target);
+    assert.equal(result.stdout, target);
   }
 });
 
-test("both entry points bundle only their selected platform, with no capability-query IPC", async () => {
+test("both windows are built for one platform only", async () => {
   for (const target of ["windows", "macos"]) {
     const result = await build({
       configFile: false, root, plugins: [react()],
@@ -72,13 +64,9 @@ test("both entry points bundle only their selected platform, with no capability-
     assert.ok(modules.some(id => id.endsWith(`platform.${target}.ts`)));
     assert.ok(!modules.some(id => /platform\.(windows|macos|unsupported)\.ts$/.test(id) && !id.endsWith(`platform.${target}.ts`)));
     const source = chunks.map(chunk => chunk.code).join("\n");
-    assert.equal(source.includes("platform_info"), false);
-    if (target === "windows") {
-      for (const marker of ["macOS System Settings", "Keychain"])
-        assert.equal(source.includes(marker), false, `${marker} must not ship in the Windows frontend`);
-    } else {
-      assert.equal(source.includes("Windows Credential Manager"), false);
-      assert.ok(source.includes("macOS Keychain"));
-    }
+    const own = target === "windows" ? "Windows Credential Manager" : "macOS Keychain";
+    const other = target === "windows" ? "macOS Keychain" : "Windows Credential Manager";
+    assert.ok(source.includes(own));
+    assert.equal(source.includes(other), false);
   }
 });

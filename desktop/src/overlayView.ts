@@ -1,0 +1,44 @@
+// Which one thing the overlay shows right now.
+import { type Dictations, STILL_WORKING_MS, TAP_MS } from "./dictations.ts";
+import { nothingShown, type OverlayContent } from "./overlayState.ts";
+
+export function overlayView(
+  dictations: Dictations,
+  showWords: boolean,
+  shortcut: string[],
+): OverlayContent {
+  const { recording, processing, notice, clock } = dictations;
+  const now = clock.now();
+  // A press that may turn out to be the tap that pastes leaves the notice up.
+  const undecided =
+    notice?.again !== undefined &&
+    recording !== null &&
+    now - recording.pressedAt < TAP_MS;
+  if (recording && !undecided)
+    return {
+      ...nothingShown,
+      phase: "listening",
+      text: showWords ? recording.heard : "",
+    };
+  if (!recording && (processing || dictations.pastingAgain)) {
+    const slow =
+      processing !== null && dictations.waited(processing) >= STILL_WORKING_MS;
+    const words = showWords && processing ? processing.heard : "";
+    return {
+      ...nothingShown,
+      phase: "working",
+      text: slow ? "Still working…" : words,
+    };
+  }
+  if (notice)
+    return {
+      phase: "notice",
+      text: notice.text,
+      hint: notice.hint ?? "",
+      keys: notice.keys ? shortcut : [],
+      tone: notice.tone,
+      learned: notice.learned ?? null,
+    };
+  if (now < dictations.doneUntil) return { ...nothingShown, phase: "done" };
+  return nothingShown;
+}

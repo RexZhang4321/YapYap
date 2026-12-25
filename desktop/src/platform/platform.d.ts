@@ -1,30 +1,20 @@
 // Every selected module implements these ordinary named exports.
 export declare const platformName: "windows" | "macos" | "unsupported";
-export declare const supportsCredentialStorage: boolean;
-/** Record with the native microphone API instead of the WebView. */
-export declare const nativeMicrophoneCapture: boolean;
-export declare const platformNotice: Readonly<{
-  title: string;
-  text: string;
-}> | null;
-export declare const credentialHint: string;
-export declare const pasteShortcut: string;
-export declare const shortcutUseHint: string;
-export declare const shortcutCaptureHint: string;
-export declare const microphoneAccessHelp: string;
-export declare const microphoneSettingsHelp: string;
-export declare const microphoneDenied: string;
-export declare const noMicrophone: string;
-export declare const preferencesSaveFailed: string;
-export declare const openApp: string;
-export declare const backgroundHint: string;
-export declare function credentialErrorMessage(
-  code: string,
-): string | undefined;
-export declare function insertionErrorMessage(
-  code: string,
-): string | undefined;
-export declare function formatShortcut(shortcut: string): string;
-export declare function cancelShortcuts(shortcut: string | null): string[];
-
+/** Recording, key storage and pasting exist in this build. */
+export declare const supported: boolean;
+/** Pasting into other apps needs the user's permission first. */
+export declare const asksToType: boolean;
+/** Where the operating system keeps the key. */
+export declare const keyStore: string;
+/** The app where the user changes a permission. */
+export declare const systemSettings: string;
+/** For keyboards where F8 and friends control music. */
+export declare const functionKeyHint: string | null;
+/** What a shortcut needs, when the pressed keys can't be one. */
+export declare const shortcutRule: string;
+/** Pasted by the test in Troubleshooting. */
 export declare const insertionTestText: string;
+/** A stored shortcut as it is printed on the keys. */
+export declare function shortcutKeys(shortcut: string): string[];
+/** The same, to be read out or copied. */
+export declare function shortcutName(shortcut: string): string;

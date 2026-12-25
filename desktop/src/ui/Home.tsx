@@ -1,134 +1,136 @@
-import { View } from "./View";
-import appIcon from "../assets/app-icon.png";
-import { backgroundHint } from "#platform";
-export function AppHeader() {
-  return (
-    <header className="app-header">
-      <div className="wordmark">
-        <img className="app-mark" src={appIcon} alt="" aria-hidden="true" />
-        <h1>{"YapYap"}</h1>
-      </div>
-      <View
-        as="button"
-        id="open-settings"
-        type="button"
-        className="quiet-button"
-      />
-    </header>
-  );
-}
+import { useState } from "react";
+import * as platform from "#platform";
+import { type HomeAction, homeView } from "../homeView.ts";
+import { Clip } from "./Clip.tsx";
+import { ConfirmButton } from "./controls.tsx";
+import { Footer } from "./Footer.tsx";
+import { KeyForm } from "./KeyForm.tsx";
+import { PressableKeys } from "./Keys.tsx";
+import { Said } from "./Said.tsx";
+import { useApp } from "./useApp.ts";
+import { VoiceLine } from "./VoiceLine.tsx";
 
-export function Readiness() {
-  return (
-    <View
-      as="section"
-      id="home-panel"
-      className="readiness"
-      aria-labelledby="dictation-status"
-    >
-      <div className="readiness-heading">
-        <span className="readiness-dot" aria-hidden="true" />
-        <View as="h2" id="dictation-status" role="status" />
-      </div>
-      <View as="p" id="dictation-detail" className="hint" role="status" />
-      <View
-        as="div"
-        id="dictation-alert"
-        className="dictation-alert"
-        role="alert"
-      >
-        <View as="p" id="dictation-alert-text" />
-      </View>
-      <p className="shortcut-intro">{"Hold your shortcut in any text field"}</p>
-      <View as="kbd" id="shortcut-display" className="shortcut-display" />
-      <p className="dictation-instruction">
-        {"Speak, then release to insert your words."}
-      </p>
-      <div className="cancel-row">
-        <View as="p" id="cancel-hint" className="hint" />
-        <View
-          as="button"
-          id="cancel-dictation"
-          type="button"
-          className="danger-button"
-        />
-      </div>
-    </View>
-  );
-}
+export function Home() {
+  const app = useApp();
+  const { dictations } = app;
+  const view = homeView(app);
+  const [replacing, setReplacing] = useState(false);
+  // Without any key there is nothing else to do, so the box is already open.
+  const entering =
+    view.actions.includes("key") &&
+    (replacing || (app.key === "missing" && view.kind === "key"));
 
-export function SetupCallout() {
-  return (
-    <View
-      as="section"
-      id="setup-callout"
-      className="setup-callout"
-      aria-label="Setup"
-    >
-      <div>
-        <h2>{"One-time setup"}</h2>
-        <View as="p" id="setup-message" />
-      </div>
-      <View
-        as="button"
-        id="open-setup"
-        type="button"
-        className="primary-button"
-      />
-    </View>
-  );
-}
+  const labels: Record<HomeAction, string> = {
+    key: app.key === "missing" ? "Add your key" : "Replace key",
+    "check-key": app.checkingKey ? "Checking…" : "Check again",
+    unlock: "Unlock",
+    billing: "Check your credit",
+    again: "Try again",
+    none: "",
+    microphone:
+      app.system?.microphone === "ask"
+        ? "Allow the microphone"
+        : `Open ${platform.systemSettings}`,
+    typing: `Open ${platform.systemSettings}`,
+    shortcut: "Change shortcut",
+  };
+  const act: Record<HomeAction, () => void> = {
+    key: () => setReplacing(true),
+    "check-key": () => void app.lookForKeyAgain(),
+    unlock: () => void app.unlockKey(),
+    billing: () => app.openPage("openai-billing"),
+    again: () => void dictations.retry(),
+    none: () => {},
+    microphone: () => void app.allow("microphone"),
+    typing: () => void app.allow("typing"),
+    shortcut: () => app.go("general"),
+  };
+  const discardAll = () => {
+    for (const { dictation } of dictations.kept) dictations.discard(dictation);
+  };
+  const mode = dictations.recording
+    ? "listen"
+    : dictations.processing
+      ? "work"
+      : "rest";
 
-export function ProcessingOptions() {
   return (
-    <section
-      className="session-panel"
-      aria-labelledby="processing-options-heading"
-    >
-      <h2 id="processing-options-heading">{"Processing phases"}</h2>
-      <label className="check-row">
-        <View as="input" id="full-audio-enabled" type="checkbox" />
-        <span>
-          {"Full audio transcription"}
-          <span className="hint">
-            {
-              "Transcribe the complete recording for accuracy. Turn off to use the completed live words."
-            }
-          </span>
-        </span>
-      </label>
-      <label className="check-row">
-        <View as="input" id="main-cleanup-enabled" type="checkbox" />
-        <span>
-          {"gpt-6-luna cleanup"}
-          <span className="hint">
-            {
-              "Make your words read cleanly: fix punctuation and grammar, drop fillers and stutters, and keep only what you meant when you correct yourself. Turn off to insert the transcript as received."
-            }
-          </span>
-        </span>
-      </label>
-      <label className="check-row">
-        <View as="input" id="auto-decide-enabled" type="checkbox" />
-        <span>
-          {"Decide automatically"}
-          <span className="hint">
-            {
-              "Skip cleanup when the words already look tidy, and use completed live words instead of re-uploading the audio. Decided on this device."
-            }
-          </span>
-        </span>
-      </label>
-    </section>
-  );
-}
+    <>
+      <main className="page home">
+        <div role="status">
+          <h1>
+            {view.say ?? (
+              <>
+                {app.preferences.talk === "tap" ? "Press" : "Hold"}{" "}
+                <PressableKeys /> and talk.
+              </>
+            )}
+          </h1>
+          <p className="sub">{view.sub}</p>
+        </div>
 
-export function AppFooter() {
-  return (
-    <footer className="app-footer">
-      <span className="privacy-indicator" aria-hidden="true" />
-      <p>{"Your key. Direct to OpenAI."}</p>
-      <p>{backgroundHint}</p>
-    </footer>
+        {view.kind === "ready" && (
+          <VoiceLine mode={mode} count={58} height={44} className="line" />
+        )}
+
+        {entering ? (
+          <KeyForm
+            focus={replacing}
+            save={dictations.kept.length > 0 ? "Save and finish" : "Save"}
+            onSaved={() => setReplacing(false)}
+            onCancel={replacing ? () => setReplacing(false) : undefined}
+          />
+        ) : (
+          (view.actions.length > 0 || view.kind === "kept") && (
+            <div className="actions">
+              {view.actions.map((action, index) => (
+                <button
+                  key={action}
+                  type="button"
+                  className={index === 0 ? "button main" : "button"}
+                  onClick={act[action]}
+                >
+                  {labels[action]}
+                </button>
+              ))}
+              {view.kind === "kept" && (
+                <ConfirmButton
+                  label={
+                    dictations.kept.length === 1
+                      ? "Discard recording"
+                      : "Discard recordings"
+                  }
+                  question="Discard for good?"
+                  onConfirm={discardAll}
+                />
+              )}
+            </div>
+          )
+        )}
+
+        {dictations.stalled && (
+          <div className="actions">
+            <span className="hint">OpenAI is taking longer than usual.</span>
+            <button
+              type="button"
+              className="button"
+              onClick={() => dictations.stopWaiting()}
+            >
+              Stop waiting
+            </button>
+          </div>
+        )}
+
+        {dictations.kept.map((kept) => (
+          <Clip
+            key={kept.dictation.id}
+            kept={kept}
+            alone={dictations.kept.length === 1}
+          />
+        ))}
+        <Said />
+      </main>
+      <Footer microphone />
+    </>
   );
 }

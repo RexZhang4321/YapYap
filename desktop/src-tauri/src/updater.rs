@@ -8,7 +8,7 @@
 //! - **Silent install:** Windows runs the NSIS installer in quiet mode (no
 //!   wizard, per-user so no elevation); macOS replaces the app bundle.
 //! - **Never mid-dictation:** a restart waits until no dictation is recording
-//!   or finishing.
+//!   or finishing, and none is waiting for the user.
 //! - **No loops:** if a launch-time install didn't take (the same version is
 //!   offered again on the next launch), YapYap shows a "Restart to update" bar
 //!   instead of trying again by itself.
@@ -28,7 +28,7 @@ use tauri::{menu::MenuItem, AppHandle, Emitter, Manager, Runtime};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
-use crate::audio_capture;
+use crate::{audio_capture, system};
 
 pub const MENU_ID: &str = "check-updates";
 pub const CHECK_LABEL: &str = "Check for updates…";
@@ -364,6 +364,10 @@ fn restore_status<R: Runtime>(app: &AppHandle<R>) {
     set_status(app, current);
 }
 
+fn restart_would_lose_words() -> bool {
+    audio_capture::dictation_busy() || system::unfinished_work()
+}
+
 /// Restart into the downloaded update now, or as soon as dictation ends.
 pub fn request_restart<R: Runtime>(app: &AppHandle<R>) {
     let Some(state) = app.try_state::<UpdaterState<R>>() else {
@@ -379,14 +383,14 @@ pub fn request_restart<R: Runtime>(app: &AppHandle<R>) {
     }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        if audio_capture::dictation_busy() {
+        if restart_would_lose_words() {
             set_status(
                 &app,
                 UpdateStatus::Waiting {
                     version: version.clone(),
                 },
             );
-            while audio_capture::dictation_busy() {
+            while restart_would_lose_words() {
                 tokio::time::sleep(BUSY_POLL).await;
             }
         }

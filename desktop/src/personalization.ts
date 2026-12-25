@@ -27,43 +27,38 @@ export interface Learned {
 /** A learned replace rule is applied after this many sightings. */
 export const RULE_MIN_COUNT = 2;
 
-type Invoke = <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
-
 export const MAX_TERM_CHARS = 64;
-
-/** Applies learned fixes and vocabulary casing. Never fails the dictation. */
-export async function personalize(invoke: Invoke, text: string): Promise<string> {
-  try {
-    const result = await invoke<unknown>("personalize_transcript", { text });
-    return typeof result === "string" && result.trim() ? result : text;
-  } catch {
-    return text;
-  }
-}
 
 /** Splits user input into vocabulary entries: one per line or comma. */
 export function parseTerms(input: string): string[] {
   return input
     .split(/[\n,]/)
     .map((term) => term.trim().replace(/\s+/g, " "))
-    .filter((term) => term.length > 0 && [...term].length <= MAX_TERM_CHARS && !/[<>]/.test(term));
+    .filter((term) => term.length > 0);
 }
 
-export function addTerms(data: Personalization, input: string): Personalization {
-  const terms = [...data.terms];
-  for (const text of parseTerms(input)) {
-    const existing = terms.findIndex((term) => term.text.toLowerCase() === text.toLowerCase());
-    if (existing >= 0) terms[existing] = { ...terms[existing], text, learned: false };
-    else terms.push({ text, learned: false, uses: 0 });
-  }
-  return { ...data, terms };
+/** Why an entry can't be used, or null. Native code has the same limits. */
+export function termProblem(term: string): string | null {
+  if ([...term].length > MAX_TERM_CHARS)
+    return `Keep it under ${MAX_TERM_CHARS} characters. This is for names and short phrases.`;
+  if (/[<>]/.test(term)) return "Leave out < and >.";
+  return null;
 }
 
-export function learnedMessage(learned: readonly Learned[]): string {
-  const items = learned.map((item) =>
-    item.heard.toLowerCase() === item.meant.toLowerCase()
-      ? `“${item.meant}”`
-      : `“${item.heard}” → “${item.meant}”`,
-  );
-  return `Learned ${items.join(", ")} from your edit.`;
+/** Adds entries at the front, or updates how existing ones are written. */
+export function addTerms(
+  data: Personalization,
+  added: readonly string[],
+): Personalization {
+  const lower = new Set(added.map((term) => term.toLowerCase()));
+  const uses = (text: string) =>
+    data.terms.find((term) => term.text.toLowerCase() === text.toLowerCase())
+      ?.uses ?? 0;
+  return {
+    ...data,
+    terms: [
+      ...added.map((text) => ({ text, learned: false, uses: uses(text) })),
+      ...data.terms.filter((term) => !lower.has(term.text.toLowerCase())),
+    ],
+  };
 }

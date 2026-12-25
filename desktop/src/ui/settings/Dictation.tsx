@@ -1,0 +1,74 @@
+import { useState } from "react";
+import { Choice, Switch } from "../controls.tsx";
+import { useApp } from "../useApp.ts";
+
+export function DictationPanel() {
+  const app = useApp();
+  const { showWords, tidy, check } = app.preferences;
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <Switch
+        name="Show words while I talk"
+        on={showWords}
+        onChange={(on) => app.setPreferences({ showWords: on })}
+      />
+      <Switch
+        name="Tidy up what I say"
+        hint="Fixes punctuation and drops ums."
+        on={tidy}
+        onChange={(on) => app.setPreferences({ tidy: on })}
+      />
+      <Choice
+        name="Double-check the full recording"
+        value={check}
+        choices={[
+          {
+            value: "never",
+            label: "Never",
+            hint: "Fastest. Uses the live words as they are.",
+          },
+          {
+            value: "needed",
+            label: "When needed",
+            hint: "Only when the live words look incomplete.",
+          },
+          {
+            value: "always",
+            label: "Always",
+            hint: "Most accurate, and a little slower.",
+          },
+        ]}
+        onChange={(value) => app.setPreferences({ check: value })}
+      />
+      {app.vocabulary && (
+        <Switch
+          name="Match the app I'm in"
+          hint="Casual in chat, exact in code."
+          on={app.vocabulary.appContext}
+          onChange={(on) =>
+            void app.changeVocabulary((data) => ({ ...data, appContext: on }))
+          }
+        />
+      )}
+      <div className="sends">
+        <button
+          type="button"
+          className="link"
+          aria-expanded={open}
+          onClick={() => setOpen(!open)}
+        >
+          What YapYap sends to OpenAI
+        </button>
+        {open && (
+          <ul>
+            <li>Your voice, to turn it into words.</li>
+            <li>Those words, if you have them tidied up.</li>
+            <li>Your vocabulary and the kind of app you're in, as hints.</li>
+            <li>Never window titles or what's in the text box.</li>
+          </ul>
+        )}
+      </div>
+    </>
+  );
+}
