@@ -24,6 +24,8 @@
   --text: 15px;
   --small: 13px;
   --round: 8px;
+  /* The space a scrollbar always has, so nothing moves when it appears. */
+  --bar: 0px;
   color: var(--ink);
   background: var(--win);
   font:
@@ -101,7 +103,7 @@ textarea {
 .page {
   flex: 1;
   min-height: 0;
-  padding: 26px 34px 12px;
+  padding: 26px calc(34px - var(--bar)) 12px 34px;
   overflow-y: auto;
 }
 h1 {
@@ -436,14 +438,16 @@ h1 .combo.held kbd {
   margin-top: 8px;
 }
 .said {
-  margin: 10px -12px 0;
+  /* How far the background goes past the words, into the page's margin. */
+  --reach: 12px;
+  margin: 10px calc(-1 * var(--reach)) 0;
 }
 .kept ~ section .said {
   margin-top: 18px;
 }
 .said li {
   position: relative;
-  padding: 11px 92px 11px 12px;
+  padding: 11px 92px 11px var(--reach);
   border-radius: var(--round);
 }
 .said li:hover,
@@ -478,7 +482,7 @@ h1 .combo.held kbd {
 }
 .said .button {
   position: absolute;
-  right: 12px;
+  right: var(--reach);
   top: 11px;
   background: var(--win);
 }
@@ -641,7 +645,7 @@ nav button[aria-current="page"] {
 }
 .panel {
   min-height: 0;
-  padding: 0 30px 22px 28px;
+  padding: 0 calc(30px - var(--bar)) 22px 28px;
   overflow-y: auto;
 }
 .option {
@@ -926,7 +930,10 @@ nav button[aria-current="page"] {
 /* ---------- a narrow window ---------- */
 @media (max-width: 539px) {
   .page {
-    padding-inline: 20px;
+    padding-inline: 20px calc(20px - var(--bar));
+  }
+  .said {
+    --reach: 10px;
   }
   footer {
     padding-inline: 10px;
@@ -964,7 +971,29 @@ nav button[aria-current="page"] {
     padding-inline: 11px;
   }
   .panel {
-    padding-inline: 18px;
+    padding-inline: 18px calc(18px - var(--bar));
+  }
+}
+
+/* Windows' own scrollbars are wide and have arrows. */
+@media (forced-colors: none) {
+  [data-platform="windows"] {
+    --bar: 10px;
+  }
+  [data-platform="windows"] :is(.page, .panel) {
+    scrollbar-gutter: stable;
+  }
+  [data-platform="windows"] ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  [data-platform="windows"] ::-webkit-scrollbar-thumb {
+    border: 3px solid transparent;
+    border-radius: 5px;
+    background: var(--field-line) content-box;
+  }
+  [data-platform="windows"] ::-webkit-scrollbar-thumb:hover {
+    background-color: var(--soft);
   }
 }
 
