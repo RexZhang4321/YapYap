@@ -37,7 +37,7 @@ If you started without a text box and click into one before you finish, YapYap u
 
 ### Your clipboard
 
-The words pass through the clipboard. A quarter of a second later, YapYap puts back what you had copied, including pictures and files. If you copied something new in that moment, it stays. The dictated words are marked as temporary, so they don't show up in the Windows clipboard history. In rare cases, such as a copied picture of several hundred megabytes, the old contents can't be put back. The words are pasted anyway, and YapYap tells you.
+The words pass through the clipboard. A quarter of a second later, YapYap puts back what you had copied, including pictures and files. If you copied something new in that moment, it stays. The dictated words are marked as temporary, so they don't show up in the Windows clipboard history or in most Mac clipboard managers, and your other devices don't get them. In rare cases, such as a copied picture of several hundred megabytes, the old contents can't be put back. The words are pasted anyway, and YapYap tells you.
 
 ## The window
 

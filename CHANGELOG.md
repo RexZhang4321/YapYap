@@ -28,7 +28,7 @@ A new look for the overlay, the main window and Settings, and a dictation flow t
 - On the Mac, YapYap also pastes into apps that don't report a text cursor, such as terminals.
 - **The microphone is off until you talk.** It used to open for a moment each time YapYap started.
 - Your OpenAI key is checked before it's saved, and a key OpenAI turns down is never stored.
-- Dictated words stay out of the Windows clipboard history and aren't synced to your other devices.
+- Dictated words stay out of the Windows clipboard history and most Mac clipboard managers, and aren't synced to your other devices.
 - Quitting asks first if a dictation isn't finished. A recording that reaches the longest possible length is finished and pasted.
 - If your microphone disconnects while you talk, the overlay says so at once, and you still get the words until then.
 - The main window remembers its place and size.

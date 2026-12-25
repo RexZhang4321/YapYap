@@ -269,7 +269,7 @@ native conflict helpers were removed. Insertion and the full pipeline remain ope
 
 ### December 25, 2026 — The paste goes ahead (loosens two safety rules)
 
-- **Decision:** A clipboard that can't be saved completely no longer blocks a paste (HAN-49). On the Mac, an app that doesn't report a text cursor still gets its paste unless something clearly says it can't take text (HAN-50). Windows asks UI Automation the same question, so the desktop, file lists and web pages without a selected box count as nowhere to paste.
+- **Decision:** A clipboard that can't be saved completely no longer blocks a paste (HAN-49). On the Mac, an app that doesn't report a text cursor still gets its paste unless something clearly says it can't take text (HAN-50). Windows asks UI Automation the same question, so the desktop, file lists and web pages without a selected box count as nowhere to paste. Chrome and Electron on the Mac report a text cursor for everything, even buttons, so there YapYap asks whether the cursor can be moved.
 - **Why:** Both refusals were common, with a copied screenshot on Windows and with terminals on the Mac, and they cost words that were fine.
 - **The price:** In rare cases what the user had copied can't be put back, and the overlay says so. Words may be sent to an app that ignores them. They are still in the list.
 - **What stays:** YapYap pastes only where the dictation started, checks that again right before the keys are sent, never repeats a paste by itself, and never overwrites something the user copied meanwhile.
@@ -279,7 +279,7 @@ native conflict helpers were removed. Insertion and the full pipeline remain ope
 - Two quick dictations in a row often lost the second one: Ctrl+V reached the text box, but nothing was pasted, and YapYap showed its tick. In 22 pairs, 7 lost words.
 - After every change of the clipboard, Windows Explorer opens it again and again for some 40 ms (3 to 42 ms after the change, over 80 changes on Windows 11), and the clipboard history service once more after about 200 ms. A plain text box that can't open the clipboard at such a moment pastes nothing and doesn't say so. A single dictation could hit this too, only less often.
 - **Decision:** After writing the words, wait 45 ms and until nobody has had the clipboard open for 8 ms. Only then send the keys. With 20 ms, 3 of 20 pairs still lost words. With this, none of 40 did, and every paste came at least 9 ms after the last look and 135 ms before the next.
-- **Decision:** The words carry `ExcludeClipboardContentFromMonitorProcessing`, so they stay out of the clipboard history and aren't synced to other devices. **Copy** is a normal copy.
+- **Decision:** The words carry `ExcludeClipboardContentFromMonitorProcessing`, so they stay out of the clipboard history and aren't synced to other devices. On the Mac they carry `org.nspasteboard.TransientType`, which most clipboard managers skip, and are written for this Mac only, so Universal Clipboard doesn't offer them elsewhere. **Copy** is a normal copy on both.
 - **Revisit when:** A slower computer still loses words. Classic text boxes could take the words directly (`EM_REPLACESEL`), and delayed rendering would tell when an app has read the clipboard. Both add a second way of pasting.
 
 ### December 25, 2026 — Reading one character for a space
