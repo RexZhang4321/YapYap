@@ -85,28 +85,35 @@ export class Pill {
 
   show(content: OverlayContent): void {
     const { phase } = content;
-    // Every dictation starts with the small pill.
-    if (phase === "listening" && this.phase !== "listening")
-      this.reset(this.phase !== "hidden");
+    const before = this.phase;
     this.phase = phase;
-    this.pill.dataset.phase = phase;
-    this.pill.dataset.tone = content.tone;
-    this.pill.classList.toggle("learned", content.learned !== null);
+    this.status.textContent = this.readOut(content);
     this.voice.set(
       phase === "listening" ? "listen" : phase === "working" ? "work" : "rest",
     );
+    if (phase === "hidden") {
+      // It fades out the way it looked.
+      this.pill.dataset.phase = phase;
+      return;
+    }
+    this.pill.dataset.tone = content.tone;
+    // Everything starts with the small pill, and so does the next dictation.
+    if (before === "hidden") this.reset(false);
+    else if (phase === "listening" && before !== phase) this.reset(true);
+    this.pill.dataset.phase = phase;
+    this.pill.classList.toggle("pasted", phase === "done");
+    this.pill.classList.toggle("learned", content.learned !== null);
     if (phase === "listening" || phase === "working")
       this.talk(content.text, phase === "listening");
     if (phase === "notice") this.tell(content);
     if (phase === "done") this.size(REST_HEIGHT, REST_HEIGHT);
-    this.status.textContent = this.readOut(content);
   }
 
   private reset(animate: boolean) {
     this.said = [];
     this.flow.replaceChildren();
     this.pill.classList.toggle("instant", !animate);
-    this.pill.classList.remove("worded");
+    this.pill.classList.remove("worded", "pasted", "learned");
     this.voice.compact = false;
     this.size(REST_WIDTH, REST_HEIGHT);
     // Apply this before the pill fades in with its transitions.

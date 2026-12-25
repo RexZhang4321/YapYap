@@ -51,7 +51,7 @@ body {
     scale 0.2s cubic-bezier(0.2, 1.3, 0.4, 1);
 }
 .pill.instant,
-.pill.instant .bars i {
+.pill.instant * {
   transition: none;
 }
 .pill[data-phase]:not([data-phase="hidden"]) {
@@ -175,16 +175,16 @@ body {
   stroke-dashoffset: 22;
   transition: stroke-dashoffset 0.2s 0.07s cubic-bezier(0.3, 0.7, 0.3, 1);
 }
-.pill[data-phase="done"] .tick,
+.pill.pasted .tick,
 .pill.learned .tick {
   stroke-dashoffset: 0;
 }
-.pill[data-phase="done"] .bars,
+.pill.pasted .bars,
 .pill.learned .bars {
   opacity: 0;
   scale: 0.5;
 }
-.pill[data-phase="done"] .words {
+.pill.pasted .words {
   opacity: 0;
 }
 .pill.learned > svg {

@@ -199,6 +199,58 @@ test("pasted words leave a tick, and then nothing", async ({ page }) => {
   await expect(page.locator(".pill")).toHaveCSS("opacity", "0");
 });
 
+/** What of the pill can be seen, and in which colour. */
+const look = () => {
+  const style = (name) => getComputedStyle(document.querySelector(name));
+  return {
+    width: style(".pill").width,
+    tick: style(".tick").strokeDashoffset,
+    bars: style(".bars").opacity,
+    colour: style(".bars i").backgroundColor,
+    words: style(".words").opacity,
+  };
+};
+
+test("the pill fades out the way it looked", async ({ page }) => {
+  await show(page, { phase: "listening" });
+  const fresh = await page.evaluate(look);
+  for (const content of [
+    { phase: "done" },
+    { phase: "working", text: "Still working…" },
+    { phase: "notice", text: "Your key was refused.", tone: "warn" },
+    {
+      phase: "notice",
+      text: "Priya",
+      learned: { heard: "Preeya", meant: "Priya" },
+    },
+  ]) {
+    await show(page, { phase: "listening", text: "Hello there" });
+    await show(page, content);
+    const shown = await page.evaluate(look);
+    expect(shown).not.toEqual(fresh);
+    await show(page, { phase: "hidden" });
+    expect(await page.evaluate(look)).toEqual(shown);
+    // Nothing of it is left in what comes next.
+    await show(page, { phase: "listening" });
+    expect(await page.evaluate(look)).toEqual(fresh);
+  }
+});
+
+test("what comes next starts without the last tick", async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  for (const next of ["listening", "notice"]) {
+    await show(page, { phase: "listening" });
+    await show(page, { phase: "done" });
+    const tick = page.locator(".tick");
+    await expect(tick).toHaveCSS("stroke-dashoffset", "0px");
+    await show(page, { phase: "hidden" });
+    await show(page, { phase: next, text: "Hello there" });
+    // Right away, and not once an animation is over.
+    await expect(tick).toHaveCSS("stroke-dashoffset", "22px", { timeout: 1 });
+    await show(page, { phase: "hidden" });
+  }
+});
+
 test("the bars follow the voice, and rest without it", async ({ page }) => {
   const tallest = () =>
     page
