@@ -72,6 +72,11 @@ extern "C" {
         parameter: CFTypeRef,
         value: *mut CFTypeRef,
     ) -> i32;
+    fn AXUIElementIsAttributeSettable(
+        element: CFTypeRef,
+        name: CFTypeRef,
+        settable: *mut u8,
+    ) -> i32;
     fn AXUIElementSetAttributeValue(element: CFTypeRef, name: CFTypeRef, value: CFTypeRef) -> i32;
     fn AXValueGetTypeID() -> usize;
     fn AXValueGetValue(value: CFTypeRef, kind: u32, output: *mut c_void) -> u8;
@@ -253,6 +258,16 @@ fn selection(focus: &OwnedCf) -> Option<Range> {
     };
     (read && range.location >= 0 && range.length >= 0).then_some(range)
 }
+/// Chrome and Electron report a cursor for everything, also for buttons and
+/// pages without a selected box, but it can only be moved where text goes.
+/// Without an answer the app is trusted.
+fn cursor_moves(focus: &OwnedCf) -> bool {
+    let name = CFString::new("AXSelectedTextRange");
+    let mut settable = 1;
+    let status =
+        unsafe { AXUIElementIsAttributeSettable(focus.raw(), name.as_CFTypeRef(), &mut settable) };
+    status != 0 || settable != 0
+}
 /// The character in front of the cursor or the selected text, so that words
 /// pasted after others get a space. The only text read here, and never in
 /// password boxes.
@@ -428,8 +443,8 @@ fn typing_allowed(pid: i32, allowed: impl FnOnce() -> bool) -> Result<(), String
 }
 /// Controls that never take text. Anything else is trusted: an app that says
 /// little about itself, such as a terminal, still gets its paste.
-fn rejects_text(role: &str, reports_cursor: bool) -> bool {
-    !reports_cursor
+fn rejects_text(role: &str, has_cursor: bool) -> bool {
+    !has_cursor
         && matches!(
             role,
             "AXButton"
@@ -471,7 +486,8 @@ fn nowhere_to_type(target: &Target) -> bool {
     }
     match &target.focus {
         Some(focus) => {
-            text_attribute(focus, "AXRole").is_some_and(|role| rejects_text(&role, reports_cursor))
+            let has_cursor = reports_cursor && cursor_moves(focus);
+            text_attribute(focus, "AXRole").is_some_and(|role| rejects_text(&role, has_cursor))
         }
         // No window and no focus: the app in front has nothing open.
         None => target.window.is_none(),
