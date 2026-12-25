@@ -346,16 +346,12 @@ impl DestinationAdapter for NativeDestination {
 }
 
 fn target() -> Result<Target, String> {
-    if !app_control::allowed_somewhere() || !unsafe { CGPreflightPostEventAccess() } {
-        return Err(code::ACCESSIBILITY_DENIED.into());
-    }
     let pid = front_pid()?;
-    if pid == std::process::id() as i32 {
-        return Err(code::SELF_FOCUSED.into());
-    }
-    if !app_control::allowed_in(pid) {
-        return Err(code::ACCESSIBILITY_DENIED.into());
-    }
+    typing_allowed(pid, || {
+        app_control::allowed_somewhere()
+            && unsafe { CGPreflightPostEventAccess() }
+            && app_control::allowed_in(pid)
+    })?;
     let app = app_element(pid)?;
     let focus = element(&app, "AXFocusedUIElement");
     Ok(Target {
@@ -364,6 +360,16 @@ fn target() -> Result<Target, String> {
         selection: focus.as_ref().and_then(selection),
         focus,
     })
+}
+/// YapYap's own window comes first: typing there needs no permission.
+fn typing_allowed(pid: i32, allowed: impl FnOnce() -> bool) -> Result<(), String> {
+    if pid == std::process::id() as i32 {
+        return Err(code::SELF_FOCUSED.into());
+    }
+    if !allowed() {
+        return Err(code::ACCESSIBILITY_DENIED.into());
+    }
+    Ok(())
 }
 /// Controls that never take text. Anything else is trusted: an app that says
 /// little about itself, such as a terminal, still gets its paste.
@@ -832,6 +838,19 @@ pub async fn copy_text(app: AppHandle, text: String) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn own_window_needs_no_permission() {
+        let own = std::process::id() as i32;
+        assert_eq!(
+            typing_allowed(own, || false),
+            Err(code::SELF_FOCUSED.to_string())
+        );
+        assert_eq!(
+            typing_allowed(own + 1, || false),
+            Err(code::ACCESSIBILITY_DENIED.to_string())
+        );
+        assert_eq!(typing_allowed(own + 1, || true), Ok(()));
+    }
     #[test]
     fn file_promises_are_skipped_and_concrete_formats_saved() {
         for name in [
