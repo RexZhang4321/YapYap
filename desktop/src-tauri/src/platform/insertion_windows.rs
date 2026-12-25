@@ -2,12 +2,13 @@
 //!
 //! The clipboard carries the words. What the user had copied is saved first and
 //! put back shortly after the paste, unless they copied something newer. A
-//! clipboard that can't be saved never blocks a paste; the result says so.
+//! clipboard that can't be saved never blocks a paste; the result says so. The
+//! words are marked so that they stay out of the clipboard history.
 use crate::platform::clipboard_shared::{restore_if_owned, ClipboardAdapter};
+use crate::platform::focus_windows::{character_before_cursor, nowhere_to_type};
 use crate::platform::insertion_shared::{
-    code, validate_text, Backup, DestinationAdapter, InsertionResult, Targets,
+    apart_from, code, validate_text, Backup, DestinationAdapter, InsertionResult, Targets,
 };
-use crate::platform::nowhere_windows::nowhere_to_type;
 use std::{
     mem::size_of,
     ptr,
@@ -78,6 +79,8 @@ unsafe extern "system" {
     fn GetClipboardData(format: u32) -> isize;
     fn SetClipboardData(format: u32, data: isize) -> isize;
     fn GetClipboardSequenceNumber() -> u32;
+    fn GetOpenClipboardWindow() -> isize;
+    fn RegisterClipboardFormatW(name: *const u16) -> u32;
 }
 
 #[link(name = "kernel32")]
@@ -90,6 +93,9 @@ unsafe extern "system" {
 }
 
 const CF_UNICODETEXT: u32 = 13;
+/// Next to our words, this keeps them out of the clipboard history (Win+V) and
+/// from being synced to the user's other devices.
+const NOT_FOR_HISTORY: &str = "ExcludeClipboardContentFromMonitorProcessing";
 /// CF_DIB and CF_DIBV5. Windows makes each from the other, so one is enough.
 const IMAGE_FORMATS: [u32; 2] = [8, 17];
 const GMEM_MOVEABLE: u32 = 2;
@@ -98,6 +104,12 @@ const MAX_CLIPBOARD_BYTES: usize = 256 * 1024 * 1024;
 const MAX_FORMATS: usize = 256;
 /// Some apps only prepare a format when it's asked for; don't wait on many.
 const READ_PATIENCE: Duration = Duration::from_millis(750);
+/// After every change, Windows itself and clipboard managers open the clipboard
+/// again and again for some 40 ms. An app that pastes at such a moment can't,
+/// and many then do nothing, without a word. So the others go first.
+const OTHERS_FIRST: Duration = Duration::from_millis(45);
+/// They are done when nobody had the clipboard open for this long.
+const QUIET: Duration = Duration::from_millis(8);
 /// The app needs a moment to read the clipboard before it's put back.
 const PASTE_SETTLE: Duration = Duration::from_millis(250);
 /// How long another app may hold the clipboard before it isn't put back.
@@ -222,6 +234,22 @@ impl Drop for OpenClipboardGuard {
             CloseClipboard();
         }
     }
+}
+
+/// Waits until the others are done with the clipboard that was just changed.
+fn let_others_look(owner: isize) -> Result<(), String> {
+    let changed = Instant::now();
+    let mut quiet_since = changed;
+    while changed.elapsed() < OTHERS_FIRST || quiet_since.elapsed() < QUIET {
+        if changed.elapsed() > OTHERS_FIRST * 5 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(1));
+        if unsafe { GetOpenClipboardWindow() } != 0 {
+            quiet_since = Instant::now();
+        }
+    }
+    OpenClipboardGuard::new(owner).map(drop)
 }
 
 /// GDI handles, owner-drawn and private formats aren't bytes that can be saved.
@@ -383,13 +411,20 @@ fn write_clipboard(formats: &[(u32, Vec<u8>)]) -> Result<(), String> {
     }
 }
 
-fn write_text(text: &str) -> Result<(), String> {
-    let bytes = text
-        .encode_utf16()
-        .chain(Some(0))
-        .flat_map(u16::to_le_bytes)
-        .collect();
-    write_clipboard(&[(CF_UNICODETEXT, bytes)])
+fn text_format(text: &str) -> (u32, Vec<u8>) {
+    let units = text.encode_utf16().chain(Some(0));
+    (CF_UNICODETEXT, units.flat_map(u16::to_le_bytes).collect())
+}
+
+/// Our words, only there to be pasted.
+fn write_words(text: &str) -> Result<(), String> {
+    let name: Vec<u16> = NOT_FOR_HISTORY.encode_utf16().chain(Some(0)).collect();
+    let mut formats = vec![text_format(text)];
+    match unsafe { RegisterClipboardFormatW(name.as_ptr()) } {
+        0 => {}
+        mark => formats.push((mark, vec![0; 4])),
+    }
+    write_clipboard(&formats)
 }
 
 fn key(vk: u16, up: bool) -> Input {
@@ -483,9 +518,10 @@ fn paste_words(
     let original = state.data()?.targets.pending(session_id)?;
     wait_for_modifiers()?;
     NativeDestination::verify(&original)?;
+    let text = apart_from(character_before_cursor(), text);
     let clipboard = OpenClipboardGuard::new(owner)?;
     let Backup { contents, lost } = NativeClipboard::back_up();
-    if let Err(error) = write_text(text) {
+    if let Err(error) = write_words(&text) {
         let _ = write_clipboard(&contents.0);
         return Err(error);
     }
@@ -493,11 +529,12 @@ fn paste_words(
     let restore = Restore {
         previous: contents,
         sequence: NativeClipboard::revision(),
-        text: text.to_owned(),
+        text,
     };
     // Recheck after saving the clipboard, immediately before the paste.
-    let ready =
-        NativeDestination::verify(&original).and_then(|()| state.data()?.targets.claim(session_id));
+    let ready = let_others_look(owner)
+        .and_then(|()| NativeDestination::verify(&original))
+        .and_then(|()| state.data()?.targets.claim(session_id));
     if let Err(error) = ready {
         restore.put_back(owner);
         return Err(error);
@@ -606,7 +643,7 @@ pub fn copy_text(text: String, window: WebviewWindow) -> Result<(), String> {
     validate_text(&text)?;
     let owner = window.hwnd().map_err(|_| code::APP_UNAVAILABLE)?.0 as isize;
     let _clipboard = OpenClipboardGuard::new(owner)?;
-    write_text(&text)
+    write_clipboard(&[text_format(&text)])
 }
 
 #[cfg(test)]
@@ -727,7 +764,7 @@ mod tests {
         let images = backup.contents.0.iter();
         let images = images.filter(|(format, _)| IMAGE_FORMATS.contains(format));
         assert_eq!(images.count(), 1);
-        write_text("our words").unwrap();
+        write_words("our words").unwrap();
         assert!(clipboard_contains_text("our words"));
         write_clipboard(&backup.contents.0).unwrap();
         let restored = read_format(CF_DIB, 1024).ok();

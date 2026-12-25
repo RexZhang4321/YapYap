@@ -38,3 +38,18 @@ export function waveform(
     return loudness(Math.max(0, ...levels.slice(from, to)));
   });
 }
+
+/** Chinese and Japanese are written without spaces, unlike Korean. */
+const UNSPACED =
+  /[\u2e80-\u312f\u3190-\u9fff\uf900-\ufaff\uff00-\uffef\u{20000}-\u{3ffff}]/u;
+
+/**
+ * The words with a space in front, if they would otherwise stick to `before`.
+ * `apart_from` in insertion_shared.rs does the same for other apps.
+ */
+export function apartFrom(before: string, words: string): string {
+  const last = /[\p{L}\p{N}.,;:!?…)\]}%”’»]$/u.exec(before)?.[0];
+  const first = /^[\p{L}\p{N}([{“‘«"']/u.exec(words)?.[0];
+  const apart = last && first && !UNSPACED.test(last) && !UNSPACED.test(first);
+  return apart ? ` ${words}` : words;
+}

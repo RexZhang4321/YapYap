@@ -162,6 +162,31 @@ pub(crate) fn validate_text(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Chinese and Japanese are written without spaces, unlike Korean.
+fn written_without_spaces(character: char) -> bool {
+    matches!(character,
+        '\u{2e80}'..='\u{312f}' | '\u{3190}'..='\u{9fff}' | '\u{f900}'..='\u{faff}'
+        | '\u{ff00}'..='\u{ffef}' | '\u{20000}'..='\u{3ffff}')
+}
+
+/// The words with a space in front, if they would otherwise stick to what is
+/// in front of the cursor. `before` is None where the app doesn't say.
+/// `apartFrom` in src/format.ts does the same for YapYap's own text boxes.
+pub(crate) fn apart_from(before: Option<char>, words: &str) -> String {
+    let ends = |c: char| c.is_alphanumeric() || ".,;:!?…)]}%”’»".contains(c);
+    let starts = |c: char| c.is_alphanumeric() || "([{“‘«\"'".contains(c);
+    let apart = match (before, words.chars().next()) {
+        (Some(before), Some(first)) => {
+            ends(before)
+                && starts(first)
+                && !written_without_spaces(before)
+                && !written_without_spaces(first)
+        }
+        _ => false,
+    };
+    format!("{}{words}", if apart { " " } else { "" })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,6 +249,34 @@ mod tests {
             serde_json::to_value(InsertionResult::refused(code::NOWHERE)).unwrap(),
             serde_json::json!({"pasteAttempted": false, "pasteSent": false, "message": "insertion_nowhere_to_paste"})
         );
+    }
+
+    #[test]
+    fn words_get_a_space_only_where_they_would_stick_to_others() {
+        for (before, words, expected) in [
+            (None, "Hello", "Hello"),
+            (Some('.'), "Second one.", " Second one."),
+            (Some('a'), "word", " word"),
+            (Some('é'), "Été", " Été"),
+            (Some(')'), "(more)", " (more)"),
+            (Some('한'), "국어", " 국어"),
+            // Already apart, or meant to stick.
+            (Some(' '), "Hello", "Hello"),
+            (Some('\n'), "Hello", "Hello"),
+            (Some('('), "Hello", "Hello"),
+            (Some('"'), "Hello", "Hello"),
+            (Some('@'), "sam", "sam"),
+            (Some('/'), "usr", "usr"),
+            (Some('a'), ", and", ", and"),
+            (Some('a'), "\nNew line", "\nNew line"),
+            // Chinese and Japanese don't use spaces.
+            (Some('。'), "你好", "你好"),
+            (Some('.'), "你好", "你好"),
+            (Some('好'), "Hello", "Hello"),
+            (Some('す'), "はい", "はい"),
+        ] {
+            assert_eq!(apart_from(before, words), expected, "after {before:?}");
+        }
     }
 
     #[test]
