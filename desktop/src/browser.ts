@@ -21,6 +21,7 @@ export const browser: Browser = {
     return document.execCommand("insertText", false, apartFrom(before, text));
   },
   inFront: () => document.hasFocus(),
+  visible: () => !document.hidden,
   async microphoneName(browserId) {
     const devices = await navigator.mediaDevices?.enumerateDevices();
     const device = devices?.find(

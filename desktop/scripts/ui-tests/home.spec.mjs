@@ -131,6 +131,20 @@ test("on macOS 27.3 the steps name the new setting", async ({
   ).toBeVisible();
 });
 
+test("the window notices by itself when something was allowed", async ({
+  page,
+  platform,
+}) => {
+  const [what, say] =
+    platform === "macos"
+      ? ["typing", "YapYap can't type in other apps."]
+      : ["microphone", "YapYap can't hear you."];
+  await open(page, `?${what}=blocked`);
+  await expect(heading(page)).toHaveText(say);
+  await page.evaluate((name) => (fake.system[name] = "ready"), what);
+  await expect(heading(page)).toHaveText(/^Hold/);
+});
+
 test("a key is checked, and never stays in the window", async ({ page }) => {
   await open(page, "?key=missing");
   const field = page.getByLabel("OpenAI key");

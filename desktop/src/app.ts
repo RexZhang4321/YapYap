@@ -65,6 +65,8 @@ export interface Browser {
   typeAtCursor(text: string): boolean;
   /** YapYap is the app in front. */
   inFront(): boolean;
+  /** The window isn't closed or minimized. */
+  visible(): boolean;
   /** The name of a microphone stored before 0.3, if it's still known. */
   microphoneName(browserId: string): Promise<string | null>;
 }
@@ -410,11 +412,11 @@ export class App {
     await this.lookAtSystem();
   }
 
-  /** While a permission is being changed in the system's settings. */
+  /** While the window asks for a permission that is changed elsewhere. */
   watchSystem(): () => void {
     let stop = ignore as () => void;
     const look = () => {
-      void this.lookAtSystem();
+      if (this.browser.visible()) void this.lookAtSystem();
       stop = this.clock.after(1000, look);
     };
     stop = this.clock.after(1000, look);

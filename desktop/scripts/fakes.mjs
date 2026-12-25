@@ -265,6 +265,8 @@ export async function open({
       return browser.box;
     },
     inFront: () => browser.front,
+    hidden: false,
+    visible: () => !browser.hidden,
     microphoneName: async () => null,
   };
   prepare(native, browser);

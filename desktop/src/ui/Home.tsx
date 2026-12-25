@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import * as platform from "#platform";
 import { type HomeAction, homeView } from "../homeView.ts";
 import { Clip } from "./Clip.tsx";
@@ -19,6 +19,12 @@ export function Home() {
   const entering =
     view.actions.includes("key") &&
     (replacing || (app.key === "missing" && view.kind === "key"));
+
+  // The headline goes away by itself once it's allowed in the system's settings.
+  const asking = view.actions.some((action) =>
+    ["microphone", "typing"].includes(action),
+  );
+  useEffect(() => (asking ? app.watchSystem() : undefined), [app, asking]);
 
   const labels: Record<HomeAction, string> = {
     key: app.key === "missing" ? "Add your key" : "Replace key",

@@ -97,14 +97,23 @@ test("changes made elsewhere are noticed when the window comes back", async () =
 
 test("while a permission is being changed, YapYap keeps looking", async () => {
   const w = await open({ system: { typing: "blocked" } });
+  const looks = () => w.native.count("systemStatus");
   const stop = w.app.watchSystem();
   w.native.system.typing = "ready";
   await w.clock.advance(1100);
   assert.equal(w.app.system.typing, "ready");
-  stop();
-  const looks = w.native.count("systemStatus");
+  // Not while nobody can see the answer.
+  w.browser.hidden = true;
+  let before = looks();
   await w.clock.advance(5000);
-  assert.equal(w.native.count("systemStatus"), looks);
+  assert.equal(looks(), before);
+  w.browser.hidden = false;
+  await w.clock.advance(1100);
+  assert.ok(looks() > before);
+  stop();
+  before = looks();
+  await w.clock.advance(5000);
+  assert.equal(looks(), before);
 });
 
 test("what to allow on the Mac follows its version, and can cover some apps only", async () => {
