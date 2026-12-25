@@ -4,7 +4,9 @@
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
+#[cfg(any(not(target_os = "macos"), test))]
+use tauri::{PhysicalPosition, PhysicalSize};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -128,6 +130,7 @@ mod native;
 mod native;
 
 /// Bottom centre of the work area, in physical pixels.
+#[cfg(any(not(target_os = "macos"), test))]
 fn frame(
     origin: PhysicalPosition<i32>,
     area: PhysicalSize<u32>,
@@ -144,6 +147,13 @@ fn frame(
     (position, size)
 }
 
+/// The Mac places its own panel, in points.
+#[cfg(target_os = "macos")]
+fn place(window: &WebviewWindow) -> tauri::Result<()> {
+    native::place(window, (WIDTH, HEIGHT))
+}
+
+#[cfg(not(target_os = "macos"))]
 fn place(window: &WebviewWindow) -> tauri::Result<()> {
     // Choose the foreground application's monitor, including its work area and
     // DPI. Fall back to the primary monitor when no foreground rect is available.
@@ -210,6 +220,14 @@ fn leave_later(app: &AppHandle, epoch: u32, revision: u32) {
             }
         });
     });
+}
+
+/// Call once during setup, before anything shows.
+pub fn prepare(window: &WebviewWindow) -> tauri::Result<()> {
+    window.set_ignore_cursor_events(true)?;
+    #[cfg(target_os = "macos")]
+    native::prepare(window, (WIDTH, HEIGHT))?;
+    Ok(())
 }
 
 pub fn hide(window: &WebviewWindow) -> tauri::Result<()> {

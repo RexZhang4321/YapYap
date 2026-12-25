@@ -1,5 +1,6 @@
 //! The tray (Windows) or menu bar (macOS) icon, the Mac app menu, and quitting.
 use crate::{system, updater};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::TrayIconBuilder,
@@ -24,8 +25,13 @@ pub fn show_main_window(app: &AppHandle) -> tauri::Result<()> {
 
 /// Quits, after asking if that would lose a dictation.
 pub fn quit(app: &AppHandle) {
+    /// The question stays up while other ways to quit can still be used.
+    static ASKING: AtomicBool = AtomicBool::new(false);
     if !system::unfinished_work() {
         app.exit(0);
+        return;
+    }
+    if ASKING.swap(true, Ordering::AcqRel) {
         return;
     }
     let handle = app.clone();
@@ -38,6 +44,7 @@ pub fn quit(app: &AppHandle) {
             "Keep it open".into(),
         ))
         .show(move |quit| {
+            ASKING.store(false, Ordering::Release);
             if quit {
                 handle.exit(0);
             }
@@ -59,7 +66,55 @@ fn on_menu(app: &AppHandle, id: &str) {
     }
 }
 
+/// The Dock's Quit and logging out don't go through our menu. They ask the app's
+/// delegate, so it asks too while a dictation isn't finished.
+#[cfg(target_os = "macos")]
+fn ask_before_terminating(app: &AppHandle) {
+    use objc2::{
+        class, ffi, msg_send,
+        runtime::{AnyClass, AnyObject, Imp, Sel},
+        sel,
+    };
+    static APP: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
+    extern "C-unwind" fn should_terminate(_: *mut AnyObject, _: Sel, _: *mut AnyObject) -> usize {
+        const CANCEL: usize = 0;
+        const NOW: usize = 1;
+        match APP.get() {
+            Some(app) if system::unfinished_work() => {
+                quit(app);
+                CANCEL
+            }
+            _ => NOW,
+        }
+    }
+    if APP.set(app.clone()).is_err() {
+        return;
+    }
+    unsafe {
+        let application: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let delegate: *mut AnyObject = msg_send![application, delegate];
+        if delegate.is_null() {
+            return;
+        }
+        let class: *const AnyClass = (*delegate).class();
+        let ask: extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> usize =
+            should_terminate;
+        // Leaves the class alone if it ever answers this itself.
+        ffi::class_addMethod(
+            class.cast_mut(),
+            sel!(applicationShouldTerminate:),
+            std::mem::transmute::<
+                extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> usize,
+                Imp,
+            >(ask),
+            c"Q@:@".as_ptr(),
+        );
+    }
+}
+
 pub fn build(app: &tauri::App) -> tauri::Result<()> {
+    #[cfg(target_os = "macos")]
+    ask_before_terminating(app.handle());
     // One handler for every menu: Tauri gives each handler all clicks.
     app.on_menu_event(|app, event| on_menu(app, event.id.as_ref()));
     let open = MenuItem::with_id(app, OPEN, "Open YapYap", true, None::<&str>)?;

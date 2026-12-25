@@ -1,6 +1,6 @@
 //! Windows has no per-app question for desktop apps: the microphone follows the
 //! privacy switches, and pasting needs no permission.
-use super::{Access, Permission, BACKGROUND_ARG};
+use super::{Access, Permission, TypingSetting, BACKGROUND_ARG};
 use std::ptr::{null, null_mut};
 use tauri::AppHandle;
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
@@ -84,6 +84,10 @@ pub(super) fn access(kind: Permission) -> Access {
         Permission::Microphone => microphone_access(),
         Permission::Typing => Access::Ready,
     }
+}
+
+pub(super) fn typing_setting() -> Option<TypingSetting> {
+    None
 }
 
 pub(super) fn request_access(kind: Permission) -> Access {

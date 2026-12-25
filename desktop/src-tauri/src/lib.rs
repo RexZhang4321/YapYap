@@ -143,7 +143,7 @@ pub fn run() {
                 personalization::init(dir);
             }
             if let Some(window) = app.get_webview_window("overlay") {
-                window.set_ignore_cursor_events(true)?;
+                overlay::prepare(&window)?;
             }
             menus::build(app)?;
             let in_background = system::opened_at_login();
