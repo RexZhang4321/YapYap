@@ -191,6 +191,7 @@ function ShortcutOption() {
     const inUse = (name: string) =>
       `Another app already uses ${platform.shortcutName(name)}.`;
     const wentDown = new Set<string>();
+    let latest: KeyboardEvent | null = null;
     let next: string | null = null;
     const down = (event: KeyboardEvent) => {
       event.preventDefault();
@@ -201,6 +202,7 @@ function ShortcutOption() {
         return;
       }
       wentDown.add(event.code);
+      latest = event;
       const chosen = shortcutFromKey(event);
       if (chosen && acceptableShortcut(chosen)) next = chosen;
       setProblem(
@@ -211,13 +213,23 @@ function ShortcutOption() {
     const up = async (event: KeyboardEvent) => {
       event.preventDefault();
       event.stopPropagation();
-      // The app that has this shortcut got the key when it went down. YapYap
-      // only sees it come up.
-      const taken = wentDown.has(event.code) ? null : shortcutFromKey(event);
-      if (taken) setProblem(inUse(taken));
+      // The app that has this shortcut got the key when it went down. On
+      // Windows, YapYap still sees it come up. The other keys may be up by then.
+      if (latest && !wentDown.has(event.code)) {
+        const { ctrlKey, altKey, shiftKey, metaKey } = latest;
+        const { code } = event;
+        const keys = { code, ctrlKey, altKey, shiftKey, metaKey };
+        const taken = shortcutFromKey({ ...keys, repeat: false });
+        if (taken) {
+          wentDown.add(code);
+          setProblem(inUse(taken));
+        }
+      }
       if (heldModifiers(event).length > 0) return;
+      const alone = wentDown.size > 0 && [...wentDown].every(isModifier);
       wentDown.clear();
       if (!next) {
+        if (alone) setProblem(platform.missingKeyHint);
         setPressed("");
         return;
       }

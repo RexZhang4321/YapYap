@@ -12,6 +12,8 @@ export declare const systemSettings: string;
 export declare const functionKeyHint: string | null;
 /** What a shortcut needs, when the pressed keys can't be one. */
 export declare const shortcutRule: string;
+/** While choosing one, only Ctrl, Alt or the like reached the window. */
+export declare const missingKeyHint: string;
 /** Pasted by the test in Troubleshooting. */
 export declare const insertionTestText: string;
 /** A stored shortcut as it is printed on the keys. */

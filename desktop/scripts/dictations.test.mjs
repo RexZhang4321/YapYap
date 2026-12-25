@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { DONE_MS, ESCAPE_MS, STALLED_MS } from "../src/dictations.ts";
+import { DONE_MS, ESCAPE_MS, STALLED_MS, STILL_WORKING_MS } from "../src/dictations.ts";
 import { open, room, settle } from "./fakes.mjs";
 
 const refused = (message) => ({
@@ -514,20 +514,35 @@ test("while the keys are held it says the microphone disconnected, and the words
   await w.clock.advance(6000);
   assert.equal(w.overlay.text, "Your microphone disconnected.", "for as long as they are held");
   assert.deepEqual(w.native.pasted, []);
+  // After letting go it stays, instead of flashing "Still working…".
   await w.release();
+  const until = ["notice", "That's what YapYap heard until then."];
+  assert.deepEqual([w.overlay.phase, w.overlay.hint], until);
   await w.clock.advance(30);
   assert.deepEqual(w.native.pasted, ["Let's meet at ten."]);
-  assert.equal(w.overlay.hint, "That's what YapYap heard until then.");
+  assert.deepEqual([w.overlay.phase, w.overlay.hint], until);
 
-  // Words that aren't back yet when the keys go up.
+  // Words that aren't back yet when the keys go up. Nobody waited until then.
   const slow = await open();
   slow.native.reply("live.finish", () => {});
   await slow.press();
   await slow.speak();
   slow.native.microphone.receive({ type: "ended" });
-  await settle();
+  await slow.clock.advance(STILL_WORKING_MS + 200);
   await slow.release();
-  assert.equal(slow.overlay.phase, "working");
+  assert.deepEqual([slow.overlay.phase, slow.overlay.hint], until);
+  await slow.clock.advance(STILL_WORKING_MS + 1);
+  assert.deepEqual([slow.overlay.phase, slow.overlay.text], ["working", "Still working…"]);
+
+  // With Tap, there is nothing to let go of.
+  const tapped = await open({ preferences: { welcomed: true, talk: "tap" } });
+  tapped.native.reply("live.finish", () => {});
+  await tapped.press();
+  await tapped.release();
+  await tapped.speak();
+  tapped.native.microphone.receive({ type: "ended" });
+  await settle();
+  assert.deepEqual([tapped.overlay.phase, tapped.overlay.hint], until);
 
   // Esc takes the message away together with the recording.
   const cancelled = await open();

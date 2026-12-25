@@ -76,24 +76,35 @@ test("keys that never arrive because another app has them are explained", async 
   await settings(page);
   await button(page, "Change").click();
   await expect(page.getByText("Press the new keys.")).toBeVisible();
-  await page.keyboard.down("Control");
-  await page.keyboard.down("Alt");
-  await page.evaluate(() =>
-    dispatchEvent(
-      new KeyboardEvent("keyup", {
-        code: "F9",
-        key: "F9",
-        ctrlKey: true,
-        altKey: true,
-      }),
-    ),
-  );
+  // Windows still tells YapYap that the key came up, before the others or after.
+  const comesUp = (held) =>
+    page.evaluate(
+      (down) =>
+        dispatchEvent(
+          new KeyboardEvent("keyup", {
+            code: "F9",
+            key: "F9",
+            ctrlKey: down,
+            altKey: down,
+          }),
+        ),
+      held,
+    );
   const taken = page.getByText(
     /^Another app already uses (Ctrl\+Alt|Control\+Option)\+F9\.$/,
   );
+  const missing = page.getByText(/^No other key arrived\./);
+  await page.keyboard.down("Control");
+  await page.keyboard.down("Alt");
+  await comesUp(true);
   await expect(taken).toBeVisible();
   await page.keyboard.up("Alt");
   await page.keyboard.up("Control");
+  await expect(taken).toBeVisible();
+  // The Mac says nothing at all.
+  await page.keyboard.press("Control+Alt");
+  await expect(missing).toBeVisible();
+  await comesUp(false);
   await expect(taken).toBeVisible();
   // It's still choosing, and the message goes with the next keys.
   await page.keyboard.press("Control+Alt+d");

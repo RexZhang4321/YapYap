@@ -44,7 +44,7 @@ A new look for the overlay, the main window and Settings, and a dictation flow t
 - Reloading the window with F5, Ctrl+R or the right-click menu deleted recordings and words that were waiting for you.
 - If the live connection went quiet, YapYap waited 10 seconds. It now moves on after 2.5.
 - The shortcut did nothing visible when the key or the microphone wasn't set up yet. The overlay now says what is missing.
-- Choosing a shortcut that another app has often did nothing. YapYap now says that it's taken.
+- Choosing a shortcut that another app has often did nothing. YapYap now explains why.
 - On the Mac, the overlay appeared up to two seconds late when dictating into Chrome and Electron apps.
 - On the Mac, ⌘Q quit at once in the middle of a dictation.
 

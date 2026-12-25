@@ -8,6 +8,8 @@ export const systemSettings = "your system settings";
 export const functionKeyHint = null;
 export const shortcutRule =
   "Use Ctrl, Alt or the system key together with another key.";
+export const missingKeyHint =
+  "No other key arrived. If you pressed one, another app already uses it.";
 export const insertionTestText = "YapYap can paste here.";
 
 export function shortcutKeys(shortcut: string) {

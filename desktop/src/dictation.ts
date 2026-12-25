@@ -69,8 +69,8 @@ export class Dictation {
   readonly at = Date.now();
   readonly pressedAt: number;
   phase: "recording" | "processing" | "over" = "recording";
-  /** Since when it is being turned into words. */
-  stoppedAt = 0;
+  /** Since when someone waits for its words. */
+  awaitedSince = 0;
   /** The words at that moment. More may follow. */
   heardWhenStopped = "";
   readonly take: Take;
@@ -139,7 +139,7 @@ export class Dictation {
 
   private async process(work: () => Promise<Outcome>): Promise<Outcome> {
     this.phase = "processing";
-    this.stoppedAt = this.clock.now();
+    this.awaitedSince = this.clock.now();
     this.heardWhenStopped = this.heard;
     this.timings = new Timings(this.clock.now);
     const interrupted = new Promise<Outcome>((resolve) => {

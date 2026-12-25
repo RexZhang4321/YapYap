@@ -151,18 +151,19 @@ export class Dictations {
     );
   }
 
-  /** The keys are still held, but the recording stopped by itself. */
+  /** What to say while a recording that stopped by itself is on its way. */
   get cutShort(): Notice | null {
     const { recording, processing } = this;
-    if (!this.held || recording || !processing) return null;
+    if (recording || !processing) return null;
     const ending = this.endings.get(processing.id);
-    return ending
-      ? { ...ending, hint: "Let go to paste what YapYap heard." }
-      : null;
+    if (!ending) return null;
+    if (this.held)
+      return { ...ending, hint: "Let go to paste what YapYap heard." };
+    return this.waited(processing) < STILL_WORKING_MS ? ending : null;
   }
 
   waited(dictation: Dictation): number {
-    return this.clock.now() - dictation.stoppedAt;
+    return this.clock.now() - dictation.awaitedSince;
   }
 
   // ---- The shortcut ----
@@ -184,8 +185,12 @@ export class Dictations {
   }
 
   release(): void {
+    const { recording, processing } = this;
+    if (this.held && this.cutShort && processing) {
+      processing.awaitedSince = this.clock.now();
+      this.watch();
+    }
     this.held = false;
-    const { recording } = this;
     if (!recording) this.around.changed();
     if (!recording || this.around.preferences().talk === "tap") return;
     if (this.clock.now() - recording.pressedAt >= TAP_MS) {
@@ -276,8 +281,7 @@ export class Dictations {
       const outcome = dictation.finish();
       this.logFinish(dictation);
       this.around.changed();
-      for (const ms of [STILL_WORKING_MS, ESCAPE_MS, STALLED_MS])
-        this.later(ms);
+      this.watch();
       await this.settle(dictation, await outcome);
     })();
     this.settled.set(dictation.id, work);
@@ -286,6 +290,11 @@ export class Dictations {
       this.remove(dictation);
       this.around.changed();
     });
+  }
+
+  /** Looks again whenever a wait gets long enough to matter. */
+  private watch() {
+    for (const ms of [STILL_WORKING_MS, ESCAPE_MS, STALLED_MS]) this.later(ms);
   }
 
   private async settle(dictation: Dictation, outcome: Outcome): Promise<void> {
