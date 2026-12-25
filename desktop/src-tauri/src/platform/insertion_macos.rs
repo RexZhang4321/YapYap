@@ -614,19 +614,30 @@ fn plain_text(text: &str) -> ClipboardSnapshot {
         text.as_bytes().to_vec(),
     )]])
 }
+const COMMAND: u64 = 1 << 20;
+/// Command+V as key, down and flags. Command itself is let go too: otherwise
+/// macOS reports it as held until the next key, and the next paste waits.
+const PASTE_KEYS: [(u16, bool, u64); 4] = [
+    (55, true, COMMAND),
+    (9, true, COMMAND),
+    (9, false, COMMAND),
+    (55, false, 0),
+];
+
 fn paste() -> Result<(), String> {
     if !app_control::allowed_somewhere() || !unsafe { CGPreflightPostEventAccess() } {
         return Err(code::ACCESSIBILITY_DENIED.into());
     }
-    // Allocate both events before posting either. Posting is void: acceptance by
+    // Allocate every event before posting any. Posting is void: acceptance by
     // the destination is never claimed and the session latch prevents repeats.
-    let down = unsafe { OwnedCf::new(CGEventCreateKeyboardEvent(ptr::null(), 9, true))? };
-    let up = unsafe { OwnedCf::new(CGEventCreateKeyboardEvent(ptr::null(), 9, false))? };
-    unsafe {
-        CGEventSetFlags(down.raw(), 1 << 20);
-        CGEventSetFlags(up.raw(), 1 << 20);
-        CGEventPost(0, down.raw());
-        CGEventPost(0, up.raw());
+    let mut events = Vec::with_capacity(PASTE_KEYS.len());
+    for (key, down, flags) in PASTE_KEYS {
+        let event = unsafe { OwnedCf::new(CGEventCreateKeyboardEvent(ptr::null(), key, down))? };
+        unsafe { CGEventSetFlags(event.raw(), flags) };
+        events.push(event);
+    }
+    for event in &events {
+        unsafe { CGEventPost(0, event.raw()) };
     }
     Ok(())
 }
@@ -838,6 +849,15 @@ pub async fn copy_text(app: AppHandle, text: String) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn paste_lets_go_of_every_key() {
+        for (key, ..) in PASTE_KEYS {
+            let last = PASTE_KEYS.iter().rfind(|(other, ..)| *other == key);
+            assert!(last.is_some_and(|(_, down, _)| !down));
+        }
+        let (_, _, flags) = PASTE_KEYS[PASTE_KEYS.len() - 1];
+        assert_eq!(flags & MODIFIERS, 0);
+    }
     #[test]
     fn own_window_needs_no_permission() {
         let own = std::process::id() as i32;
