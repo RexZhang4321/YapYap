@@ -49,8 +49,10 @@ test("a new shortcut is chosen by pressing it", async ({ page, platform }) => {
   ).toHaveLength(caps.length);
 
   await button(page, "Change").click();
+  await page.keyboard.press("k");
   await page.keyboard.press("Escape");
   await expect(button(page, "Change")).toBeVisible();
+  await expect(page.getByText("Works in other apps too.")).toBeVisible();
   expect(await page.evaluate(() => fake.shortcuts)).toEqual([name]);
 });
 
@@ -66,6 +68,38 @@ test("a shortcut another app has isn't taken over", async ({ page }) => {
   ).toBeVisible();
   expect(await page.evaluate(() => fake.shortcuts)).toEqual(["Ctrl+Alt+F8"]);
   expect(await page.evaluate(() => fake.count("start_native_capture"))).toBe(0);
+});
+
+test("keys that never arrive because another app has them are explained", async ({
+  page,
+}) => {
+  await settings(page);
+  await button(page, "Change").click();
+  await expect(page.getByText("Press the new keys.")).toBeVisible();
+  await page.keyboard.down("Control");
+  await page.keyboard.down("Alt");
+  await page.evaluate(() =>
+    dispatchEvent(
+      new KeyboardEvent("keyup", {
+        code: "F9",
+        key: "F9",
+        ctrlKey: true,
+        altKey: true,
+      }),
+    ),
+  );
+  const taken = page.getByText(
+    /^Another app already uses (Ctrl\+Alt|Control\+Option)\+F9\.$/,
+  );
+  await expect(taken).toBeVisible();
+  await page.keyboard.up("Alt");
+  await page.keyboard.up("Control");
+  await expect(taken).toBeVisible();
+  // It's still choosing, and the message goes with the next keys.
+  await page.keyboard.press("Control+Alt+d");
+  await expect(button(page, "Change")).toBeVisible();
+  await expect(taken).toBeHidden();
+  expect(await page.evaluate(() => fake.shortcuts)).toEqual(["Ctrl+Alt+D"]);
 });
 
 test("leaving the window while choosing keeps the old shortcut", async ({

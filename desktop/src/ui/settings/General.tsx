@@ -3,6 +3,7 @@ import * as platform from "#platform";
 import {
   acceptableShortcut,
   heldModifiers,
+  isModifier,
   shortcutFromKey,
 } from "../../shortcuts.ts";
 import { Choice, ConfirmButton, Option, Switch } from "../controls.tsx";
@@ -181,29 +182,41 @@ function ShortcutOption() {
   };
   const stop = () => {
     setPressed(null);
+    setProblem(null);
     void app.keepShortcut();
   };
 
   useEffect(() => {
     if (!choosing) return;
+    const inUse = (name: string) =>
+      `Another app already uses ${platform.shortcutName(name)}.`;
+    const wentDown = new Set<string>();
     let next: string | null = null;
     const down = (event: KeyboardEvent) => {
       event.preventDefault();
       event.stopPropagation();
+      if (event.repeat) return;
       if (event.key === "Escape") {
         stop();
         return;
       }
+      wentDown.add(event.code);
       const chosen = shortcutFromKey(event);
       if (chosen && acceptableShortcut(chosen)) next = chosen;
-      else if (!event.repeat && heldModifiers(event).length === 0)
-        setProblem(platform.shortcutRule);
+      setProblem(
+        chosen || isModifier(event.code) ? null : platform.shortcutRule,
+      );
       setPressed(next ?? heldModifiers(event).join("+"));
     };
     const up = async (event: KeyboardEvent) => {
       event.preventDefault();
       event.stopPropagation();
+      // The app that has this shortcut got the key when it went down. YapYap
+      // only sees it come up.
+      const taken = wentDown.has(event.code) ? null : shortcutFromKey(event);
+      if (taken) setProblem(inUse(taken));
       if (heldModifiers(event).length > 0) return;
+      wentDown.clear();
       if (!next) {
         setPressed("");
         return;
@@ -213,11 +226,7 @@ function ShortcutOption() {
       next = null;
       const worked = await app.changeShortcut(wanted);
       setPressed(null);
-      setProblem(
-        worked
-          ? null
-          : `Another app already uses ${platform.shortcutName(wanted)}.`,
-      );
+      setProblem(worked ? null : inUse(wanted));
     };
     addEventListener("keydown", down, true);
     addEventListener("keyup", up, true);
