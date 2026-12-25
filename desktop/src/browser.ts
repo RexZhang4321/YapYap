@@ -1,5 +1,6 @@
 // What only the page itself can do: storage, focus and typing.
 import type { Browser } from "./app.ts";
+import { apartFrom } from "./format.ts";
 
 /** The text box that has the cursor. Password boxes never get dictated words. */
 function focusedBox(): HTMLInputElement | HTMLTextAreaElement | null {
@@ -13,9 +14,11 @@ function focusedBox(): HTMLInputElement | HTMLTextAreaElement | null {
 export const browser: Browser = {
   storage: localStorage,
   typeAtCursor(text) {
-    if (!focusedBox()) return false;
+    const box = focusedBox();
+    if (!box) return false;
+    const before = box.value.slice(0, box.selectionStart ?? 0);
     // Unlike setting the value, this can be undone and is noticed by React.
-    return document.execCommand("insertText", false, text);
+    return document.execCommand("insertText", false, apartFrom(before, text));
   },
   inFront: () => document.hasFocus(),
   async microphoneName(browserId) {

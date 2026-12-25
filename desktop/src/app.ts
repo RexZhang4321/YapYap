@@ -94,7 +94,7 @@ export class App {
   started = false;
   /** The first-run steps are on screen. */
   firstRun: boolean;
-  /** A dictation has worked since the first-run steps appeared. */
+  /** Words have landed somewhere since the first-run steps appeared. */
   tried = false;
   microphones: Microphones | null = null;
   microphoneTest: MicrophoneTest | null = null;
@@ -150,7 +150,10 @@ export class App {
         },
         level: (rms) => this.hear(rms),
         typeHere: (text) => this.typeHere(text),
-        worked: () => this.worked(),
+        worked: () => {
+          this.key = "working";
+        },
+        placed: () => this.placed(),
         problem: (code) => this.learnFrom(code),
         log: (event) => this.log(event),
         changed: () => this.changed(),
@@ -479,8 +482,7 @@ export class App {
     if (this.key === "saved") void this.dictations.retry();
   }
 
-  private worked() {
-    this.key = "working";
+  private placed() {
     if (!this.firstRun) return;
     this.tried = true;
     // They may just close the window now. That's fine too.
@@ -614,9 +616,13 @@ export class App {
   /** Puts words into YapYap's own window, when that is in front. */
   private typeHere(text: string): boolean {
     if (!this.browser.inFront()) return false;
-    // Without a text box they are in the list, right there to copy.
-    if (!this.browser.typeAtCursor(text)) this.practice?.(text);
-    return true;
+    if (this.browser.typeAtCursor(text)) return true;
+    if (this.practice) {
+      this.practice(text);
+      return true;
+    }
+    // Without a text box they are in the list, if that's on screen.
+    return this.screen === "home" && !this.firstRun;
   }
 
   async copy(text: string, entry?: Entry): Promise<boolean> {

@@ -1,7 +1,9 @@
-//! Tells whether the keyboard focus is on something that clearly can't take
-//! text, such as the desktop, a file list or a web page with no box selected.
-//! Reads only the focused element's type, never its text or name. Anything it
-//! isn't sure about counts as somewhere to paste.
+//! Asks the app in front two things about what has the keyboard focus.
+//!
+//! Whether it clearly can't take text, such as the desktop, a file list or a
+//! web page with no box selected. Anything uncertain counts as somewhere to
+//! paste. And which character is in front of the cursor, so that words pasted
+//! after others get a space. Nothing else is read, and never in password boxes.
 use std::sync::mpsc;
 use std::time::Duration;
 use windows::Win32::System::Com::{
@@ -11,6 +13,8 @@ use windows::Win32::UI::Accessibility::*;
 
 /// How long a slow app may take to describe its focus before it's trusted.
 const PATIENCE: Duration = Duration::from_millis(500);
+/// The same for the character. Finished words don't wait long for a space.
+const SPACE_PATIENCE: Duration = Duration::from_millis(150);
 /// Bounds UI Automation's own calls, so a hung app can't keep the thread.
 const CALL_TIMEOUT_MS: u32 = 1_000;
 
@@ -73,7 +77,12 @@ fn rejects_text(kind: UIA_CONTROLTYPE_ID, read_only: Option<bool>) -> bool {
     .contains(&kind)
 }
 
-fn focused_element_rejects_text() -> Option<bool> {
+/// Asks on a thread of its own, because another app may never answer. None if
+/// it doesn't in time.
+fn ask<T: Send + 'static>(
+    patience: Duration,
+    question: impl FnOnce(&IUIAutomationElement) -> Option<T> + Send + 'static,
+) -> Option<T> {
     struct Apartment(bool);
     impl Drop for Apartment {
         fn drop(&mut self) {
@@ -82,22 +91,23 @@ fn focused_element_rejects_text() -> Option<bool> {
             }
         }
     }
-    unsafe {
+    let answer = move || unsafe {
         // Declared first, so the COM objects below are released before it.
         let _apartment = Apartment(CoInitializeEx(None, COINIT_MULTITHREADED).is_ok());
         let automation: IUIAutomation2 =
             CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
         let _ = automation.SetConnectionTimeout(CALL_TIMEOUT_MS);
         let _ = automation.SetTransactionTimeout(CALL_TIMEOUT_MS);
-        let element = automation.GetFocusedElement().ok()?;
-        let kind = element.CurrentControlType().ok()?;
-        let read_only = element
-            .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-            .and_then(|value| value.CurrentIsReadOnly())
-            .ok()
-            .map(|value| value.as_bool());
-        Some(rejects_text(kind, read_only))
-    }
+        question(&automation.GetFocusedElement().ok()?)
+    };
+    let (send, receive) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("yapyap-focus".into())
+        .spawn(move || {
+            let _ = send.send(answer());
+        })
+        .ok()?;
+    receive.recv_timeout(patience).ok()?
 }
 
 /// True only when nothing that takes text has the focus. Blocks for up to
@@ -106,13 +116,38 @@ pub(crate) fn nowhere_to_type(window: isize, focus: isize) -> bool {
     if shell_surface(&class_name(window), &class_name(focus)) {
         return true;
     }
-    let (send, receive) = mpsc::channel();
-    let asked = std::thread::Builder::new()
-        .name("yapyap-focus".into())
-        .spawn(move || {
-            let _ = send.send(focused_element_rejects_text());
-        });
-    asked.is_ok() && matches!(receive.recv_timeout(PATIENCE), Ok(Some(true)))
+    ask(PATIENCE, |element| unsafe {
+        let kind = element.CurrentControlType().ok()?;
+        let read_only = element
+            .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            .and_then(|value| value.CurrentIsReadOnly())
+            .ok()
+            .map(|value| value.as_bool());
+        Some(rejects_text(kind, read_only))
+    }) == Some(true)
+}
+
+/// The character in front of the cursor or the selected text. None at the start,
+/// or where the app doesn't say. Blocks for up to `SPACE_PATIENCE`.
+pub(crate) fn character_before_cursor() -> Option<char> {
+    ask(SPACE_PATIENCE, |element| unsafe {
+        if element.CurrentIsPassword().ok()?.as_bool() {
+            return None;
+        }
+        let pattern = element
+            .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+            .ok()?;
+        let range = pattern.GetSelection().ok()?.GetElement(0).ok()?;
+        let (start, end) = (TextPatternRangeEndpoint_Start, TextPatternRangeEndpoint_End);
+        range.MoveEndpointByRange(end, &range, start).ok()?;
+        let moved = range.MoveEndpointByUnit(start, TextUnit_Character, -1);
+        // Some browsers go on into the page in front of the text box.
+        let outside = range.CompareEndpoints(start, &pattern.DocumentRange().ok()?, start);
+        if moved.ok()? == 0 || outside.ok()? < 0 {
+            return None;
+        }
+        range.GetText(8).ok()?.to_string().chars().next_back()
+    })
 }
 
 #[cfg(test)]

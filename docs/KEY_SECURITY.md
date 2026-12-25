@@ -2,7 +2,7 @@
 
 ## Storage and use
 
-YapYap stores the user's key only in the system credential store at `com.jingxuan-zhang.yapyap/openai-api-key`: a generic credential in Windows Credential Manager, or a generic password with that service name in the macOS Keychain. The target matches the app identifier. No raw-key getter is registered as a Tauri command. The UI gets saved-key presence and fixed operation results, clears the input before invoking Save, and displays only explicitly recognized error codes. Unknown IPC errors are not rendered or logged.
+YapYap stores the user's key only in the system credential store at `com.jingxuan-zhang.yapyap/openai-api-key`: a generic credential in Windows Credential Manager, or a generic password with that service name in the macOS Keychain. The target matches the app identifier. No raw-key getter is registered as a Tauri command. A new key goes from the input to native code once: native code asks OpenAI whether it works, with a request that costs nothing, and stores it unless OpenAI turns it down. If OpenAI can't be reached, the key is stored and checked later. The UI gets saved-key presence and fixed operation results, clears the input before invoking Save, and turns result codes into its own sentences. Unknown codes get a general sentence and are neither shown nor logged.
 
 Rust uses the key in the Authorization header for HTTPS requests and the live WebSocket to the fixed `api.openai.com` host. The three model ids are compiled into the app, and requests still go only to `api.openai.com`. Certificate verification remains enabled and redirects are disabled. Provider failure bodies are not returned to the UI. Credential reads and explicitly owned temporary secret buffers are wiped on drop; WinHTTP headers reserve their entire allocation before the secret is copied, including any Content-Type header. The streaming client's Authorization HeaderValue is marked sensitive so its debug representation is redacted; third-party handshake/header/TLS allocations are not guaranteed to be wiped.
 
@@ -29,8 +29,10 @@ python desktop/scripts/test-audit-key-leaks.py
 From `desktop/`:
 
 ```powershell
-node --experimental-strip-types --test scripts/api-key-privacy.test.mjs
+npm run test:ui -- -g "a key is checked"
 ```
+
+It checks that a key leaves the input at once and then appears nowhere in the window or its storage.
 
 From `desktop/src-tauri/`:
 

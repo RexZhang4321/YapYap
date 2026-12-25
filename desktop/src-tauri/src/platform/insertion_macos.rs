@@ -9,7 +9,7 @@
 use crate::platform::app_control_macos as app_control;
 use crate::platform::clipboard_shared::{restore_if_owned, ClipboardAdapter};
 use crate::platform::insertion_shared::{
-    code, validate_text, Backup, DestinationAdapter, InsertionResult, Targets,
+    apart_from, code, validate_text, Backup, DestinationAdapter, InsertionResult, Targets,
 };
 use core_foundation::{
     base::{CFEqual, CFGetTypeID, CFRelease, CFRetain, CFTypeRef, TCFType},
@@ -35,6 +35,8 @@ const PASTE_SETTLE: Duration = Duration::from_millis(250);
 const TURN_PATIENCE: Duration = Duration::from_secs(5);
 const KEYS_PATIENCE: Duration = Duration::from_secs(4);
 const MODIFIERS: u64 = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20); // Shift/Control/Option/Command
+/// kAXValueCFRangeType
+const AX_RANGE: u32 = 4;
 const AX_UNSUPPORTED: i32 = -25205;
 const AX_NO_VALUE: i32 = -25212;
 // A cold Electron tree took about 1.5 s to appear in manual checks, and Chrome
@@ -59,9 +61,16 @@ extern "C" {
         name: CFTypeRef,
         value: *mut CFTypeRef,
     ) -> i32;
+    fn AXUIElementCopyParameterizedAttributeValue(
+        element: CFTypeRef,
+        name: CFTypeRef,
+        parameter: CFTypeRef,
+        value: *mut CFTypeRef,
+    ) -> i32;
     fn AXUIElementSetAttributeValue(element: CFTypeRef, name: CFTypeRef, value: CFTypeRef) -> i32;
     fn AXValueGetTypeID() -> usize;
     fn AXValueGetValue(value: CFTypeRef, kind: u32, output: *mut c_void) -> u8;
+    fn AXValueCreate(kind: u32, input: *const c_void) -> CFTypeRef;
 }
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
@@ -188,11 +197,7 @@ fn on_main<T: Send + 'static>(
         .map_err(|_| code::APP_UNAVAILABLE.to_string())?
 }
 
-fn copy_attribute(element: &OwnedCf, name: &str) -> Result<OwnedCf, i32> {
-    let name = CFString::new(name);
-    let mut value = ptr::null();
-    let status =
-        unsafe { AXUIElementCopyAttributeValue(element.raw(), name.as_CFTypeRef(), &mut value) };
+fn answer(status: i32, value: CFTypeRef) -> Result<OwnedCf, i32> {
     if status != 0 {
         if !value.is_null() {
             unsafe {
@@ -203,18 +208,27 @@ fn copy_attribute(element: &OwnedCf, name: &str) -> Result<OwnedCf, i32> {
     }
     unsafe { OwnedCf::new(value) }.map_err(|_| AX_NO_VALUE)
 }
+fn copy_attribute(element: &OwnedCf, name: &str) -> Result<OwnedCf, i32> {
+    let name = CFString::new(name);
+    let mut value = ptr::null();
+    let status =
+        unsafe { AXUIElementCopyAttributeValue(element.raw(), name.as_CFTypeRef(), &mut value) };
+    answer(status, value)
+}
 /// Another element, such as the focused window or control.
 fn element(owner: &OwnedCf, name: &str) -> Option<OwnedCf> {
     copy_attribute(owner, name)
         .ok()
         .filter(|value| unsafe { CFGetTypeID(value.raw()) == AXUIElementGetTypeID() })
 }
-fn text_attribute(element: &OwnedCf, name: &str) -> Option<String> {
-    let value = copy_attribute(element, name).ok()?;
+fn text(value: &OwnedCf) -> Option<String> {
     unsafe {
         (CFGetTypeID(value.raw()) == CFString::type_id())
             .then(|| CFString::wrap_under_get_rule(value.raw() as CFStringRef).to_string())
     }
+}
+fn text_attribute(element: &OwnedCf, name: &str) -> Option<String> {
+    text(&copy_attribute(element, name).ok()?)
 }
 /// Offsets only: never AXValue, AXSelectedText or window titles.
 fn selection(focus: &OwnedCf) -> Option<Range> {
@@ -222,9 +236,37 @@ fn selection(focus: &OwnedCf) -> Option<Range> {
     let mut range = Range::default();
     let read = unsafe {
         CFGetTypeID(value.raw()) == AXValueGetTypeID()
-            && AXValueGetValue(value.raw(), 4, &mut range as *mut _ as _) != 0
+            && AXValueGetValue(value.raw(), AX_RANGE, &mut range as *mut _ as _) != 0
     };
     (read && range.location >= 0 && range.length >= 0).then_some(range)
+}
+/// The character in front of the cursor or the selected text, so that words
+/// pasted after others get a space. The only text read here, and never in
+/// password boxes.
+fn character_before_cursor(target: &Target) -> Option<char> {
+    let (focus, selection) = (target.focus.as_ref()?, target.selection?);
+    let secure = ["AXRole", "AXSubrole"]
+        .iter()
+        .any(|name| text_attribute(focus, name).is_some_and(|role| role == "AXSecureTextField"));
+    if secure || selection.location == 0 {
+        return None;
+    }
+    let range = Range {
+        location: selection.location - 1,
+        length: 1,
+    };
+    let name = CFString::new("AXStringForRange");
+    let mut value = ptr::null();
+    let status = unsafe {
+        let range = OwnedCf::new(AXValueCreate(AX_RANGE, &range as *const _ as _)).ok()?;
+        AXUIElementCopyParameterizedAttributeValue(
+            focus.raw(),
+            name.as_CFTypeRef(),
+            range.raw(),
+            &mut value,
+        )
+    };
+    text(&answer(status, value).ok()?)?.chars().next_back()
 }
 fn frontmost() -> Result<*mut AnyObject, String> {
     unsafe {
@@ -682,6 +724,7 @@ async fn paste_words(
             .targets
             .pending(&session_id)?;
         NativeDestination::verify(&original)?;
+        let text = apart_from(character_before_cursor(&original), &text);
         let (restore, lost) = on_main(app, move |_| replace_clipboard(text))?;
         // Recheck after saving the clipboard, immediately before the paste.
         let verified = NativeDestination::verify(&original);

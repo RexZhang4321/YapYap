@@ -103,12 +103,12 @@ test("a new user gets through the first run without a mouse", async ({
   await page.evaluate(() =>
     fake.refuse("capture_dictation_target", "insertion_self_focused"),
   );
-  await page.keyboard.type("They said: ");
+  await page.keyboard.type("They said:");
   await say(page, "Hello there.");
   await expect(box).toHaveValue("They said: Hello there.");
   await expect(heading(page)).toHaveText("You're ready to talk.");
   await page.keyboard.press("ControlOrMeta+z");
-  await expect(box).toHaveValue("They said: ");
+  await expect(box).toHaveValue("They said:");
 
   await button(page, "Start using YapYap").focus();
   await page.keyboard.press("Enter");

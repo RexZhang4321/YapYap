@@ -8,6 +8,11 @@ const refused = (message) => ({
   pasteSent: false,
   message,
 });
+/** Pasting works (again). */
+const pastes = (w) => (_id, text) => {
+  w.native.pasted.push(text);
+  return { pasteAttempted: true, pasteSent: true, message: "insertion_pasted" };
+};
 const main = "Ctrl+Alt+F8";
 
 test("holding the shortcut, talking and letting go pastes the words once", async () => {
@@ -78,6 +83,18 @@ test("when the live words fail, the whole recording is used instead", async () =
   receive({ streamId: [...w.native.streams.keys()][0], kind: "error", code: "live_disconnected" });
   await w.release();
   assert.deepEqual(w.native.pasted, ["The whole recording."]);
+});
+
+test("the overlay keeps the words it had when the keys were let go", async () => {
+  const w = await open();
+  w.native.reply("live.finish", () => {});
+  await w.press();
+  await w.speak();
+  await w.hears("Let's meet");
+  await w.release();
+  assert.deepEqual([w.overlay.phase, w.overlay.text], ["working", "Let's meet"]);
+  await w.hears("Let's meet at ten.");
+  assert.equal(w.overlay.text, "Let's meet");
 });
 
 test("a connection that goes quiet is given up after a moment", async () => {
@@ -206,6 +223,46 @@ test("the next dictation can start while the last one is finishing, and words ke
   assert.deepEqual(w.app.dictations.entries.map((entry) => entry.text).sort(), ["First.", "Second."]);
 });
 
+test("words wait while the keys are held for the next dictation", async () => {
+  const w = await open();
+  const waiting = [];
+  w.native.reply("live.finish", (id) => void waiting.push(id));
+  await w.talk();
+  await w.press();
+  w.native.finishWords(waiting[0], "First.");
+  await settle();
+  await w.speak(10);
+  await w.clock.advance(100);
+  assert.equal(w.native.count("paste"), 0, "the keys would get mixed up with the paste's");
+  await w.release();
+  await w.clock.advance(20);
+  assert.deepEqual(w.native.pasted, ["First."]);
+  assert.ok(w.app.dictations.last.total < 1000, "nobody waited for it");
+  w.native.finishWords(waiting[1], "Second.");
+  await settle();
+  assert.deepEqual(w.native.pasted, ["First.", "Second."]);
+});
+
+test("a question about words that came up during the next dictation is still asked", async () => {
+  const w = await open();
+  const waiting = [];
+  w.native.reply("live.finish", (id) => void waiting.push(id));
+  await w.talk();
+  await w.press();
+  w.native.finishWords(waiting[0], "First.");
+  await w.speak();
+  w.native.reply("paste", refused("insertion_focus_changed"));
+  await w.release();
+  await w.clock.advance(20);
+  w.native.reply("paste", pastes(w));
+  w.native.finishWords(waiting[1], "Second.");
+  await settle();
+  assert.deepEqual(w.native.pasted, ["Second."]);
+  assert.equal(w.overlay.text, "You clicked somewhere else.");
+  await w.tap();
+  assert.deepEqual(w.native.pasted, ["Second.", "First."]);
+});
+
 test("words don't wait forever for earlier ones", async () => {
   const w = await open({ preferences: { welcomed: true, check: "never" } });
   const waiting = [];
@@ -224,6 +281,7 @@ test("pressing again when letting go was missed starts a new dictation", async (
   await w.press();
   await w.speak();
   await w.release();
+  await w.clock.advance(20);
   assert.equal(w.native.pasted.length, 2);
   assert.equal(w.app.dictations.active.length, 0);
 });
@@ -306,10 +364,7 @@ test("with nowhere to paste, the words wait and the shortcut pastes them", async
   assert.equal(w.overlay.keys.length, 3);
   assert.equal(w.native.unfinished.at(-1), true);
 
-  w.native.reply("paste", (_id, text) => {
-    w.native.pasted.push(text);
-    return { pasteAttempted: true, pasteSent: true, message: "insertion_pasted" };
-  });
+  w.native.reply("paste", pastes(w));
   await w.press();
   assert.equal(w.overlay.text, "Nowhere to paste that.", "it stays while a tap may still become talking");
   await w.clock.advance(100);
@@ -336,10 +391,7 @@ test("keys held a little long, without talking, still paste the waiting words", 
   const w = await open();
   w.native.reply("paste", refused("insertion_nowhere_to_paste"));
   await w.talk("Waiting words.");
-  w.native.reply("paste", (_id, text) => {
-    w.native.pasted.push(text);
-    return { pasteAttempted: true, pasteSent: true, message: "insertion_pasted" };
-  });
+  w.native.reply("paste", pastes(w));
   await w.talk("", { level: room });
   assert.deepEqual(w.native.pasted, ["Waiting words."]);
 });

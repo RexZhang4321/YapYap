@@ -41,7 +41,7 @@ If your change touches recording, the overlay, insertion or the clipboard, also 
 These keep YapYap's privacy promises intact. A pull request that breaks one won't be merged.
 
 - **Never log or display the API key, audio or dictated text.** That includes error messages from OpenAI, which can echo request content. Map failures to fixed error codes instead.
-- **Keep audio in memory.** Don't write recordings or transcripts to disk. The one exception is when the user chooses **Download WAV**.
+- **Keep audio in memory.** Don't write recordings or transcripts to disk. The one exception is when the user saves a recording in Downloads.
 - **Only native code reads the key.** Don't add a Tauri command that returns it to the UI.
 - **The webviews make no network requests.** Calls to OpenAI go through Rust. The Content Security Policy enforces this, so don't loosen it.
 - **Respect the order of trust:** original audio › canonical transcript › cleaned transcript › live preview. Live words are never inserted automatically.

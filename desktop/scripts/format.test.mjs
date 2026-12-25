@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
-import { ago, clock, seconds, waveform } from "../src/format.ts";
+import { ago, apartFrom, clock, seconds, waveform } from "../src/format.ts";
 import { loudness } from "../src/voiceBars.ts";
 
 test("times read the way people say them", () => {
@@ -28,4 +29,17 @@ test("a waveform keeps the loudest moments and fits any length", () => {
   assert.deepEqual(waveform([0, 1, 0, 0, 0.5, 0], 3, (rms) => rms), [1, 0, 0.5]);
   assert.equal(loudness(0), 0);
   assert.equal(loudness(1), 1);
+});
+
+test("words get a space only where they would stick to others, as in native code", () => {
+  const source = readFileSync(
+    new URL("../src-tauri/src/platform/insertion_shared.rs", import.meta.url),
+    "utf8",
+  );
+  // The cases of the native test: what is before the cursor, the words, and the result.
+  const cases = [...source.matchAll(/\((None|Some\('(.+?)'\)), "(.*?)", "(.*?)"\),/g)];
+  assert.ok(cases.length > 15);
+  const text = (rust = "") => rust.replaceAll("\\n", "\n");
+  for (const [, , before, words, expected] of cases)
+    assert.equal(apartFrom(text(before), text(words)), text(expected), `after "${before}"`);
 });

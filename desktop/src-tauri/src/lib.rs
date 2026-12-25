@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use tauri::{Manager, WindowEvent};
+use tauri::{window::Color, Manager, Theme, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_window_state::StateFlags;
 
 mod audio_capture;
@@ -44,6 +44,16 @@ fn present_main_window(app: &tauri::AppHandle, in_background: bool) {
 
 struct Launch {
     in_background: bool,
+}
+
+/// What shows before the page is drawn, and at the edges while the window
+/// grows. The same colours as `--win` in styles.css.
+fn paint_behind_page(window: &WebviewWindow, theme: Theme) {
+    let color = match theme {
+        Theme::Dark => Color(0x17, 0x21, 0x24, 0xff),
+        _ => Color(0xff, 0xff, 0xff, 0xff),
+    };
+    let _ = window.set_background_color(Some(color));
 }
 
 /// The frontend has drawn its first screen.
@@ -142,12 +152,19 @@ pub fn run() {
             if let Ok(dir) = app.path().app_data_dir() {
                 personalization::init(dir);
             }
-            if let Some(window) = app.get_webview_window("overlay") {
-                overlay::prepare(&window)?;
-            }
             menus::build(app)?;
             let in_background = system::opened_at_login();
             app.manage(Launch { in_background });
+            // Their pages call commands as soon as they load, which can be before
+            // the next window exists. So everything commands need comes first.
+            for config in app.config().app.windows.clone() {
+                let window = WebviewWindowBuilder::from_config(app, &config)?.build()?;
+                if window.label() == "overlay" {
+                    overlay::prepare(&window)?;
+                } else {
+                    paint_behind_page(&window, window.theme().unwrap_or(Theme::Light));
+                }
+            }
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(PRESENT_ANYWAY).await;
@@ -158,17 +175,23 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                if window.label() == "overlay" {
-                    // Resolve the WebView window for the explicit native hide.
-                    if let Some(overlay_window) = window.app_handle().get_webview_window("overlay")
-                    {
-                        let _ = overlay::hide(&overlay_window);
+            let overlay = window.label() == "overlay";
+            let webview = || window.app_handle().get_webview_window(window.label());
+            match event {
+                WindowEvent::CloseRequested { api, .. } => {
+                    api.prevent_close();
+                    if !overlay {
+                        menus::hide_main_window(window);
+                    } else if let Some(webview) = webview() {
+                        let _ = overlay::hide(&webview);
                     }
-                } else {
-                    menus::hide_main_window(window);
                 }
+                WindowEvent::ThemeChanged(theme) if !overlay => {
+                    if let Some(webview) = webview() {
+                        paint_behind_page(&webview, *theme);
+                    }
+                }
+                _ => {}
             }
         })
         .build(tauri::generate_context!())

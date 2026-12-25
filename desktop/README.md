@@ -44,7 +44,7 @@ Microphone and physical-shortcut acceptance are separate probes.
 
 To launch the native client from the repository root, run `cd desktop`, then `npm run tauri -- dev`. Tauri starts Vite automatically; do not start a separate `npm run dev` first. If startup reports **Port 1420 is already in use**, stop the earlier Vite/Tauri terminal with Ctrl+C and retry. `npm run dev` alone is only the browser frontend and does not provide native dictation capabilities.
 
-Opening the native app again restores and focuses its existing window, including when it is minimized or hidden in the tray. Closing the main window keeps dictation active; use the tray's **Quit** command to exit. Quit before switching between an installed build and a development build, which share the same app identity. The browser recovery fixture has a separate Vite dependency cache, so its tests can run alongside the native development client without invalidating the floating overlay's modules.
+Opening the native app again restores and focuses its existing window, including when it is minimized or hidden in the tray. Closing the main window keeps dictation active; use the tray's **Quit** command to exit. Quit before switching between an installed build and a development build, which share the same app identity.
 
 ## Frontend development
 
@@ -52,7 +52,7 @@ Platform differences are selected at build time. Frontend code imports ordinary
 named exports from `#platform`, for example:
 
 ```ts
-import { formatShortcut, pasteShortcut, showOverlayFixture } from "#platform";
+import { asksToType, shortcutName, systemSettings } from "#platform";
 ```
 
 `platform.config.mjs` configures Vite to resolve that import to
@@ -60,8 +60,8 @@ import { formatShortcut, pasteShortcut, showOverlayFixture } from "#platform";
 `platform.unsupported.ts`. Tauri's `TAURI_ENV_PLATFORM` chooses the target during
 native builds; the build machine's OS is only a fallback for standalone Vite.
 There is no runtime platform detection, adapter object or capability-query IPC.
-Both entry points render immediately. TypeScript checks every implementation
-against the named-export contract in `src/platform/platform.d.ts`.
+TypeScript checks every implementation against the named-export contract in
+`src/platform/platform.d.ts`.
 
 For frontend-only builds or browser development, an explicit selection is useful:
 
@@ -76,77 +76,75 @@ native executable. Node's package-import conditions select the same modules for
 unbundled tests; `npm test` uses the Windows condition for the shared regressions
 and also verifies the other module selections and production bundle contents.
 
-The Mac module exposes the probe notice and overlay fixture controls; Windows
-omits them. Displayed Command/Option/Windows labels are presentation: preferences
-and shortcut registration retain canonical `Ctrl`/`Alt`/`Super` accelerators.
-Future features should add named exports to the contract and each implementation,
-with native support verified before enabling their build-specific UI flags.
-Rust retains compile-time backend selection in `src-tauri/src/platform/mod.rs`;
-native command authorization remains independent of frontend flags.
+The modules hold only words and small differences, such as how shortcuts are
+written and whether the system asks before an app may type in others.
+Preferences and shortcut registration keep canonical `Ctrl`/`Alt`/`Super`
+accelerators. Rust selects its backends at compile time in
+`src-tauri/src/platform/mod.rs`.
 
-Windows and macOS both capture through `start_native_capture`. The original PCM
-stays in Rust (`pcm_buffer`). The page receives input levels, then one in-memory
-WAV for playback, Download WAV, and final transcription. Live upload pulls
-24 kHz PCM16 slices from that buffer. The WebView AudioWorklet remains only on
-the unsupported build. A physical Windows microphone is not covered by the
-automated tests.
+The app has two windows, `index.html` (main) and `overlay.html`. The main
+window's page runs for as long as YapYap does, also while its window is closed,
+and holds all the logic. It is plain TypeScript without React:
 
-Both windows use React 19 and TypeScript, built with Vite. `index.html` and `overlay.html` mount separate React roots; their existing CSS and native Tauri capabilities remain in place.
+| File | What it does |
+| --- | --- |
+| `src/app.ts` | The window's state and everything a user can do. |
+| `src/dictations.ts` | All dictations: the shortcut, the order of pastes, kept recordings, the list, notices. |
+| `src/dictation.ts` | One dictation, from the first sound to its final words. |
+| `src/recorder.ts`, `src/liveTranscription.ts` | The microphone and the live connection. The sound stays in Rust (`pcm_buffer.rs`). |
+| `src/homeView.ts`, `src/overlayView.ts` | Which one thing the headline and the overlay show. |
+| `src/messages.ts` | The sentences for native result codes. |
+| `src/native.ts` | Every native command, typed. `native-contract.test.mjs` compares it with `lib.rs`. |
 
-- `src/ui/App.tsx` composes the main window and owns Settings navigation and native dialog refs.
-- `src/ui/Home.tsx`, `SettingsContent.tsx`, `ApiKeySettings.tsx`, `SessionRecovery.tsx`, and `RetainedList.tsx` contain the feature components. Retained rows use session IDs as React keys to preserve expansion and focus during updates.
-- `src/ui/store.ts` exposes cached view snapshots through React's `useSyncExternalStore`; `View.tsx` binds typed HTML props, controlled inputs, status text, and controller actions. Initial display values live in `initialState.ts`. Add new UI features in these components, using local React state for presentation and extending the store only when session logic needs to publish a value.
-- `src/dictationController.ts` owns the application session for the lifetime of the WebView. React renders its state; component renders and refreshes do not register another global shortcut or start another recorder. Native refs are used for playback, modal dialogs, and focus. The recording, transport, transcription, and recovery modules retain their existing responsibilities.
-- `src/overlay.tsx` renders the passive overlay and disposes its event subscription on unmount. Revision checks, provisional-text separation, and scrolling to the latest words remain in place.
+`src/ui/` draws the main window with React 19 and reads the state through
+`useApp`. `src/overlay.ts` and `src/pill.ts` draw the overlay without React. The
+overlay's native window has a fixed size and lets clicks through; only the pill
+inside it moves. Colours, type and spacing are in `src/styles.css`, for light
+and dark. No styles in the HTML: the Content Security Policy forbids them.
 
-API-key drafts stay in an uncontrolled password input and are cleared synchronously before IPC. They never enter shared view snapshots or persisted preferences.
+API-key drafts stay in an uncontrolled password input and are cleared before
+they are sent to native code. They never enter the app's state or preferences.
 
-Use `npm run dev` for browser development, `npm run build` for TypeScript checking and both production entry points, and `npm test` for the session and view-store regressions. `npm run test:ui` runs the rendered React checks using installed Google Chrome and a local fixture server on port 1424. These checks stub credentials, microphone, provider, clipboard, shortcuts, and insertion; they make no provider requests or native paste operations. Windows tray, physical-microphone, focus preservation, and real insertion acceptance still require the native checks below. `npm run format:ui` formats the React UI sources.
+## Tests
 
-The rendered suite uses separately compiled Windows/Mac fixtures on ports
-1424/1425 with independent Vite aliases and caches. Set `YAPYAP_UI_CHANNEL`
-to choose another Playwright browser channel. These platform builds prove view
-behavior, not native Windows execution or physical Mac input.
+- `npm test` runs the logic with the Windows modules, `npm run test:macos` with
+  the Mac ones. Time, the microphone and native code are faked, so nothing waits.
+- `npm run test:ui` builds both platforms for production, serves them on ports
+  1424 and 1425 under the app's own security policy, and drives them in
+  installed Google Chrome with a real mouse and keyboard. Only native code is
+  faked. Set `YAPYAP_UI_CHANNEL` for another browser, such as `msedge`.
+- `cargo test --lib --locked` and `cargo fmt --check`, from `src-tauri/`.
+- `npm run test:group3` runs all of these and the search for leaked keys. Add
+  `-- --quick` for logic and native code only, or `-- --native-probes` to also
+  try the credential store with a disposable item, OpenAI with an invalid key,
+  and on the Mac a disposable microphone that is unplugged while recording.
 
-## Developer diagnostics and verification
+Regular tests use fixtures and make no requests to OpenAI. Real requests are
+opt-in (`cargo test -- --ignored`) and may cost money. Tests marked as using the
+real clipboard replace what is on it for a moment. `npm run format:ui` formats
+the front end.
 
-Run `npm run test:group3` for the deterministic Group 3 session tests under
-both platform selections, the host's native tests, rendered Windows and Mac
-fixture checks, and the pattern-only key audit with its scanner tests. Add
-`-- --quick` to run only the session and native tests. Native tests use the
-locked Cargo dependencies offline and local loopback peers. These checks use
-fixtures, make no provider requests, and
-do not establish packaged microphone, OS shortcut, or external paste behavior.
-Add `-- --native-probes` to also exercise the host's credential store with a
-disposable item and the HTTPS client against OpenAI with an invalid fixture
-key; these read no saved key and make no billable request. On Mac it also
-records from the default microphone through a disposable aggregate device,
-selects it by name, unplugs it mid-capture and checks that capture ends,
-flushes and restarts; the terminal needs microphone permission.
+None of this proves that pasting, shortcuts or the overlay work with other apps.
+Try those in the real app, with the
+[Windows regression checklist](../docs/dev/verification/windows-regression-verification.md)
+and the [macOS probes](../docs/dev/MACOS_PROBES.md) as reminders of what can break.
 
-Open **Settings → Developer diagnostics** for the optional live/transcription and insertion test modes, microphone level/metadata, latency, and fixed event logs. This area is closed by default. Leave **Shortcut test mode** on **Dictate and insert** for normal use; live test mode intentionally retains audio and does not insert on release.
-
-The main window shows **Processing time** after release: audio preparation, final transcription request, cleanup request, destination check, paste/clipboard restoration, and total elapsed time after release. Running durations refresh every 250 ms; completed values remain until the next dictation or discard. Disabled or unreached stages show Skipped; failures and stopped waits keep their elapsed durations. Explicit retries show their own attempt totals. Request timings cover the frontend/native round trip, upload, provider processing, response reading and validation; they do not separate network time from model time. Timings use a monotonic clock and remain in memory only. They are not exported as telemetry or retained with earlier transcript results.
-
-Regular checks are `npm test`, `npm run build`, and, from `src-tauri/`, `cargo test --lib --offline` plus `cargo fmt --check`. Regular tests use local fixtures and make no provider requests. Real-provider checks are opt-in (`cargo test -- --ignored`) and may incur API usage. Native tray, microphone, global-shortcut and paste behavior is not covered by these suites; it is checked manually against the [Windows regression checklist](../docs/dev/verification/windows-regression-verification.md) and the [macOS probes](../docs/dev/MACOS_PROBES.md).
+**Settings › Advanced** helps with that: how long each step of the last dictation
+took, a paste test that needs no recording, and a list of what happened lately,
+which never includes what was said.
 
 The per-task implementation and manual-check notes that used to follow here are in the [archived probe notes](https://github.com/RexZhang4321/YapYap/blob/a111e24/docs/archive/desktop-probe-notes.md).
 
 ## macOS insertion and clipboard notes
 
-Settings → Developer diagnostics → **Text insertion test** uses the configured
-hold/release shortcut and a fixed Unicode, multiline sample. Focus a disposable
-TextEdit document, VS Code Untitled editor, or browser text field before holding
-and releasing it. Allow **YapYap** in **System Settings → Privacy & Security →
-Accessibility** first; denied access refuses paste without changing the clipboard.
-A rebuilt ad-hoc app may need approval again. If Accessibility is already enabled
-but insertion still reports denied access, quit YapYap, remove its existing entry
-from the Accessibility list, add the current packaged `YapYap.app` again, enable
-it, and relaunch that exact app. macOS may require Touch ID or your login password
-for the permission change. The current probe bundle is at
-`src-tauri/target/release/bundle/macos/YapYap.app`; avoid rebuilding between granting
-access and completing acceptance. Check the actual running bundle rather than
-assuming another app with the same display name is the granted build.
+YapYap needs to be allowed under **System Settings → Privacy & Security**: in
+**Accessibility**, or from macOS 27.3 in the list where you choose **Override
+System Protections**. Without it, YapYap can only type into its own window. A
+rebuilt ad-hoc app may need approval again. If it is already allowed but pasting
+still fails, quit YapYap, remove its entry, add the current packaged
+`YapYap.app` again, and start that exact app. macOS may ask for Touch ID or your
+login password. Check which bundle is running rather than assuming another app
+with the same name is the allowed one.
 
 The probe config uses ad-hoc signing (`signingIdentity: "-"`). Its designated
 requirement identifies an exact binary, so rebuilding can change the permission
@@ -155,29 +153,20 @@ requirements](https://developer.apple.com/library/archive/documentation/Security
 Stable permission identity across updates requires consistent certificate signing;
 this is part of the trusted-distribution work after parity.
 
-VS Code may need its screen reader
-accessibility support enabled so it exposes the editor's text selection.
+Before pasting, the Mac adapter asks the app in front which window and text box
+have the focus and where the selection is, waits until no modifier key is down,
+and asks again right before sending Command+V. A different window, box or cursor
+position refuses the paste. An app that doesn't report a cursor, such as a
+terminal, still gets it, unless its focus clearly takes no text. For the space
+between two dictations it also reads the one character in front of the cursor;
+no other text and no window titles are read. A switch away and back between two
+checks can't be noticed, and sending the keys doesn't prove that the app
+accepted them.
 
-The Mac adapter captures the foreground application's Accessibility window/input,
-and selection offsets, waits up to 1.5 seconds for modifiers, then rechecks
-before sending Command+V. Missing selection information, a changed
-window/input/caret, a closed target or held modifiers refuses insertion.
-Only selection offsets and element identities are read; destination text and
-window titles are not read. Like Windows, a switch away and back between checks
-cannot be proven, and sending paste events does not prove the target accepted them.
-
-NSPasteboard backups retain each item's data formats in memory, including rich
-text, images and file URLs when readable. Unreadable data, promised files, more
-than 128 items/formats, or more than 64 MiB refuses automatic paste and safe Copy.
-**Copy test text** saves a backup; **Copy without backup** explicitly replaces
-unsupported content. **Restore previous clipboard** explicitly restores the
-backup, replacing the current contents. Automatic restoration waits 250 ms after
-paste, checks the change count and our text, and preserves a newer copy.
-NSPasteboard provides no system-wide clipboard lock or atomic conditional write;
-the adapter checks ownership immediately before mutations and serializes its own
-operations. Saved-output retries use the existing session recovery flow, capture
-a newly chosen target and never request another transcription or cleanup. A paste
-that may already have been sent permits manual recovery only.
+The clipboard is saved with all its formats, up to 256 MB, and put back 250 ms
+after the paste if nobody copied anything newer. File promises and unreadable
+formats can't be saved; the paste goes ahead and the overlay says so. NSPasteboard
+has no lock, so its change count is checked right before every write.
 
 Native adapters are selected at compile time. Mac AppKit/Accessibility/CGEvent
 code stays in `src-tauri/src/platform/insertion_macos.rs`; Windows uses

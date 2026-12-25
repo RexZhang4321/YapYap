@@ -46,13 +46,32 @@ test("a new user goes through the steps, and dictating completes the last one", 
     await w.app.allow("typing");
   }
   assert.equal(next(w.app), "try");
-  assert.notEqual(w.stored?.welcomed, true);
+  w.native.fail("rememberPlace", "insertion_nowhere_to_paste");
   await w.talk();
+  assert.equal(next(w.app), "try", "words that landed nowhere don't count");
+  assert.notEqual(w.stored?.welcomed, true);
+  w.native.reply("rememberPlace", null);
+  await w.tap();
   assert.equal(next(w.app), undefined);
   assert.equal(w.stored.welcomed, true, "closing the window now is fine too");
   assert.equal(w.app.firstRun, true, "but the steps stay until the user moves on");
   w.app.finishFirstRun();
   assert.equal(w.app.firstRun, false);
+});
+
+test("in YapYap's own window words need a text box, or the list on screen", async () => {
+  const w = await open();
+  w.native.fail("rememberPlace", "insertion_self_focused");
+  w.browser.front = true;
+  await w.talk();
+  assert.equal(w.overlay.phase, "done");
+  w.app.go("general");
+  await w.talk();
+  assert.equal(w.overlay.text, "Nowhere to paste that.");
+  w.browser.box = true;
+  await w.tap();
+  assert.equal(w.overlay.phase, "done");
+  assert.equal(w.browser.typed.length, 1);
 });
 
 test("someone who already used YapYap doesn't see the first-run steps", async () => {

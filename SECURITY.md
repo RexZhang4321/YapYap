@@ -25,7 +25,7 @@ You should hear back within a week. Once a fix is released, the advisory will be
 Things that matter most:
 
 - the API key leaving the OS credential store other than in requests to OpenAI. That includes logs, the UI layer, crash output, files on disk and IPC responses.
-- audio or transcripts being written to disk, sent to anyone other than OpenAI, or kept after the session is discarded. The one exception is a **Download WAV** that you chose yourself.
+- audio or transcripts being written to disk, sent to anyone other than OpenAI, or kept after the session is discarded. The one exception is a recording that you chose to save in Downloads.
 - script injection into either app window, or a way around the Content Security Policy.
 - text pasted into a different app or window than the one checked before pasting, or a newer clipboard copy being overwritten.
 

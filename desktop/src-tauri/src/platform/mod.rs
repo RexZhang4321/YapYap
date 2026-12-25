@@ -5,9 +5,9 @@ pub(crate) mod app_identity;
 pub(crate) mod clipboard_shared;
 pub(crate) mod field_reader;
 #[cfg(windows)]
-pub(crate) mod insertion_windows;
+mod focus_windows;
 #[cfg(windows)]
-mod nowhere_windows;
+pub(crate) mod insertion_windows;
 #[cfg(windows)]
 pub(crate) use insertion_windows as insertion;
 #[cfg(target_os = "macos")]
