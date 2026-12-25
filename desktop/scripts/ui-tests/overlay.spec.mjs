@@ -251,24 +251,46 @@ test("what comes next starts without the last tick", async ({ page }) => {
   }
 });
 
-test("the bars follow the voice, and rest without it", async ({ page }) => {
-  const tallest = () =>
-    page
-      .locator(".bars i")
-      .evaluateAll((bars) =>
-        Math.max(...bars.map((bar) => bar.getBoundingClientRect().height)),
-      );
-  await show(page, { phase: "listening" });
-  for (let i = 0; i < 5; i++)
-    await page.evaluate(() => fake.emit("voice-level", 0.15));
-  await expect.poll(tallest).toBeGreaterThan(12);
-  await show(page, {
-    phase: "notice",
-    text: "Didn't catch that. Try again.",
-    tone: "quiet",
+for (const reducedMotion of ["reduce", "no-preference"])
+  test(`the bars follow the voice, and rest without it (motion: ${reducedMotion})`, async ({
+    page,
+  }) => {
+    await page.emulateMedia({ reducedMotion });
+    const bars = () =>
+      page
+        .locator(".bars i:not(.outer)")
+        .evaluateAll((all) =>
+          all.map((bar) => bar.getBoundingClientRect().height),
+        );
+    const tallest = async () => Math.max(...(await bars()));
+    const hear = async (rms, tall) =>
+      expect
+        .poll(async () => {
+          await page.evaluate((level) => fake.emit("voice-level", level), rms);
+          return tall(await tallest());
+        })
+        .toBe(true);
+    await show(page, { phase: "listening" });
+    await hear(0.002, (height) => height > 3 && height < 10);
+    await hear(0.15, (height) => height > 14);
+    await hear(0.002, (height) => height < 10);
+    // Next to words, they are the icon: high in the middle.
+    await show(page, { phase: "listening", text: "Hello there" });
+    await hear(0.15, (height) => height > 14);
+    await show(page, { phase: "working", text: "Hello there" });
+    if (reducedMotion === "reduce") {
+      const [first, second, middle, fourth, last] = await bars();
+      expect(middle).toBeGreaterThan(second);
+      expect(second).toBeGreaterThan(first);
+      expect([fourth, last]).toEqual([second, first]);
+    }
+    await show(page, {
+      phase: "notice",
+      text: "Didn't catch that. Try again.",
+      tone: "quiet",
+    });
+    await expect.poll(tallest).toBeLessThan(5);
   });
-  await expect.poll(tallest).toBeLessThan(5);
-});
 
 test("an older snapshot never replaces a newer one", async ({ page }) => {
   await show(page, { phase: "listening" });

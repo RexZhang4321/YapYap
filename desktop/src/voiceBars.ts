@@ -16,6 +16,8 @@ export interface BarsShape {
 }
 
 const REST = 3;
+/** A little life shows that the microphone is on, even in silence. */
+const QUIET = 0.12;
 const FRAME = 1000 / 60;
 const ICON = [1, 0.64, 0.36];
 
@@ -48,8 +50,7 @@ export class VoiceBars {
   constructor(
     element: HTMLElement,
     private readonly shape: BarsShape,
-    private readonly calm = matchMedia("(prefers-reduced-motion: reduce)")
-      .matches,
+    private readonly calm = matchMedia("(prefers-reduced-motion: reduce)"),
   ) {
     const middle = (shape.count - 1) / 2;
     const distance = Array.from({ length: shape.count }, (_, index) =>
@@ -72,14 +73,23 @@ export class VoiceBars {
 
   /** The latest loudness, as RMS. */
   hear(rms: number): void {
-    this.aim = Math.max(this.aim, loudness(rms));
+    const heard = loudness(rms);
+    if (!this.calm.matches) {
+      this.aim = Math.max(this.aim, heard);
+      return;
+    }
+    if (this.mode !== "listen") return;
+    this.level += (heard - this.level) * (heard > this.level ? 0.8 : 0.35);
+    this.still();
   }
 
   set(mode: BarsMode): void {
     if (mode === this.mode) return;
     this.mode = mode;
-    if (this.calm) {
-      this.settle();
+    if (this.calm.matches) {
+      moving.delete(this);
+      this.level = 0;
+      this.still();
       return;
     }
     moving.add(this);
@@ -93,11 +103,13 @@ export class VoiceBars {
     moving.delete(this);
   }
 
-  /** Without motion: flat when off, the icon's shape when on. */
-  private settle() {
+  /** With animations off, the bars only show how loud the voice is. */
+  private still() {
+    const tall = { rest: 0, work: 0.5, listen: Math.max(this.level, QUIET) };
     this.bars.forEach((bar, index) => {
-      const tall = this.mode === "rest" ? 0 : this.shapeOf(index, 0) * 0.6;
-      bar.style.height = `${REST + (this.shape.height - REST) * tall}px`;
+      const height =
+        REST + this.reach * tall[this.mode] * this.shapeOf(index, 0);
+      bar.style.height = `${Math.min(height, this.shape.height).toFixed(2)}px`;
     });
   }
 
@@ -113,8 +125,7 @@ export class VoiceBars {
     this.level +=
       (this.aim - this.level) * ease(this.aim > this.level ? 0.4 : 0.14);
     this.aim *= 0.93 ** frames;
-    // A little life shows that the microphone is on, even in silence.
-    if (this.mode === "listen") this.aim = Math.max(this.aim, 0.12);
+    if (this.mode === "listen") this.aim = Math.max(this.aim, QUIET);
     let busy = this.mode !== "rest";
     this.bars.forEach((bar, index) => {
       if (now > this.due[index]) {
