@@ -1,5 +1,9 @@
 # Windows native regression after the macOS port
 
+> **Historical.** This covers YapYap 0.1 and 0.2. The window and the overlay were
+> rebuilt on December 25, 2026 (see [DECISIONS.md](../DECISIONS.md)), so the screens,
+> messages and smoke harnesses named here no longer match the app.
+
 Drafted October 29, 2026 against `d5b4358`. Updated November 9, 2026 for
 `d830c0e`. Automated checks rerun November 20, 2026 on `35dc784` plus the
 uncommitted insertion fix below; rows marked Pending still need a Windows result.

@@ -4,7 +4,7 @@ YapYap keeps your OpenAI API key and handles your microphone audio, so security 
 
 ## Supported versions
 
-Only the latest release gets security fixes. YapYap has no automatic updates yet, so after a fix is released, download and install the new version.
+Only the latest release gets security fixes. YapYap installs updates by itself when it opens, so after a fix is released, quit it and open it again.
 
 ## Reporting a vulnerability
 
