@@ -167,7 +167,7 @@ pub fn run() {
                         let _ = overlay::hide(&overlay_window);
                     }
                 } else {
-                    let _ = window.hide();
+                    menus::hide_main_window(window);
                 }
             }
         })
