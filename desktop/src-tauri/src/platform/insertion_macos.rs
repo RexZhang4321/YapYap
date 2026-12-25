@@ -12,9 +12,9 @@ use crate::platform::insertion_shared::{
     apart_from, code, validate_text, Backup, DestinationAdapter, InsertionResult, Targets,
 };
 use core_foundation::{
-    base::{CFEqual, CFGetTypeID, CFRelease, CFRetain, CFTypeRef, TCFType},
+    base::{CFEqual, CFGetTypeID, CFRange, CFRelease, CFRetain, CFTypeRef, TCFType},
     boolean::CFBoolean,
-    string::{CFString, CFStringRef},
+    string::{CFString, CFStringGetCharacters, CFStringRef},
 };
 use objc2::{class, msg_send, rc::autoreleasepool, runtime::AnyObject};
 use std::{
@@ -37,6 +37,11 @@ const KEYS_PATIENCE: Duration = Duration::from_secs(4);
 const MODIFIERS: u64 = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20); // Shift/Control/Option/Command
 /// kAXValueCFRangeType
 const AX_RANGE: u32 = 4;
+/// Next to our words, this keeps them out of clipboard managers. See
+/// nspasteboard.org.
+const NOT_FOR_HISTORY: &str = "org.nspasteboard.TransientType";
+/// NSPasteboardContentsCurrentHostOnly: not offered to the user's other devices.
+const THIS_MAC_ONLY: usize = 1;
 const AX_UNSUPPORTED: i32 = -25205;
 const AX_NO_VALUE: i32 = -25212;
 // A cold Electron tree took about 1.5 s to appear in manual checks, and Chrome
@@ -66,6 +71,11 @@ extern "C" {
         name: CFTypeRef,
         parameter: CFTypeRef,
         value: *mut CFTypeRef,
+    ) -> i32;
+    fn AXUIElementIsAttributeSettable(
+        element: CFTypeRef,
+        name: CFTypeRef,
+        settable: *mut u8,
     ) -> i32;
     fn AXUIElementSetAttributeValue(element: CFTypeRef, name: CFTypeRef, value: CFTypeRef) -> i32;
     fn AXValueGetTypeID() -> usize;
@@ -221,10 +231,18 @@ fn element(owner: &OwnedCf, name: &str) -> Option<OwnedCf> {
         .ok()
         .filter(|value| unsafe { CFGetTypeID(value.raw()) == AXUIElementGetTypeID() })
 }
+/// Read as UTF-16, because an app may answer with half an emoji. `to_string`
+/// panics on that.
 fn text(value: &OwnedCf) -> Option<String> {
     unsafe {
-        (CFGetTypeID(value.raw()) == CFString::type_id())
-            .then(|| CFString::wrap_under_get_rule(value.raw() as CFStringRef).to_string())
+        if CFGetTypeID(value.raw()) != CFString::type_id() {
+            return None;
+        }
+        let string = CFString::wrap_under_get_rule(value.raw() as CFStringRef);
+        let mut units = vec![0u16; string.char_len() as usize];
+        let all = CFRange::init(0, string.char_len());
+        CFStringGetCharacters(string.as_concrete_TypeRef(), all, units.as_mut_ptr());
+        Some(String::from_utf16_lossy(&units))
     }
 }
 fn text_attribute(element: &OwnedCf, name: &str) -> Option<String> {
@@ -239,6 +257,16 @@ fn selection(focus: &OwnedCf) -> Option<Range> {
             && AXValueGetValue(value.raw(), AX_RANGE, &mut range as *mut _ as _) != 0
     };
     (read && range.location >= 0 && range.length >= 0).then_some(range)
+}
+/// Chrome and Electron report a cursor for everything, also for buttons and
+/// pages without a selected box, but it can only be moved where text goes.
+/// Without an answer the app is trusted.
+fn cursor_moves(focus: &OwnedCf) -> bool {
+    let name = CFString::new("AXSelectedTextRange");
+    let mut settable = 1;
+    let status =
+        unsafe { AXUIElementIsAttributeSettable(focus.raw(), name.as_CFTypeRef(), &mut settable) };
+    status != 0 || settable != 0
 }
 /// The character in front of the cursor or the selected text, so that words
 /// pasted after others get a space. The only text read here, and never in
@@ -415,8 +443,8 @@ fn typing_allowed(pid: i32, allowed: impl FnOnce() -> bool) -> Result<(), String
 }
 /// Controls that never take text. Anything else is trusted: an app that says
 /// little about itself, such as a terminal, still gets its paste.
-fn rejects_text(role: &str, reports_cursor: bool) -> bool {
-    !reports_cursor
+fn rejects_text(role: &str, has_cursor: bool) -> bool {
+    !has_cursor
         && matches!(
             role,
             "AXButton"
@@ -458,7 +486,8 @@ fn nowhere_to_type(target: &Target) -> bool {
     }
     match &target.focus {
         Some(focus) => {
-            text_attribute(focus, "AXRole").is_some_and(|role| rejects_text(&role, reports_cursor))
+            let has_cursor = reports_cursor && cursor_moves(focus);
+            text_attribute(focus, "AXRole").is_some_and(|role| rejects_text(&role, has_cursor))
         }
         // No window and no focus: the app in front has nothing open.
         None => target.window.is_none(),
@@ -589,9 +618,26 @@ fn read_clipboard(limit: usize) -> Backup<ClipboardSnapshot> {
         lost,
     }
 }
+fn write_clipboard(snapshot: &ClipboardSnapshot, expected: isize) -> Result<isize, String> {
+    write_items(snapshot, expected, || unsafe {
+        msg_send![board(), clearContents]
+    })
+}
+/// Our words, only there to be pasted.
+fn write_words(text: &str, expected: isize) -> Result<isize, String> {
+    let mut words = plain_text(text);
+    words.0[0].push((NOT_FOR_HISTORY.into(), Vec::new()));
+    write_items(&words, expected, || unsafe {
+        msg_send![board(), prepareForNewContentsWithOptions: THIS_MAC_ONLY]
+    })
+}
 // Construct every item before clearing. The expected change count guards reads,
 // delayed providers and restores; NSPasteboard has no atomic compare-and-swap.
-fn write_clipboard(snapshot: &ClipboardSnapshot, expected: isize) -> Result<isize, String> {
+fn write_items(
+    snapshot: &ClipboardSnapshot,
+    expected: isize,
+    clear: impl FnOnce() -> isize,
+) -> Result<isize, String> {
     unsafe {
         let objects: *mut AnyObject = msg_send![class!(NSMutableArray), array];
         for saved in &snapshot.0 {
@@ -610,7 +656,7 @@ fn write_clipboard(snapshot: &ClipboardSnapshot, expected: isize) -> Result<isiz
         if sequence() != expected {
             return Err(code::CLIPBOARD_CHANGED.into());
         }
-        let changed: isize = msg_send![board(), clearContents];
+        let changed = clear();
         if sequence() != changed {
             return Err(code::CLIPBOARD_CHANGED.into());
         }
@@ -656,19 +702,30 @@ fn plain_text(text: &str) -> ClipboardSnapshot {
         text.as_bytes().to_vec(),
     )]])
 }
+const COMMAND: u64 = 1 << 20;
+/// Command+V as key, down and flags. Command itself is let go too: otherwise
+/// macOS reports it as held until the next key, and the next paste waits.
+const PASTE_KEYS: [(u16, bool, u64); 4] = [
+    (55, true, COMMAND),
+    (9, true, COMMAND),
+    (9, false, COMMAND),
+    (55, false, 0),
+];
+
 fn paste() -> Result<(), String> {
     if !app_control::allowed_somewhere() || !unsafe { CGPreflightPostEventAccess() } {
         return Err(code::ACCESSIBILITY_DENIED.into());
     }
-    // Allocate both events before posting either. Posting is void: acceptance by
+    // Allocate every event before posting any. Posting is void: acceptance by
     // the destination is never claimed and the session latch prevents repeats.
-    let down = unsafe { OwnedCf::new(CGEventCreateKeyboardEvent(ptr::null(), 9, true))? };
-    let up = unsafe { OwnedCf::new(CGEventCreateKeyboardEvent(ptr::null(), 9, false))? };
-    unsafe {
-        CGEventSetFlags(down.raw(), 1 << 20);
-        CGEventSetFlags(up.raw(), 1 << 20);
-        CGEventPost(0, down.raw());
-        CGEventPost(0, up.raw());
+    let mut events = Vec::with_capacity(PASTE_KEYS.len());
+    for (key, down, flags) in PASTE_KEYS {
+        let event = unsafe { OwnedCf::new(CGEventCreateKeyboardEvent(ptr::null(), key, down))? };
+        unsafe { CGEventSetFlags(event.raw(), flags) };
+        events.push(event);
+    }
+    for event in &events {
+        unsafe { CGEventPost(0, event.raw()) };
     }
     Ok(())
 }
@@ -751,7 +808,7 @@ async fn paste_words(
 fn replace_clipboard(text: String) -> Result<(Restore, bool), String> {
     let before = sequence();
     let Backup { contents, lost } = NativeClipboard::back_up();
-    let sequence = match write_clipboard(&plain_text(&text), before) {
+    let sequence = match write_words(&text, before) {
         Ok(sequence) => sequence,
         Err(error) => {
             // Only our own half-finished write is undone, never a newer copy.
@@ -881,6 +938,34 @@ pub async fn copy_text(app: AppHandle, text: String) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core_foundation::string::CFStringCreateWithCharacters;
+    /// What an app answers for the one unit in front of the cursor after an emoji.
+    #[test]
+    fn half_an_emoji_is_read_without_failing() {
+        let read = |units: &[u16]| {
+            let value = unsafe {
+                OwnedCf::new(CFStringCreateWithCharacters(
+                    ptr::null(),
+                    units.as_ptr(),
+                    units.len() as isize,
+                ) as CFTypeRef)
+            };
+            text(&value.unwrap())
+        };
+        assert_eq!(read(&[0xde00]).as_deref(), Some("\u{fffd}"));
+        assert_eq!(read(&[0xd83d, 0xde00]).as_deref(), Some("😀"));
+        assert_eq!(read(&[]).as_deref(), Some(""));
+        assert_eq!(apart_from(Some('\u{fffd}'), "Hello"), "Hello");
+    }
+    #[test]
+    fn paste_lets_go_of_every_key() {
+        for (key, ..) in PASTE_KEYS {
+            let last = PASTE_KEYS.iter().rfind(|(other, ..)| *other == key);
+            assert!(last.is_some_and(|(_, down, _)| !down));
+        }
+        let (_, _, flags) = PASTE_KEYS[PASTE_KEYS.len() - 1];
+        assert_eq!(flags & MODIFIERS, 0);
+    }
     #[test]
     fn own_window_needs_no_permission() {
         let own = std::process::id() as i32;
@@ -1078,7 +1163,7 @@ mod tests {
                 let started = Instant::now();
                 let original = NativeClipboard::back_up();
                 let text = "spoken words";
-                let ours = write_clipboard(&plain_text(text), before).unwrap();
+                let ours = write_words(text, before).unwrap();
                 // This holds up the main thread.
                 println!("{what}: words ready after {:?}", started.elapsed());
                 assert!(!original.lost, "{what} is saved completely");
@@ -1100,6 +1185,40 @@ mod tests {
                 assert!(clipboard_contains_text("newer"));
             });
         }
+    }
+
+    #[test]
+    #[ignore = "Needs a desktop session. Uses a clipboard of its own"]
+    fn device_only_words_to_paste_are_kept_out_of_the_history() {
+        let _board = TestBoard::new();
+        let marked = || unsafe {
+            let types: *mut AnyObject = msg_send![board(), types];
+            let marked: bool = msg_send![types, containsObject: ns_string(NOT_FOR_HISTORY)];
+            marked
+        };
+        autoreleasepool(|_| {
+            // The same write as `copy_text`.
+            write_clipboard(&plain_text("copied"), sequence()).unwrap();
+            assert!(!marked());
+            let (restore, lost) = replace_clipboard("spoken words".into()).unwrap();
+            assert!(marked() && !lost);
+            assert!(clipboard_contains_text("spoken words"));
+            restore.put_back();
+            assert!(!marked());
+            assert!(clipboard_contains_text("copied"));
+            // Copying our words for good, right after a paste.
+            write_words("spoken words", sequence()).unwrap();
+            write_clipboard(&plain_text("spoken words"), sequence()).unwrap();
+            assert!(!marked());
+            // Something newer is never overwritten.
+            let old = sequence();
+            write_clipboard(&plain_text("newer"), old).unwrap();
+            assert_eq!(
+                write_words("late", old).unwrap_err(),
+                code::CLIPBOARD_CHANGED
+            );
+            assert!(clipboard_contains_text("newer"));
+        });
     }
 
     #[test]
