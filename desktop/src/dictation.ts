@@ -71,6 +71,8 @@ export class Dictation {
   phase: "recording" | "processing" | "over" = "recording";
   /** Since when it is being turned into words. */
   stoppedAt = 0;
+  /** The words at that moment. More may follow. */
+  heardWhenStopped = "";
   readonly take: Take;
   readonly live: LiveTranscription | null;
   recording: Recording | null = null;
@@ -138,6 +140,7 @@ export class Dictation {
   private async process(work: () => Promise<Outcome>): Promise<Outcome> {
     this.phase = "processing";
     this.stoppedAt = this.clock.now();
+    this.heardWhenStopped = this.heard;
     this.timings = new Timings(this.clock.now);
     const interrupted = new Promise<Outcome>((resolve) => {
       this.interrupt = resolve;

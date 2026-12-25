@@ -163,9 +163,9 @@ export function refusedNotice(code: string, entry: string): Notice {
   });
   switch (code) {
     case "insertion_nowhere_to_paste":
+    case "insertion_self_focused":
       return say("Nowhere to paste that.", "Click a text box, then press");
     case "insertion_focus_changed":
-    case "insertion_self_focused":
       return say("You clicked somewhere else.", "Click a text box, then press");
     case "insertion_caret_moved":
       return say("Your cursor moved.", "Click where the words go, then press");

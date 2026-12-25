@@ -12,6 +12,7 @@ export class Timings {
   total: number | null = null;
   private readonly from: number;
   private last: number;
+  private skipped = 0;
   constructor(private readonly now: () => number) {
     this.from = this.last = now();
   }
@@ -23,10 +24,12 @@ export class Timings {
   }
   /** Leaves out time spent waiting for something that is nobody's step. */
   skip() {
-    this.last = this.now();
+    const now = this.now();
+    this.skipped += now - this.last;
+    this.last = now;
   }
   finish() {
-    this.total = Math.max(0, this.now() - this.from);
+    this.total = Math.max(0, this.now() - this.from - this.skipped);
   }
   get(step: Step): number | null {
     return this.steps.find((time) => time.step === step)?.ms ?? null;

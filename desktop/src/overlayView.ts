@@ -23,7 +23,9 @@ export function overlayView(
   if (!recording && (processing || dictations.pastingAgain)) {
     const slow =
       processing !== null && dictations.waited(processing) >= STILL_WORKING_MS;
-    const words = showWords && processing ? processing.heard : "";
+    // The last words arrive just before the tick. The pill would leap to their
+    // size and back, so it keeps the words it had.
+    const words = showWords && processing ? processing.heardWhenStopped : "";
     return {
       ...nothingShown,
       phase: "working",

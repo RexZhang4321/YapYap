@@ -122,14 +122,15 @@ function dictations(changes) {
 
 test("a recording comes before anything else, then unfinished work, then notices", () => {
   const recording = { heard: "Hello", pressedAt: 5000 };
-  const processing = { heard: "Earlier" };
+  const processing = { heard: "Earlier words", heardWhenStopped: "Earlier" };
   const notice = { text: "Nowhere to paste that.", hint: "Then press", keys: true, tone: "warn" };
   const all = { recording, processing, notice, doneUntil: 11_000 };
   const view = (changes, words = true) =>
     overlayView(dictations(changes), words, ["Ctrl", "F8"]);
   assert.deepEqual([view(all).phase, view(all).text], ["listening", "Hello"]);
   assert.equal(view(all, false).text, "", "live words can be switched off");
-  assert.deepEqual([view({ ...all, recording: null }).phase], ["working"]);
+  const working = view({ ...all, recording: null });
+  assert.deepEqual([working.phase, working.text], ["working", "Earlier"], "late words don't resize it");
   const read = view({ ...all, recording: null, processing: null });
   assert.deepEqual([read.phase, read.keys], ["notice", ["Ctrl", "F8"]]);
   assert.equal(view({ doneUntil: 11_000 }).phase, "done");

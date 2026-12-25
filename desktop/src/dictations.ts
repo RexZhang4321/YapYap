@@ -43,6 +43,8 @@ export interface Surroundings {
   typeHere(text: string): boolean;
   /** OpenAI returned words. */
   worked(): void;
+  /** Words landed where the user can see them. */
+  placed(): void;
   problem(code: string): void;
   /** For the event list in Settings. Never contains what was said. */
   log(event: string): void;
@@ -103,6 +105,7 @@ export class Dictations {
   pastingAgain = false;
 
   private held = false;
+  private noticeAt = 0;
   /** When a recording last stopped by itself. */
   private stoppedItselfAt = -Infinity;
   private noticeTimer = ignore as () => void;
@@ -288,8 +291,10 @@ export class Dictations {
       case "words": {
         this.around.worked();
         const entry = this.enter(dictation, outcome);
-        // New words replace an older question about where words should go.
-        if (this.notice?.again) this.clearNotice();
+        // New words replace an older question about where words should go. One
+        // that came up while they were being said hasn't been seen yet.
+        if (this.notice?.again && this.noticeAt < dictation.pressedAt)
+          this.clearNotice();
         await this.turn(dictation);
         // After Esc they stay in the list, and nothing is pasted.
         if (this.active.includes(dictation)) await this.place(dictation, entry);
@@ -409,6 +414,7 @@ export class Dictations {
 
   /** Earlier words go first, unless they take too long. */
   private async turn(dictation: Dictation): Promise<void> {
+    await this.keysUp();
     const earlier = this.active
       .slice(0, this.active.indexOf(dictation))
       .map((item) => this.settled.get(item.id))
@@ -418,7 +424,13 @@ export class Dictations {
         Promise.allSettled(earlier),
         pause(this.clock, TURN_PATIENCE),
       ]);
+    await this.keysUp();
     dictation.timings.skip();
+  }
+
+  /** Keys held for the next dictation would get mixed up with the paste's. */
+  private async keysUp(): Promise<void> {
+    while (this.held && this.recording) await pause(this.clock, 20);
   }
 
   private async place(dictation: Dictation, entry: Entry): Promise<void> {
@@ -511,6 +523,7 @@ export class Dictations {
   }
 
   private done() {
+    this.around.placed();
     this.doneUntil = this.clock.now() + DONE_MS;
     this.later(DONE_MS);
     this.around.changed();
@@ -526,6 +539,7 @@ export class Dictations {
   show(notice: Notice): void {
     this.noticeTimer();
     this.notice = notice;
+    this.noticeAt = this.clock.now();
     this.noticeTimer = this.clock.after(notice.ms, () => {
       this.notice = null;
       this.around.changed();
