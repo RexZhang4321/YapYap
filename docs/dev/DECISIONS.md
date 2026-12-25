@@ -250,3 +250,55 @@ native conflict helpers were removed. Insertion and the full pipeline remain ope
 - **Alternative:** Keep streaming raw Float32 into the page and only change where Windows samples come from. Or call WASAPI directly through `windows-sys`.
 - **Why:** Voice activity detection and incremental transcription need a recording Rust can slice. While the page held the samples, Rust never owned them. cpal is the maintained Rust audio crate, and its Windows backend is WASAPI. Shared mode is the right default for dictation: it follows the Windows microphone setting for desktop apps and does not take the endpoint away from other programs. A hand-written `IAudioClient` client would repeat the format negotiation and COM lifetime handling cpal already covers. Exclusive mode would steal the device, so it is not used. The device list still uses the WebView so Windows can show names, and the selected label is matched to a WASAPI endpoint the same way macOS matches Core Audio. Permission and device failures stay on the existing codes (`microphone_denied`, `microphone_device_missing`, `microphone_unavailable`, `microphone_busy`, `microphone_start_failed`, `microphone_not_recording`). The Content Security Policy is unchanged, and capture still does not write audio to disk or log samples.
 - **Revisit when:** A physical Windows microphone disagrees with the error mapping, or segmentation needs a slice other than the 24 kHz live pull and the original-rate WAV. D006 was the probe decision this replaces for Windows.
+
+### December 25, 2026 — Redesign: say one thing at a time
+
+- **Decision:** The main window has one headline: which keys to press, or the one thing that needs the user, with the button that fixes it. Below it are the last ten dictations. Settings has four short panels, and the first run is a list of steps in the same window. The overlay is a fixed, click-through window that draws one compact bar: moving bars and live words, then a tick, or a notice with what to do. The processing phases became one switch (tidy up) and one choice (when the full recording is transcribed as well: never, when needed, always).
+- **Why:** The user wants YapYap to feel snappy, modern, clean and intuitive. A playtest on Windows and on the Mac found the old screens asking people to understand the pipeline: phases, retained sessions, recovery dialogs, clipboard backups.
+- **Removed:** the estimate of time saved, the button that reconnects the live preview, the shortcut and insertion test modes, the confirmation dialogs for copying live words, **Restore previous clipboard**, **Undo** for learned words (Settings › Vocabulary has **Forget**) and recording in the webview.
+- This replaces the screens of D015 to D018 and the application model of September 25. Live words are still never inserted by themselves: only the live connection's completed transcript is, unless the user always wants the full recording transcribed.
+- **Revisit when:** People miss one of the removed controls, or a setting turns out to need more than one sentence.
+
+### December 25, 2026 — A dictation never blocks the next one
+
+- **Decision:** Each dictation is an object of its own, with its recording, its place and its result (`dictation.ts`, `dictations.ts`; natively one entry per dictation in `Targets`). The shortcut always starts a new recording, also while earlier ones are being finished or kept. Words are pasted in the order they were said: they wait up to 4 seconds for earlier ones, and until the keys held for the next dictation are let go.
+- A recording that can't be finished is kept with its reason until the user finishes or discards it. The overlay says so once, and the window offers what helps. Up to 10 finished dictations stay in the list.
+- With "Never" double-check, a failed live connection keeps the recording and uploads nothing until the user asks. A quiet connection is given up after 2.5 seconds, or after 8 when there is no other way to get the words.
+- A press shorter than 350 ms is a tap. It pastes the words of the notice on screen, otherwise it explains holding.
+- **Alternative:** One session at a time, as before. A failed or refused dictation then stopped the shortcut until the window was opened, which was the most common complaint in the playtest.
+
+### December 25, 2026 — The paste goes ahead (loosens two safety rules)
+
+- **Decision:** A clipboard that can't be saved completely no longer blocks a paste (HAN-49). On the Mac, an app that doesn't report a text cursor still gets its paste unless something clearly says it can't take text (HAN-50). Windows asks UI Automation the same question, so the desktop, file lists and web pages without a selected box count as nowhere to paste.
+- **Why:** Both refusals were common, with a copied screenshot on Windows and with terminals on the Mac, and they cost words that were fine.
+- **The price:** In rare cases what the user had copied can't be put back, and the overlay says so. Words may be sent to an app that ignores them. They are still in the list.
+- **What stays:** YapYap pastes only where the dictation started, checks that again right before the keys are sent, never repeats a paste by itself, and never overwrites something the user copied meanwhile.
+
+### December 25, 2026 — Other programs look at the clipboard first (Windows)
+
+- Two quick dictations in a row often lost the second one: Ctrl+V reached the text box, but nothing was pasted, and YapYap showed its tick. In 22 pairs, 7 lost words.
+- After every change of the clipboard, Windows Explorer opens it again and again for some 40 ms (3 to 42 ms after the change, over 80 changes on Windows 11), and the clipboard history service once more after about 200 ms. A plain text box that can't open the clipboard at such a moment pastes nothing and doesn't say so. A single dictation could hit this too, only less often.
+- **Decision:** After writing the words, wait 45 ms and until nobody has had the clipboard open for 8 ms. Only then send the keys. With 20 ms, 3 of 20 pairs still lost words. With this, none of 40 did, and every paste came at least 9 ms after the last look and 135 ms before the next.
+- **Decision:** The words carry `ExcludeClipboardContentFromMonitorProcessing`, so they stay out of the clipboard history and aren't synced to other devices. **Copy** is a normal copy.
+- **Revisit when:** A slower computer still loses words. Classic text boxes could take the words directly (`EM_REPLACESEL`), and delayed rendering would tell when an app has read the clipboard. Both add a second way of pasting.
+
+### December 25, 2026 — Reading one character for a space
+
+- **Decision:** Words that would stick to a letter, digit or closing punctuation in front of the cursor get a space first, except between Chinese or Japanese characters. For this YapYap asks for the one character in front of the cursor, right before pasting (UI Automation's text pattern, `AXStringForRange` on the Mac). It is never stored, logged or sent, and never asked for in password fields. An app that doesn't answer within 150 ms gets the words as they are.
+- **Alternative:** Always end with a space, which leaves stray spaces in search boxes and code. Or remember where the last paste ended, which breaks as soon as the user types.
+
+### December 25, 2026 — What YapYap borrows, it gives back
+
+- **Decision:** Esc is registered only while a recording runs and for the first 3 seconds after it. Before, it stayed registered while anything was unfinished, so pressing Esc in another app deleted words.
+- **Decision:** The microphone opens when the shortcut is pressed and closes right after. The device list comes from native code, so its names no longer need the webview to open the microphone.
+- **Decision:** On the Mac, the overlay is a non-activating `NSPanel` that joins every Space, because an ordinary window of a Dock app never shows over another app's full-screen window. Accessibility questions to other apps run off the main thread.
+
+### December 25, 2026 — Windows are created last
+
+- Tauri creates the windows in `tauri.conf.json` before it runs the setup function. The page could then call a command whose state didn't exist yet. The window appeared after 3.3 seconds instead of 0.3, when its fallback timer ran out.
+- **Decision:** Both windows have `"create": false`, and setup creates them after everything their pages need. The main window's own background follows the theme, so a dark window doesn't open with a white flash.
+
+### December 25, 2026 — Browser tests run what ships
+
+- **Decision:** `npm run test:ui` builds both platforms for production and serves them under the app's Content Security Policy, with only the native commands replaced. The separate fixture page and dev server are gone.
+- **Why:** The fixture couldn't see problems of the real build, such as styles the policy blocks.
