@@ -5,6 +5,8 @@ pub(crate) mod field_reader;
 #[cfg(windows)]
 pub(crate) mod insertion_windows;
 #[cfg(windows)]
+mod nowhere_windows;
+#[cfg(windows)]
 pub(crate) use insertion_windows as insertion;
 #[cfg(target_os = "macos")]
 pub(crate) mod insertion_macos;

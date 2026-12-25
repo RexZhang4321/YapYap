@@ -1,8 +1,6 @@
-use tauri::{
-    menu::{Menu, MenuItem},
-    tray::TrayIconBuilder,
-    Manager, WindowEvent,
-};
+use std::sync::atomic::{AtomicBool, Ordering};
+use tauri::{Manager, WindowEvent};
+use tauri_plugin_window_state::StateFlags;
 
 mod audio_capture;
 mod cleanup;
@@ -10,51 +8,66 @@ mod correction_watch;
 mod credentials;
 #[cfg(target_os = "macos")]
 mod macos_shortcuts;
+mod menus;
 mod models;
 mod pcm_buffer;
 mod personalization;
 mod recording_export;
+use menus::show_main_window;
 use platform::insertion;
 mod openai;
 mod overlay;
 mod platform;
 mod streaming;
+mod system;
 mod transcription;
 #[cfg(desktop)]
 mod updater;
 mod user_activity;
 
-fn show_main_window(app: &tauri::AppHandle) -> tauri::Result<()> {
-    if let Some(window) = app.get_webview_window("main") {
-        window.show()?;
-        window.unminimize()?;
-        window.set_focus()?;
-    }
-    Ok(())
+fn command_available(webview: &str, command: &str) -> bool {
+    webview == "main" || (webview == "overlay" && command == "overlay_snapshot")
 }
 
-fn command_available(webview: &str, command: &str) -> bool {
-    webview == "main"
-        || (webview == "overlay" && matches!(command, "overlay_snapshot" | "fit_overlay"))
+/// Set once the main window has had its chance to appear.
+static PRESENTED: AtomicBool = AtomicBool::new(false);
+/// How long the frontend may take to draw before the window shows regardless.
+const PRESENT_ANYWAY: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The window starts hidden and appears here, fully drawn. Signing in to the
+/// computer opens YapYap without its window.
+fn present_main_window(app: &tauri::AppHandle, in_background: bool) {
+    if !PRESENTED.swap(true, Ordering::AcqRel) && !in_background {
+        let _ = show_main_window(app);
+    }
+}
+
+struct Launch {
+    in_background: bool,
+}
+
+/// The frontend has drawn its first screen.
+#[tauri::command]
+fn main_ready(app: tauri::AppHandle, launch: tauri::State<'_, Launch>) {
+    present_main_window(&app, launch.in_background);
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let commands: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
         overlay::claim_overlay,
+        main_ready,
         overlay::overlay_snapshot,
-        overlay::fit_overlay,
         overlay::update_overlay,
-        insertion::capture_target,
+        system::system_status,
+        system::request_access,
+        system::open_page,
+        system::set_open_at_login,
+        system::set_unfinished_work,
         insertion::capture_dictation_target,
         insertion::discard_dictation_target,
         insertion::insert_dictation_text,
-        insertion::copy_dictation_text,
-        insertion::insert_test_text,
-        insertion::copy_test_text,
-        insertion::copy_test_text_without_backup,
-        insertion::has_clipboard_backup,
-        insertion::restore_previous_clipboard,
+        insertion::copy_text,
         credentials::has_api_key,
         credentials::unlock_api_key,
         credentials::save_api_key,
@@ -79,15 +92,19 @@ pub fn run() {
         audio_capture::native_capture_wav,
         audio_capture::take_native_live_audio,
         audio_capture::clear_native_capture,
+        audio_capture::list_microphones,
         updater::update_status,
+        updater::check_for_updates,
         updater::restart_to_update
     ];
     let builder = tauri::Builder::default();
     // Register first so duplicate launches exit before creating windows,
     // registering shortcuts, or initializing another dictation session.
     #[cfg(desktop)]
-    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-        let _ = show_main_window(app);
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+        if !args.iter().any(|arg| arg == system::BACKGROUND_ARG) {
+            let _ = show_main_window(app);
+        }
     }));
 
     #[cfg(target_os = "macos")]
@@ -99,7 +116,14 @@ pub fn run() {
     #[cfg(desktop)]
     let builder = builder
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(tauri_plugin_dialog::init());
+        .plugin(tauri_plugin_dialog::init())
+        // Reopens the main window where the user left it.
+        .plugin(
+            tauri_plugin_window_state::Builder::new()
+                .with_state_flags(StateFlags::POSITION | StateFlags::SIZE)
+                .with_denylist(&["overlay"])
+                .build(),
+        );
 
     builder
         .manage(insertion::InsertionState::default())
@@ -121,31 +145,14 @@ pub fn run() {
             if let Some(window) = app.get_webview_window("overlay") {
                 window.set_ignore_cursor_events(true)?;
             }
-            let show = MenuItem::with_id(app, "show", "Open YapYap", true, None::<&str>)?;
-            let updates = MenuItem::with_id(
-                app,
-                updater::MENU_ID,
-                updater::CHECK_LABEL,
-                true,
-                None::<&str>,
-            )?;
-            let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show, &updates, &quit])?;
-            app.manage(updater::UpdaterState::new(updates.clone()));
-
-            TrayIconBuilder::new()
-                .icon(app.default_window_icon().unwrap().clone())
-                .tooltip("YapYap")
-                .menu(&menu)
-                .on_menu_event(|app, event| match event.id.as_ref() {
-                    "show" => {
-                        let _ = show_main_window(app);
-                    }
-                    updater::MENU_ID => updater::on_menu_click(app),
-                    "quit" => app.exit(0),
-                    _ => {}
-                })
-                .build(app)?;
+            menus::build(app)?;
+            let in_background = system::opened_at_login();
+            app.manage(Launch { in_background });
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(PRESENT_ANYWAY).await;
+                present_main_window(&handle, in_background);
+            });
             updater::start_background_checks(app.handle());
             streaming::watch_user_activity();
             Ok(())
@@ -183,19 +190,18 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn overlay_reads_only_its_snapshot_and_fits_itself() {
-        for command in ["overlay_snapshot", "fit_overlay"] {
-            assert!(super::command_available("overlay", command));
-            assert!(!super::command_available("unknown", command));
-        }
-        assert!(!super::command_available("overlay", "platform_info"));
+    fn overlay_reads_only_its_snapshot() {
+        assert!(super::command_available("overlay", "overlay_snapshot"));
+        assert!(!super::command_available("unknown", "overlay_snapshot"));
         for command in [
             "save_api_key",
             "has_api_key",
             "unlock_api_key",
-            "capture_target",
-            "copy_test_text",
+            "capture_dictation_target",
             "insert_dictation_text",
+            "copy_text",
+            "open_page",
+            "request_access",
             "update_overlay",
             "claim_overlay",
         ] {

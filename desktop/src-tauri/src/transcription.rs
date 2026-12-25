@@ -1,9 +1,10 @@
 //! Whole-recording canonical transcription. No audio files or content logging.
-use std::sync::atomic::{AtomicBool, Ordering};
+use tokio::sync::Semaphore;
 
 const MAX_AUDIO_BYTES: usize = 25_000_000;
 const BOUNDARY: &str = "yapyap-wav-boundary";
-static REQUEST_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// A new dictation may finish while an earlier one is still uploading.
+static REQUESTS: Semaphore = Semaphore::const_new(3);
 
 // Provider-independent transport seam for deterministic probes and later providers.
 trait FinalSTT {
@@ -145,21 +146,11 @@ pub async fn transcribe_recording(request: tauri::ipc::Request<'_>) -> Result<St
         }
         _ => return Err("transcription_audio_invalid".into()),
     };
-    if REQUEST_ACTIVE
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return Err("transcription_busy".into());
-    }
-    struct ActiveRequest;
-    impl Drop for ActiveRequest {
-        fn drop(&mut self) {
-            REQUEST_ACTIVE.store(false, Ordering::Release);
-        }
-    }
-    let guard = ActiveRequest;
+    let permit = REQUESTS
+        .try_acquire()
+        .map_err(|_| "transcription_busy".to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
-        let _guard = guard;
+        let _permit = permit;
         finalize(&audio, &OpenAiFinalSTT)
     })
     .await

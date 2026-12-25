@@ -80,12 +80,32 @@ struct Worker {
     done: Notify,
 }
 
+/// Enough for a new dictation to start while earlier ones finish.
+const MAX_STREAMS: usize = 4;
+
 #[derive(Default)]
-pub struct LiveState(Mutex<Option<Arc<Worker>>>);
+pub struct LiveState(Mutex<Vec<Arc<Worker>>>);
+impl LiveState {
+    /// Adds a stream, unless too many are open or the id is taken.
+    fn open(&self, worker: Arc<Worker>) -> Result<(), String> {
+        let mut active = self
+            .0
+            .lock()
+            .map_err(|_| "live_operation_failed".to_string())?;
+        active.retain(|open| !open.finished.load(Ordering::Acquire));
+        if active.len() >= MAX_STREAMS || active.iter().any(|open| open.id == worker.id) {
+            return Err("live_busy".into());
+        }
+        active.push(worker);
+        Ok(())
+    }
+}
 impl Drop for LiveState {
     fn drop(&mut self) {
-        if let Ok(Some(worker)) = self.0.get_mut() {
-            let _ = worker.cancel.send(true);
+        if let Ok(active) = self.0.get_mut() {
+            for worker in active {
+                let _ = worker.cancel.send(true);
+            }
         }
     }
 }
@@ -99,8 +119,8 @@ fn worker(state: &LiveState, id: &str) -> Result<Arc<Worker>, String> {
         .0
         .lock()
         .map_err(|_| "live_operation_failed".to_string())?
-        .as_ref()
-        .filter(|w| w.id == id && !w.finished.load(Ordering::Acquire))
+        .iter()
+        .find(|w| w.id == id && !w.finished.load(Ordering::Acquire))
         .cloned()
         .ok_or_else(|| "live_stale_stream".into())
 }
@@ -114,16 +134,6 @@ pub fn start_live_stream(
     if !valid_id(&stream_id) {
         return Err("live_stale_stream".into());
     }
-    let mut active = state
-        .0
-        .lock()
-        .map_err(|_| "live_operation_failed".to_string())?;
-    if active
-        .as_ref()
-        .is_some_and(|w| !w.finished.load(Ordering::Acquire))
-    {
-        return Err("live_busy".into());
-    }
     let (sender, receiver) = mpsc::channel(QUEUE_SIZE);
     let (cancel, mut cancelled) = watch::channel(false);
     let worker = Arc::new(Worker {
@@ -134,7 +144,7 @@ pub fn start_live_stream(
         finished: AtomicBool::new(false),
         done: Notify::new(),
     });
-    *active = Some(worker.clone());
+    state.open(worker.clone())?;
     ACTIVE.fetch_add(1, Ordering::AcqRel);
     tauri::async_runtime::spawn(async move {
         let id = worker.id.clone();
@@ -1078,7 +1088,8 @@ mod tests {
             finished: AtomicBool::new(false),
             done: Notify::new(),
         });
-        let state = LiveState(Mutex::new(Some(worker.clone())));
+        let state = LiveState::default();
+        state.open(worker.clone()).unwrap();
         assert!(super::worker(&state, "previous").is_err());
         for _ in 0..QUEUE_SIZE {
             worker
@@ -1092,6 +1103,38 @@ mod tests {
         ));
         worker.finished.store(true, Ordering::Release);
         assert!(super::worker(&state, "current").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_new_dictation_streams_while_earlier_ones_finish() {
+        let open = |id: &str| {
+            let (sender, _) = mpsc::channel(1);
+            let (cancel, _) = watch::channel(false);
+            Arc::new(Worker {
+                id: id.into(),
+                sender,
+                cancel,
+                finishing: AtomicBool::new(false),
+                finished: AtomicBool::new(false),
+                done: Notify::new(),
+            })
+        };
+        let state = LiveState::default();
+        for id in 0..MAX_STREAMS {
+            state.open(open(&id.to_string())).unwrap();
+        }
+        assert_eq!(super::worker(&state, "0").unwrap().id, "0");
+        assert_eq!(super::worker(&state, "3").unwrap().id, "3");
+        assert_eq!(state.open(open("5")).unwrap_err(), "live_busy");
+        super::worker(&state, "0")
+            .unwrap()
+            .finished
+            .store(true, Ordering::Release);
+        // An id still in use can't be taken; a finished one makes room.
+        assert_eq!(state.open(open("3")).unwrap_err(), "live_busy");
+        state.open(open("5")).unwrap();
+        assert!(super::worker(&state, "0").is_err());
+        assert_eq!(super::worker(&state, "5").unwrap().id, "5");
     }
 
     #[tokio::test]

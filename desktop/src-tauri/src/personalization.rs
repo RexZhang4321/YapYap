@@ -269,16 +269,13 @@ fn profile_prompt(profile: &str) -> Option<&'static str> {
 }
 
 /// One extra cleanup sentence. Style only: word preservation still applies.
-pub fn cleanup_style() -> Option<&'static str> {
-    match current_profile()? {
+/// Unknown profiles get none, so the frontend can't add instructions.
+pub fn cleanup_style(profile: &str) -> Option<&'static str> {
+    match profile {
         "chat" => Some("This is a casual chat message: keep the informal tone, and do not add a final period to a single short sentence."),
         "code" | "terminal" => Some("This text goes into a code editor or terminal: keep commands, identifiers, symbols and casing exactly, and do not add sentence punctuation around commands or code."),
         _ => None,
     }
-}
-
-fn current_profile() -> Option<&'static str> {
-    STORE.lock().ok()?.profile
 }
 
 /// Records the profile of the app that will receive this dictation. Returns

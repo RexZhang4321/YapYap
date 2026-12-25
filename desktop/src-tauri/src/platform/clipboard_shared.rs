@@ -1,9 +1,13 @@
 //! Clipboard observation contract. Callers must hold the platform's required
 //! lock or run on its required thread; snapshots keep native formats opaque.
+use crate::platform::insertion_shared::Backup;
+
 pub(crate) trait ClipboardAdapter {
     type Snapshot;
     type Revision: Copy + Eq;
-    fn snapshot() -> Result<Self::Snapshot, String>;
+    /// Saves everything that can be put back later. Never fails: a clipboard
+    /// that can't be saved must not stop the user's words from being pasted.
+    fn back_up() -> Backup<Self::Snapshot>;
     fn revision() -> Self::Revision;
     fn contains_text(expected: &str) -> bool;
     // Must recheck the revision at the native write boundary.
@@ -16,6 +20,7 @@ pub(crate) fn still_owned<C: ClipboardAdapter>(revision: C::Revision, text: &str
     C::revision() == revision && C::contains_text(text)
 }
 
+/// Puts the saved clipboard back, unless something newer was copied meanwhile.
 pub(crate) fn restore_if_owned<C: ClipboardAdapter>(
     snapshot: &C::Snapshot,
     revision: C::Revision,
@@ -35,8 +40,8 @@ mod tests {
     impl ClipboardAdapter for Fixture {
         type Snapshot = ();
         type Revision = u32;
-        fn snapshot() -> Result<(), String> {
-            Ok(())
+        fn back_up() -> Backup<()> {
+            Backup::default()
         }
         fn revision() -> u32 {
             7
@@ -50,6 +55,7 @@ mod tests {
     }
     #[test]
     fn restoration_requires_our_revision_and_our_text() {
+        assert!(!Fixture::back_up().lost);
         assert!(still_owned::<Fixture>(7, "ours"));
         assert!(!still_owned::<Fixture>(8, "ours"));
         assert!(!still_owned::<Fixture>(7, "newer copy"));

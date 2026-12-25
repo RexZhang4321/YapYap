@@ -14,7 +14,8 @@
 //!   instead of trying again by itself.
 //! - **Tray "Check for updates…"** checks on demand. A found update downloads
 //!   and then shows the "Restart to update" bar and tray item (VS Code style);
-//!   "up to date" and errors appear in a dialog.
+//!   "up to date" and errors appear in a dialog. Settings can check too, and
+//!   shows the result itself.
 //! - A downloaded update that hasn't been applied installs when YapYap quits.
 //! - There is no periodic polling. Policy knobs are the constants below.
 
@@ -158,7 +159,47 @@ pub fn on_menu_click<R: Runtime>(app: &AppHandle<R>) {
         return;
     }
     let app = app.clone();
-    tauri::async_runtime::spawn(async move { check_and_download(&app, Trigger::Manual).await });
+    tauri::async_runtime::spawn(async move {
+        match check_and_download(&app, Trigger::Manual).await {
+            Checked::Latest => message(
+                &app,
+                "YapYap is up to date",
+                &format!(
+                    "You have the latest version, {}.",
+                    app.package_info().version
+                ),
+                MessageDialogKind::Info,
+            ),
+            Checked::Failed => message(
+                &app,
+                "Couldn't check for updates",
+                "Check your internet connection and try again.",
+                MessageDialogKind::Error,
+            ),
+            // The bar in the main window and the tray item take over.
+            Checked::Ready { .. } | Checked::Busy => {}
+        }
+    });
+}
+
+/// The result of one check, for whoever asked.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub enum Checked {
+    /// Nothing newer.
+    Latest,
+    /// Downloaded and verified; restarting applies it.
+    Ready { version: String },
+    /// Offline, GitHub unreachable, or a bad download.
+    Failed,
+    /// Another check is running, or an update is installing.
+    Busy,
+}
+
+/// Settings' "Check again". Finds and downloads an update like the tray item.
+#[tauri::command]
+pub async fn check_for_updates(app: AppHandle) -> Checked {
+    check_and_download(&app, Trigger::Manual).await
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -212,18 +253,17 @@ fn percent(received: u64, total: Option<u64>) -> u8 {
     }
 }
 
-async fn check_and_download<R: Runtime>(app: &AppHandle<R>, trigger: Trigger) {
-    let manual = trigger == Trigger::Manual;
+async fn check_and_download<R: Runtime>(app: &AppHandle<R>, trigger: Trigger) -> Checked {
     let Some(state) = app.try_state::<UpdaterState<R>>() else {
-        return;
+        return Checked::Failed;
     };
     let Some(_checking) = try_hold(&state.checking) else {
-        return;
+        return Checked::Busy;
     };
     if state.installing.load(Ordering::SeqCst) {
-        return;
+        return Checked::Busy;
     }
-    if manual {
+    if trigger == Trigger::Manual {
         let _ = state.menu_item.set_text("Checking for updates…");
         let _ = state.menu_item.set_enabled(false);
     }
@@ -232,8 +272,7 @@ async fn check_and_download<R: Runtime>(app: &AppHandle<R>, trigger: Trigger) {
         let updater = app.updater()?;
         let check = updater.check();
         let found = if trigger == Trigger::Launch {
-            // Don't hold up a launch on a slow or missing network; the
-            // background schedule tries again later.
+            // Don't hold up a launch on a slow or missing network.
             match tokio::time::timeout(LAUNCH_CHECK_TIMEOUT, check).await {
                 Ok(result) => result?,
                 Err(_) => return Ok(None),
@@ -297,34 +336,17 @@ async fn check_and_download<R: Runtime>(app: &AppHandle<R>, trigger: Trigger) {
                 drop(_checking);
                 request_restart(app);
             }
+            Checked::Ready { version }
         }
         Ok(None) => {
             restore_status(app);
-            if manual {
-                message(
-                    app,
-                    "YapYap is up to date",
-                    &format!(
-                        "You have the latest version, {}.",
-                        app.package_info().version
-                    ),
-                    MessageDialogKind::Info,
-                );
-            }
+            Checked::Latest
         }
         Err(error) => {
             restore_status(app);
-            // Automatic checks fail quietly (offline, GitHub unreachable) and
-            // try again on the next schedule.
+            // Launch checks fail quietly (offline, GitHub unreachable).
             eprintln!("update check failed: {error}");
-            if manual {
-                message(
-                    app,
-                    "Couldn't check for updates",
-                    &format!("{error}\n\nCheck your internet connection and try again."),
-                    MessageDialogKind::Error,
-                );
-            }
+            Checked::Failed
         }
     }
 }
