@@ -6,7 +6,7 @@
 
 **Talk it out.** Hold-to-talk dictation for your desktop, using your own OpenAI API key.
 
-Hold your shortcut → speak → see words almost immediately → release → get an accurate, cleaned-up version at the cursor.
+Hold your shortcut, talk, let go. Your words appear where your cursor is.
 
 [![Download for Windows](https://img.shields.io/badge/Download-Windows-0078D4?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/RexZhang4321/YapYap/releases/latest/download/YapYap-Windows-x64-setup.exe)
 [![Download for macOS](https://img.shields.io/badge/Download-macOS-000000?style=for-the-badge&logo=apple&logoColor=white)](https://github.com/RexZhang4321/YapYap/releases/latest/download/YapYap-macOS-universal.dmg)
@@ -28,26 +28,26 @@ Hold your shortcut → speak → see words almost immediately → release → ge
 ## Why YapYap
 
 - **Bring your own key.** Audio goes straight to OpenAI. There is no dictation backend in between, and no analytics.
-- **Feels instant, ends up accurate.** Live words show up in a floating overlay while you speak. When you release, the full recording is transcribed again for the final text.
-- **Cleanup keeps your meaning.** An optional light pass removes filler words and fixes punctuation. Numbers, identifiers, URLs and filenames are left as you said them.
-- **Your dictation isn't lost.** Audio and transcripts stay in memory. If a stage fails, you can retry, copy the original transcript, or paste again into a new target.
+- **Fast.** Live words show up in a small overlay while you talk, and the final text is usually there a moment after you let go. If the live words look incomplete, YapYap transcribes the full recording. You can also have it do that always, or never.
+- **Tidied up, not rewritten.** An optional light pass drops filler words and fixes punctuation. Numbers, identifiers, URLs and filenames are left as you said them.
+- **Your words aren't lost.** If OpenAI can't be reached or a paste isn't possible, YapYap keeps the recording and the words in memory until you've used them. The shortcut keeps working meanwhile.
+- **Pastes where you started, or not at all.** If you clicked somewhere else, YapYap doesn't guess: click a text box, tap the shortcut, and the words go there. What you had copied is put back afterward, and a newer copy is never overwritten.
 - **Keeps itself up to date.** YapYap checks for a new version when it opens and updates itself silently, never in the middle of a dictation. Every update is signature-checked before it installs.
-- **Safe insertion.** YapYap checks the destination before it pastes and refuses if the app, caret or window changed. Your clipboard is restored afterward, and a newer copy is never overwritten.
 
 ## How it works
 
 ```mermaid
 flowchart LR
-    A[🎙️ Hold shortcut<br/>record in memory] --> B[gpt-live-transcribe<br/>provisional overlay]
-    A --> C[gpt-transcribe<br/>canonical transcript]
-    C --> D[gpt-6-luna<br/>light cleanup]
+    A[🎙️ Hold shortcut<br/>record in memory] --> B[gpt-live-transcribe<br/>words while you talk]
+    B -->|complete| D[gpt-6-luna<br/>tidy up, if needed]
+    B -->|incomplete,<br/>or always| C[gpt-transcribe<br/>the full recording]
+    C --> D
     D --> E[Guarded paste<br/>at the cursor]
-    C -. cleanup fails .-> E
 ```
 
-When stages disagree, YapYap trusts them in this order:
-**original audio › canonical transcript › cleaned transcript › live preview**.
-Each phase can be turned off on its own under **Processing phases** in the app.
+When they disagree, YapYap trusts them in this order:
+**original audio › final transcript › tidied transcript › live words while you talk**.
+Unfinished live words are never pasted. You choose what runs in **Settings › Dictation**.
 
 ## Platforms
 
@@ -60,7 +60,8 @@ Each phase can be turned off on its own under **Processing phases** in the app.
 ### Known limitations
 
 - **SmartScreen may still warn on Windows.** The installer is signed, but a new publisher has to build reputation first. If Windows warns you, choose **More info → Run anyway**.
-- **Pending audio is lost if the app quits or crashes.** YapYap keeps recordings in memory only, by design.
+- **Unfinished recordings are lost if YapYap crashes.** They are kept in memory only, by design. Before you quit, YapYap asks.
+- **One recording lasts about four minutes** with most microphones. Then YapYap stops by itself and pastes what it has.
 - **Needs an internet connection and an OpenAI API key.** There is no offline mode.
 - **Windows can't paste into apps running as administrator.** Use **Copy** in YapYap and paste by hand.
 
@@ -72,30 +73,30 @@ Open work is listed in [TASKS.md](docs/dev/TASKS.md), and the reasoning behind d
 
 1. [Download the installer](https://github.com/RexZhang4321/YapYap/releases/latest/download/YapYap-Windows-x64-setup.exe), run it, then launch **YapYap** from the Start menu.
    It installs for the current user only, in `%LOCALAPPDATA%\YapYap`. It needs no admin rights, except that Windows may ask for permission if it has to install the WebView2 runtime.
-2. Open **Settings**, save your [OpenAI API key](https://platform.openai.com/api-keys), allow microphone access, and choose a shortcut. The default is `Ctrl+Alt+F8`. Windows records with the system microphone, so desktop apps must be allowed to use it.
-3. Closing the window keeps YapYap running in the tray. Choose **Quit** from the tray to exit.
+2. YapYap leads you through the rest: add your [OpenAI API key](https://platform.openai.com/api-keys), check the microphone, and try it. The shortcut is `Ctrl+Alt+F8`, and you can change it.
+3. Closing the window keeps YapYap running in the tray. Choose **Quit YapYap** from the tray icon to exit.
 
-The [user guide](docs/USER_GUIDE.md) covers dictating, cancelling and recovering your words.
+The [user guide](docs/USER_GUIDE.md) covers everything else, including what happens when something goes wrong.
 
 ### macOS
 
 1. [Download the app](https://github.com/RexZhang4321/YapYap/releases/latest/download/YapYap-macOS-universal.dmg), open it and drag **YapYap** to **Applications**. It runs on Apple Silicon and Intel Macs, and it's signed and notarized by Apple.
-2. Open **Settings**, save your [OpenAI API key](https://platform.openai.com/api-keys), and choose a shortcut. Allow **Microphone** access when asked, and turn on YapYap under **System Settings → Privacy & Security → Accessibility** so it can paste at your cursor.
-3. Closing the window keeps YapYap running in the menu bar. Choose **Quit** from the menu bar icon to exit.
+2. YapYap leads you through the rest: add your [OpenAI API key](https://platform.openai.com/api-keys), allow the microphone, let YapYap type in other apps, and try it. The last permission is under **System Settings → Privacy & Security**: turn on YapYap in **Accessibility**, or from macOS 27.3 add it with **+** and choose **Override System Protections**. The shortcut is `Control+Option+F8` (with `Fn` if your F keys control brightness and sound), and you can change it.
+3. Closing the window keeps YapYap running in the menu bar. Choose **Quit YapYap** from the menu bar icon to exit.
 
 ### Updates
 
-YapYap updates itself. Each time it opens, it checks for a new version and, if there is one, installs it silently and reopens. This takes a few seconds, and you can see the progress in the window. You can also choose **Check for updates…** from the tray or menu bar icon at any time. Updates come from this repository's [Releases](https://github.com/RexZhang4321/YapYap/releases) page and are signature-checked before they install.
+YapYap updates itself. Each time it opens, it checks for a new version and, if there is one, installs it silently and reopens. This takes a few seconds, and you can see the progress in the window. You can also check at any time, under **Settings › Advanced** or with **Check for updates…** in the tray or menu bar icon. Updates come from this repository's [Releases](https://github.com/RexZhang4321/YapYap/releases) page and are signature-checked before they install.
 
 ## Cost
 
 YapYap is free. OpenAI bills your API account directly for each dictation:
 
-- a transcription of the full recording, when **Full audio transcription** is on;
-- streaming transcription while you speak, when **Show live words** is on (or when full audio transcription is off, since the live transcript is then the final one);
-- a short text request, when cleanup is on.
+- streaming transcription while you talk. It is left out only when **Show words while I talk** is off and **Double-check the full recording** is set to **Always**;
+- a transcription of the full recording, always, only when needed, or never, depending on **Double-check the full recording**;
+- a short text request, when **Tidy up what I say** is on and the words need it.
 
-You can turn each of these off under **Processing phases** or in **Settings**. See [OpenAI pricing](https://developers.openai.com/api/docs/pricing) for current rates, and consider setting a usage limit in your OpenAI account.
+All of these are under **Settings › Dictation**. See [OpenAI pricing](https://developers.openai.com/api/docs/pricing) for current rates, and consider setting a usage limit in your OpenAI account.
 
 ## Develop
 
@@ -127,7 +128,7 @@ npm run install:macos      # build, sign, replace /Applications/YapYap.app and l
 ```sh
 npm test                   # deterministic frontend and platform tests
 npm run test:ui            # rendered UI checks (Playwright)
-npm run test:group3        # macOS group 3 regression suite
+npm run test:group3        # all of the above for both platforms, native tests and the key scan
 ```
 
 Real API checks are opt-in. Regular tests use fixtures and fakes.
@@ -137,8 +138,9 @@ Real API checks are opt-in. Regular tests use fixtures and fakes.
 ```
 YapYap/
 ├── desktop/
-│   ├── src/                 # React UI, dictation controller, session and recovery logic
-│   │   └── platform/        # build-time platform modules (windows / macos / unsupported)
+│   ├── src/                 # the app's logic (app.ts, dictations.ts), overlay and window
+│   │   ├── platform/        # build-time platform modules (windows / macos / unsupported)
+│   │   └── ui/              # React components of the main window and Settings
 │   ├── src-tauri/           # Rust: capture, credentials, shortcuts, overlay, insertion, transport
 │   └── scripts/             # tests, smoke harnesses, install and release scripts
 └── docs/
@@ -154,13 +156,17 @@ YapYap/
 
 ## Privacy
 
-- Your API key is stored in Windows Credential Manager or the macOS Keychain. Only native code reads it, and it never goes through the UI layer.
-- Audio is kept in memory only. It is released after a successful insert or when you discard the session. Quitting the app or a crash loses any pending audio. The one exception is **Download WAV**, which you choose yourself: it saves the recording to your Downloads folder, and that file stays there until you delete it.
+- Your API key is stored in Windows Credential Manager or the macOS Keychain. Only native code reads it, and no command returns it to the window you type it into.
+- The microphone is off until you talk.
+- Audio is kept in memory only. It is released once your words are ready, or when you discard a recording that couldn't be finished. The one exception is one you choose yourself: saving such a recording in your Downloads folder. That file stays there until you delete it.
+- Your last ten dictations are kept in memory so you can copy them, and forgotten when you quit.
 - Audio and transcripts go only to OpenAI, under your own API account. OpenAI's [data controls](https://developers.openai.com/api/docs/guides/your-data) describe how long they keep API data. YapYap has no server of its own and no analytics.
 - Dictated text and keys are never logged.
-- Your vocabulary is saved only in `personalization.json` in YapYap's app data folder. Each request to OpenAI includes your vocabulary as spelling hints. With app context on, it also includes the kind of app you're dictating into (code editor, terminal, chat, email or document), never the app's name, window title or text. **Settings → Clear vocabulary and learned fixes** deletes them.
-- To learn from your corrections (on by default), YapYap rereads the text field it just pasted into for up to a minute after each dictation, using Windows UI Automation or macOS Accessibility. The field's text stays in memory and is discarded when the minute ends. Only learned word pairs such as "tari" → "Tauri" are saved, in the same local file, and nothing read from the field is sent anywhere. Password fields and password managers are never read. Turn it off under **Settings → Learn from words you correct after dictating**.
-- Uninstalling does not delete the saved key. Choose **Settings → Remove key** first, or delete `com.jingxuan-zhang.yapyap/openai-api-key` in Windows Credential Manager or Keychain Access.
+- Your vocabulary is saved only in `personalization.json` in YapYap's app data folder. Each request to OpenAI includes your vocabulary as spelling hints. With **Match the app I'm in** on, it also includes the kind of app you're dictating into (code editor, terminal, chat, email or document), never the app's name, window title or text. You can remove words one by one under **Settings › Vocabulary**.
+- Dictated words pass through the clipboard for a moment. They are marked as temporary, so they stay out of the Windows clipboard history and most Mac clipboard managers, and aren't synced to other devices.
+- Right before pasting, YapYap reads the one character in front of your cursor to decide whether a space is needed. It never leaves that check.
+- To learn from your corrections (on by default), YapYap rereads the text field it just pasted into for up to a minute after each dictation, using Windows UI Automation or macOS Accessibility. The field's text stays in memory and is discarded when the minute ends. Only learned word pairs such as "tari" → "Tauri" are saved, in the same local file, and nothing read from the field is sent anywhere. Password fields and password managers are never read. Turn it off with **Settings › Vocabulary › Learn from my corrections**.
+- Uninstalling does not delete the saved key. Choose **Remove** next to it in **Settings › General** first, or delete `com.jingxuan-zhang.yapyap/openai-api-key` in Windows Credential Manager or Keychain Access.
 
 See [KEY_SECURITY.md](docs/KEY_SECURITY.md) for the repeatable local leak audit. To report a security problem, see [SECURITY.md](SECURITY.md).
 
@@ -170,7 +176,7 @@ Bug reports and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md
 
 ## Roadmap
 
-After the core pipeline is finished: personal vocabulary and app-aware context, undo and a raw-vs-cleaned comparison view, true inline live transcription, formatting voice commands, per-app profiles, and offline/local models. See [REQUIREMENTS.md](docs/dev/REQUIREMENTS.md) and the **Deferred after P0** section of [TASKS.md](docs/dev/TASKS.md).
+Longer recordings, transcribing while you talk, formatting voice commands, per-app profiles, and offline/local models. See [REQUIREMENTS.md](docs/dev/REQUIREMENTS.md) and the **Deferred after P0** section of [TASKS.md](docs/dev/TASKS.md).
 
 ## License
 

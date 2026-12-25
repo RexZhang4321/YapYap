@@ -125,6 +125,25 @@ fn open_stream(
     Ok((stream, started))
 }
 
+pub(crate) fn microphones() -> (Option<String>, Vec<String>) {
+    // cpal's COM objects belong to the thread that made them.
+    thread::spawn(|| {
+        let host = cpal::host_from_id(cpal::HostId::Wasapi).ok()?;
+        let default = host
+            .default_input_device()
+            .and_then(|device| device.name().ok());
+        let names = host
+            .input_devices()
+            .map(|devices| devices.filter_map(|device| device.name().ok()).collect())
+            .unwrap_or_default();
+        Some((default, names))
+    })
+    .join()
+    .ok()
+    .flatten()
+    .unwrap_or_default()
+}
+
 fn select_device(
     host: &cpal::Host,
     label: Option<String>,

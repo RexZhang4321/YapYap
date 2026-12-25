@@ -1,16 +1,25 @@
-//! Windows text destination capture, clipboard recovery, and guarded insertion.
+//! Windows: remembers where each dictation started and pastes its words there.
+//!
+//! The clipboard carries the words. What the user had copied is saved first and
+//! put back shortly after the paste, unless they copied something newer. A
+//! clipboard that can't be saved never blocks a paste; the result says so. The
+//! words are marked so that they stay out of the clipboard history.
 use crate::platform::clipboard_shared::{restore_if_owned, ClipboardAdapter};
+use crate::platform::focus_windows::{character_before_cursor, nowhere_to_type};
 use crate::platform::insertion_shared::{
-    claim_paste, code, insertion_outcome, validate_text, with_replace_explicitly,
-    with_restore_pending, DestinationAdapter, DictationTarget, InsertionResult,
+    apart_from, code, validate_text, Backup, DestinationAdapter, InsertionResult, Targets,
 };
-use std::{mem::size_of, ptr, sync::Mutex, thread, time::Duration};
-use tauri::State;
-
-pub const TEST_TEXT: &str = "YapYap dictation insertion probe";
+use std::{
+    mem::size_of,
+    ptr,
+    sync::{Arc, Mutex, MutexGuard},
+    thread,
+    time::{Duration, Instant},
+};
+use tauri::{Manager, State, WebviewWindow};
 
 #[repr(C)]
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Rect {
     left: i32,
     top: i32,
@@ -70,6 +79,8 @@ unsafe extern "system" {
     fn GetClipboardData(format: u32) -> isize;
     fn SetClipboardData(format: u32, data: isize) -> isize;
     fn GetClipboardSequenceNumber() -> u32;
+    fn GetOpenClipboardWindow() -> isize;
+    fn RegisterClipboardFormatW(name: *const u16) -> u32;
 }
 
 #[link(name = "kernel32")]
@@ -79,35 +90,71 @@ unsafe extern "system" {
     fn GlobalUnlock(handle: isize) -> i32;
     fn GlobalFree(handle: isize) -> isize;
     fn GlobalSize(handle: isize) -> usize;
-    fn GetLastError() -> u32;
-    fn SetLastError(code: u32);
 }
 
 const CF_UNICODETEXT: u32 = 13;
+/// Next to our words, this keeps them out of the clipboard history (Win+V) and
+/// from being synced to the user's other devices.
+const NOT_FOR_HISTORY: &str = "ExcludeClipboardContentFromMonitorProcessing";
+/// CF_DIB and CF_DIBV5. Windows makes each from the other, so one is enough.
+const IMAGE_FORMATS: [u32; 2] = [8, 17];
 const GMEM_MOVEABLE: u32 = 2;
-const MAX_CLIPBOARD_BYTES: usize = 64 * 1024 * 1024;
+/// Room for a large screenshot or photo. Anything bigger is not put back.
+const MAX_CLIPBOARD_BYTES: usize = 256 * 1024 * 1024;
+const MAX_FORMATS: usize = 256;
+/// Some apps only prepare a format when it's asked for; don't wait on many.
+const READ_PATIENCE: Duration = Duration::from_millis(750);
+/// After every change, Windows itself and clipboard managers open the clipboard
+/// again and again for some 40 ms. An app that pastes at such a moment can't,
+/// and many then do nothing, without a word. So the others go first.
+const OTHERS_FIRST: Duration = Duration::from_millis(45);
+/// They are done when nobody had the clipboard open for this long.
+const QUIET: Duration = Duration::from_millis(8);
+/// The app needs a moment to read the clipboard before it's put back.
+const PASTE_SETTLE: Duration = Duration::from_millis(250);
+/// How long another app may hold the clipboard before it isn't put back.
+const RESTORE_PATIENCE: Duration = Duration::from_secs(3);
+/// Longer than the wait for an earlier paste to put its clipboard back.
+const TURN_PATIENCE: Duration = Duration::from_secs(5);
+const KEYS_PATIENCE: Duration = Duration::from_secs(4);
 
-#[derive(Clone)]
+/// Clipboard formats and their bytes, in the order the source app offered them.
+#[derive(Clone, Default)]
 struct ClipboardSnapshot(Vec<(u32, Vec<u8>)>);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct Target {
     window: isize,
     focus: isize,
     caret: Option<Rect>,
 }
 
-#[derive(Default)]
-struct InsertionData {
-    target: Option<Target>,
-    dictation: Option<DictationTarget<Target>>,
-    clipboard_recovery: Option<ClipboardSnapshot>,
+impl Target {
+    fn same_field(&self, other: &Target) -> bool {
+        self.window == other.window && self.focus == other.focus
+    }
 }
 
-pub struct InsertionState(Mutex<InsertionData>);
-impl Default for InsertionState {
-    fn default() -> Self {
-        Self(Mutex::new(InsertionData::default()))
+#[derive(Default)]
+struct InsertionData {
+    targets: Targets<Target>,
+    /// Where nothing seemed to take text. Asking again there pastes anyway.
+    refused: Option<Target>,
+    /// Windows where the user did that. They aren't questioned again.
+    trusted: Vec<isize>,
+}
+
+#[derive(Default)]
+pub struct InsertionState {
+    data: Mutex<InsertionData>,
+    /// Held from writing the words until the user's clipboard is back, so a
+    /// second dictation never saves the first one's words as the user's.
+    clipboard: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl InsertionState {
+    fn data(&self) -> Result<MutexGuard<'_, InsertionData>, String> {
+        self.data.lock().map_err(|_| code::STATE_UNAVAILABLE.into())
     }
 }
 
@@ -129,15 +176,19 @@ fn target() -> Result<Target, String> {
     unsafe {
         let window = GetForegroundWindow();
         if window == 0 {
-            return Err(code::FOREGROUND_MISSING.into());
+            return Err(code::NOWHERE.into());
         }
-        let thread_id = GetWindowThreadProcessId(window, ptr::null_mut());
+        let mut process = 0;
+        let thread_id = GetWindowThreadProcessId(window, &mut process);
+        if process == std::process::id() {
+            return Err(code::SELF_FOCUSED.into());
+        }
         let mut info = GuiThreadInfo {
             size: size_of::<GuiThreadInfo>() as u32,
             ..Default::default()
         };
         if GetGUIThreadInfo(thread_id, &mut info) == 0 || info.focus == 0 {
-            return Err(code::FOCUS_UNIDENTIFIABLE.into());
+            return Err(code::NOWHERE.into());
         }
         Ok(Target {
             window,
@@ -147,40 +198,32 @@ fn target() -> Result<Target, String> {
     }
 }
 
-#[tauri::command]
-pub fn capture_target(state: State<'_, InsertionState>) -> Result<String, String> {
-    let mut data = state.0.lock().map_err(|_| code::STATE_UNAVAILABLE)?;
-    if data.clipboard_recovery.is_some() {
-        return Err(code::CLIPBOARD_RESTORE_BEFORE_ATTEMPT.into());
-    }
-    data.target = None;
-    drop(data);
-    let found = NativeDestination::capture()?;
-    state.0.lock().map_err(|_| code::STATE_UNAVAILABLE)?.target = Some(found);
-    Ok(code::TARGET_CAPTURED.into())
-}
-
+/// The paste waits until no modifier is down: Ctrl+V with Alt or Shift held is
+/// a different command in the target app.
 fn wait_for_modifiers() -> Result<(), String> {
-    for _ in 0..75 {
+    let deadline = Instant::now() + KEYS_PATIENCE;
+    loop {
         let held = [0x10, 0x11, 0x12, 0x5b, 0x5c]
             .iter()
             .any(|key| unsafe { GetAsyncKeyState(*key) } < 0);
         if !held {
             return Ok(());
         }
-        thread::sleep(Duration::from_millis(20));
+        if Instant::now() >= deadline {
+            return Err(code::MODIFIERS_HELD.into());
+        }
+        thread::sleep(Duration::from_millis(10));
     }
-    Err(code::MODIFIERS_HELD.into())
 }
 
 struct OpenClipboardGuard;
 impl OpenClipboardGuard {
     fn new(owner: isize) -> Result<Self, String> {
-        for _ in 0..10 {
+        for _ in 0..20 {
             if unsafe { OpenClipboard(owner) } != 0 {
                 return Ok(Self);
             }
-            thread::sleep(Duration::from_millis(20));
+            thread::sleep(Duration::from_millis(10));
         }
         Err(code::CLIPBOARD_BUSY.into())
     }
@@ -193,45 +236,90 @@ impl Drop for OpenClipboardGuard {
     }
 }
 
-fn read_clipboard_snapshot() -> Result<ClipboardSnapshot, String> {
-    unsafe {
-        let mut format = 0;
-        let mut formats = Vec::new();
-        let mut total_bytes = 0usize;
-        loop {
-            SetLastError(0);
-            format = EnumClipboardFormats(format);
-            if format == 0 {
-                if GetLastError() != 0 {
-                    return Err(code::CLIPBOARD_FORMATS_UNENUMERATED.into());
-                }
-                break;
-            }
-            if formats.len() >= 128 {
-                return Err(code::CLIPBOARD_TOO_MANY_FORMATS.into());
-            }
-            // These formats use GDI handles or owner rendering, not movable global memory.
-            if matches!(format, 2 | 3 | 9 | 14 | 0x80) {
-                return Err(code::CLIPBOARD_FORMAT_HANDLE.into());
-            }
-            let handle = GetClipboardData(format);
-            if handle == 0 {
-                return Err(code::CLIPBOARD_FORMAT_UNREADABLE.into());
-            }
-            let bytes = GlobalSize(handle);
-            total_bytes = total_bytes.saturating_add(bytes);
-            if bytes == 0 || total_bytes > MAX_CLIPBOARD_BYTES {
-                return Err(code::CLIPBOARD_FORMAT_UNSUPPORTED.into());
-            }
-            let pointer = GlobalLock(handle);
-            if pointer.is_null() {
-                return Err(code::CLIPBOARD_FORMAT_BACKUP_FAILED.into());
-            }
-            let content = std::slice::from_raw_parts(pointer, bytes).to_vec();
-            GlobalUnlock(handle);
-            formats.push((format, content));
+/// Waits until the others are done with the clipboard that was just changed.
+fn let_others_look(owner: isize) -> Result<(), String> {
+    let changed = Instant::now();
+    let mut quiet_since = changed;
+    while changed.elapsed() < OTHERS_FIRST || quiet_since.elapsed() < QUIET {
+        if changed.elapsed() > OTHERS_FIRST * 5 {
+            break;
         }
-        Ok(ClipboardSnapshot(formats))
+        thread::sleep(Duration::from_millis(1));
+        if unsafe { GetOpenClipboardWindow() } != 0 {
+            quiet_since = Instant::now();
+        }
+    }
+    OpenClipboardGuard::new(owner).map(drop)
+}
+
+/// GDI handles, owner-drawn and private formats aren't bytes that can be saved.
+/// Windows makes the common ones again from what is saved, such as a bitmap
+/// from its DIB.
+fn handle_format(format: u32) -> bool {
+    matches!(
+        format,
+        2 | 3 | 9 | 14 | 0x80 | 0x82 | 0x83 | 0x8e | 0x200..=0x3ff
+    )
+}
+
+enum Skipped {
+    Unreadable,
+    TooLarge,
+}
+
+fn read_format(format: u32, room: usize) -> Result<Vec<u8>, Skipped> {
+    unsafe {
+        let handle = GetClipboardData(format);
+        if handle == 0 {
+            return Err(Skipped::Unreadable);
+        }
+        let bytes = GlobalSize(handle);
+        if bytes == 0 {
+            return Err(Skipped::Unreadable);
+        }
+        if bytes > room {
+            return Err(Skipped::TooLarge);
+        }
+        let pointer = GlobalLock(handle);
+        if pointer.is_null() {
+            return Err(Skipped::Unreadable);
+        }
+        let content = std::slice::from_raw_parts(pointer, bytes).to_vec();
+        GlobalUnlock(handle);
+        Ok(content)
+    }
+}
+
+fn read_clipboard(limit: usize) -> Backup<ClipboardSnapshot> {
+    let started = Instant::now();
+    let mut saved: Vec<(u32, Vec<u8>)> = Vec::new();
+    let (mut total, mut format) = (0usize, 0u32);
+    let (mut something, mut too_large) = (false, false);
+    loop {
+        // An error ends the list like its end does: keep what was read so far.
+        format = unsafe { EnumClipboardFormats(format) };
+        if format == 0 || saved.len() >= MAX_FORMATS || started.elapsed() > READ_PATIENCE {
+            break;
+        }
+        something = true;
+        let image = IMAGE_FORMATS.contains(&format);
+        if handle_format(format)
+            || (image && saved.iter().any(|(kept, _)| IMAGE_FORMATS.contains(kept)))
+        {
+            continue;
+        }
+        match read_format(format, limit - total) {
+            Ok(content) => {
+                total += content.len();
+                saved.push((format, content));
+            }
+            Err(Skipped::TooLarge) => too_large = true,
+            Err(Skipped::Unreadable) => {}
+        }
+    }
+    Backup {
+        lost: too_large || (something && saved.is_empty()),
+        contents: ClipboardSnapshot(saved),
     }
 }
 
@@ -239,8 +327,8 @@ struct NativeClipboard;
 impl ClipboardAdapter for NativeClipboard {
     type Snapshot = ClipboardSnapshot;
     type Revision = u32;
-    fn snapshot() -> Result<Self::Snapshot, String> {
-        read_clipboard_snapshot()
+    fn back_up() -> Backup<Self::Snapshot> {
+        read_clipboard(MAX_CLIPBOARD_BYTES)
     }
     fn revision() -> Self::Revision {
         unsafe { GetClipboardSequenceNumber() }
@@ -252,7 +340,7 @@ impl ClipboardAdapter for NativeClipboard {
         if Self::revision() != revision {
             return Err(code::CLIPBOARD_CHANGED.into());
         }
-        set_clipboard_snapshot(snapshot)
+        write_clipboard(&snapshot.0)
     }
 }
 
@@ -264,10 +352,7 @@ fn clipboard_contains_text(expected: &str) -> bool {
         }
         let bytes = GlobalSize(handle);
         let pointer = GlobalLock(handle) as *const u16;
-        if pointer.is_null() || bytes < 2 {
-            if !pointer.is_null() {
-                GlobalUnlock(handle);
-            }
+        if pointer.is_null() {
             return false;
         }
         let units = std::slice::from_raw_parts(pointer, bytes / 2);
@@ -281,85 +366,65 @@ fn clipboard_contains_text(expected: &str) -> bool {
     }
 }
 
-fn set_clipboard_snapshot(snapshot: &ClipboardSnapshot) -> Result<(), String> {
+/// Replaces the clipboard. Everything is copied into system memory first, so a
+/// failure there leaves the clipboard as it was.
+fn write_clipboard(formats: &[(u32, Vec<u8>)]) -> Result<(), String> {
+    struct Handles(Vec<(u32, isize)>);
+    impl Drop for Handles {
+        fn drop(&mut self) {
+            for (_, handle) in &self.0 {
+                unsafe {
+                    GlobalFree(*handle);
+                }
+            }
+        }
+    }
+    let failed = || code::CLIPBOARD_WRITE_FAILED.to_string();
     unsafe {
-        let mut handles = Vec::with_capacity(snapshot.0.len());
-        for (format, content) in &snapshot.0 {
+        let mut handles = Handles(Vec::with_capacity(formats.len()));
+        for (format, content) in formats {
             let handle = GlobalAlloc(GMEM_MOVEABLE, content.len());
             if handle == 0 {
-                for (_, unused) in handles {
-                    GlobalFree(unused);
-                }
-                return Err(code::CLIPBOARD_RESTORE_ALLOC_FAILED.into());
+                return Err(failed());
             }
+            handles.0.push((*format, handle));
             let pointer = GlobalLock(handle);
             if pointer.is_null() {
-                GlobalFree(handle);
-                for (_, unused) in handles {
-                    GlobalFree(unused);
-                }
-                return Err(code::CLIPBOARD_RESTORE_ALLOC_FAILED.into());
+                return Err(failed());
             }
             ptr::copy_nonoverlapping(content.as_ptr(), pointer, content.len());
             GlobalUnlock(handle);
-            handles.push((*format, handle));
         }
         if EmptyClipboard() == 0 {
-            for (_, unused) in handles {
-                GlobalFree(unused);
-            }
-            return Err(code::CLIPBOARD_RESTORE_CLEAR_FAILED.into());
+            return Err(failed());
         }
-        for index in 0..handles.len() {
-            let (format, handle) = handles[index];
+        // Keep the source app's order: apps paste the first format they know.
+        handles.0.reverse();
+        while let Some((format, handle)) = handles.0.pop() {
             if SetClipboardData(format, handle) == 0 {
-                for (_, unused) in handles.into_iter().filter(|(_, handle)| *handle != 0) {
-                    GlobalFree(unused);
-                }
-                return Err(code::CLIPBOARD_FORMAT_RESTORE_FAILED.into());
+                handles.0.push((format, handle));
+                return Err(failed());
             }
-            handles[index].1 = 0; // Windows owns a successfully transferred handle.
+            // Windows owns a successfully transferred handle.
         }
         Ok(())
     }
 }
 
-fn set_plain_clipboard(text: Option<&str>) -> Result<(), String> {
-    unsafe {
-        let handle = if let Some(text) = text {
-            let mut utf16: Vec<u16> = text.encode_utf16().collect();
-            utf16.push(0);
-            let bytes = utf16.len() * 2;
-            let handle = GlobalAlloc(GMEM_MOVEABLE, bytes);
-            if handle == 0 {
-                return Err(code::CLIPBOARD_ALLOC_FAILED.into());
-            }
-            let pointer = GlobalLock(handle);
-            if pointer.is_null() {
-                GlobalFree(handle);
-                return Err(code::CLIPBOARD_ALLOC_FAILED.into());
-            }
-            ptr::copy_nonoverlapping(utf16.as_ptr() as *const u8, pointer, bytes);
-            GlobalUnlock(handle);
-            handle
-        } else {
-            0
-        };
-        if EmptyClipboard() == 0 {
-            if handle != 0 {
-                GlobalFree(handle);
-            }
-            return Err(code::CLIPBOARD_CLEAR_FAILED.into());
-        }
-        if handle == 0 {
-            return Ok(());
-        }
-        if SetClipboardData(CF_UNICODETEXT, handle) == 0 {
-            GlobalFree(handle);
-            return Err(code::CLIPBOARD_TEXT_FAILED.into());
-        }
-        Ok(())
+fn text_format(text: &str) -> (u32, Vec<u8>) {
+    let units = text.encode_utf16().chain(Some(0));
+    (CF_UNICODETEXT, units.flat_map(u16::to_le_bytes).collect())
+}
+
+/// Our words, only there to be pasted.
+fn write_words(text: &str) -> Result<(), String> {
+    let name: Vec<u16> = NOT_FOR_HISTORY.encode_utf16().chain(Some(0)).collect();
+    let mut formats = vec![text_format(text)];
+    match unsafe { RegisterClipboardFormatW(name.as_ptr()) } {
+        0 => {}
+        mark => formats.push((mark, vec![0; 4])),
     }
+    write_clipboard(&formats)
 }
 
 fn key(vk: u16, up: bool) -> Input {
@@ -399,7 +464,7 @@ fn paste() -> Result<(), String> {
                 size_of::<Input>() as i32,
             );
         }
-        return Err(code::PASTE_REJECTED.into());
+        return Err(code::PASTE_UNCERTAIN.into());
     }
     Ok(())
 }
@@ -407,7 +472,7 @@ fn paste() -> Result<(), String> {
 // The mouse pointer is deliberately not compared: moving it does not change
 // where Ctrl+V lands. A click that moves focus or the caret is caught below.
 fn same_target(original: Target, current: Target) -> Result<(), String> {
-    if current.window != original.window || current.focus != original.focus {
+    if !current.same_field(&original) {
         return Err(code::FOCUS_CHANGED.into());
     }
     if current.caret != original.caret {
@@ -416,99 +481,109 @@ fn same_target(original: Target, current: Target) -> Result<(), String> {
     Ok(())
 }
 
-fn restore_after_paste(
-    owner: isize,
-    state: &InsertionState,
-    previous: &ClipboardSnapshot,
-    our_sequence: u32,
-    text: &str,
-) -> Result<bool, String> {
-    let mut restored = false;
-    if unsafe { GetClipboardSequenceNumber() } == our_sequence {
-        let _clipboard = OpenClipboardGuard::new(owner)?;
-        restored = restore_if_owned::<NativeClipboard>(previous, our_sequence, text)?;
-    }
-    state
-        .0
-        .lock()
-        .map_err(|_| code::STATE_UNAVAILABLE)?
-        .clipboard_recovery = None;
-    Ok(restored)
+/// The user's clipboard, waiting to replace the words we put there.
+struct Restore {
+    previous: ClipboardSnapshot,
+    sequence: u32,
+    text: String,
 }
 
-fn insert_text(
+impl Restore {
+    /// Tries again while another app holds the clipboard, and stops at once if
+    /// the user copied something newer.
+    fn put_back(&self, owner: isize) {
+        let deadline = Instant::now() + RESTORE_PATIENCE;
+        while NativeClipboard::revision() == self.sequence {
+            let done = OpenClipboardGuard::new(owner).is_ok_and(|_clipboard| {
+                restore_if_owned::<NativeClipboard>(&self.previous, self.sequence, &self.text)
+                    .is_ok()
+            });
+            if done || Instant::now() >= deadline {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// Pastes the words where the dictation started. Returns as soon as the keys
+/// are sent; the caller finishes the returned `Restore` afterwards.
+fn paste_words(
     owner: isize,
     state: &InsertionState,
-    original: Target,
+    session_id: &str,
     text: &str,
-    session_id: Option<&str>,
-) -> Result<InsertionResult, String> {
+) -> Result<(InsertionResult, Target, Restore), String> {
     validate_text(text)?;
+    let original = state.data()?.targets.pending(session_id)?;
     wait_for_modifiers()?;
     NativeDestination::verify(&original)?;
+    let text = apart_from(character_before_cursor(), text);
     let clipboard = OpenClipboardGuard::new(owner)?;
-    let previous = NativeClipboard::snapshot()?;
-    {
-        let mut data = state.0.lock().map_err(|_| code::STATE_UNAVAILABLE)?;
-        if data.clipboard_recovery.is_some() {
-            return Err(code::CLIPBOARD_RESTORE_BEFORE_INSERT.into());
-        }
-        data.clipboard_recovery = Some(previous.clone());
-    }
-    if let Err(error) = set_plain_clipboard(Some(text)) {
-        if set_clipboard_snapshot(&previous).is_ok() {
-            state
-                .0
-                .lock()
-                .map_err(|_| code::STATE_UNAVAILABLE)?
-                .clipboard_recovery = None;
-        }
+    let Backup { contents, lost } = NativeClipboard::back_up();
+    if let Err(error) = write_words(&text) {
+        let _ = write_clipboard(&contents.0);
         return Err(error);
     }
     drop(clipboard);
-    let our_sequence = unsafe { GetClipboardSequenceNumber() };
-    // Recheck after acquiring/backing up the clipboard, immediately before paste.
-    let preflight = (|| {
-        NativeDestination::verify(&original)?;
-        if let Some(id) = session_id {
-            let mut data = state.0.lock().map_err(|_| code::STATE_UNAVAILABLE)?;
-            claim_paste(&mut data.dictation, id)?;
-        }
-        Ok::<(), String>(())
-    })();
-    if let Err(error) = preflight {
-        let restored = restore_after_paste(owner, state, &previous, our_sequence, text);
-        return Ok(InsertionResult {
-            clipboard_restored: matches!(restored, Ok(true)),
-            message: if restored.is_err() {
-                with_restore_pending(&error)
-            } else {
-                error
-            },
-            ..InsertionResult::refused("")
-        });
+    let restore = Restore {
+        previous: contents,
+        sequence: NativeClipboard::revision(),
+        text,
+    };
+    // Recheck after saving the clipboard, immediately before the paste.
+    let ready = let_others_look(owner)
+        .and_then(|()| NativeDestination::verify(&original))
+        .and_then(|()| state.data()?.targets.claim(session_id));
+    if let Err(error) = ready {
+        restore.put_back(owner);
+        return Err(error);
     }
-    let paste_result = NativeDestination::dispatch_paste();
-    thread::sleep(Duration::from_millis(250));
-    let restore_result = restore_after_paste(owner, state, &previous, our_sequence, text);
-    Ok(insertion_outcome(paste_result, restore_result))
+    let result = InsertionResult::attempted(NativeDestination::dispatch_paste(), lost);
+    Ok((result, original, restore))
 }
 
-#[tauri::command]
+/// Our paste moved the caret. A dictation started in the same spot meanwhile
+/// belongs right after it.
+fn follow_paste(state: &InsertionState, original: Target) {
+    let Ok(now) = target() else { return };
+    if !now.same_field(&original) {
+        return;
+    }
+    if let Ok(mut data) = state.data() {
+        data.targets.follow(|waiting| {
+            if *waiting == original {
+                *waiting = now;
+            }
+        });
+    }
+}
+
+/// Remembers where this dictation's words go. `again` means the user asked to
+/// paste at the current place after being told there was nowhere to.
+///
+/// Runs off the main thread: asking the app in front about its focus can wait.
+#[tauri::command(async)]
 pub fn capture_dictation_target(
     session_id: String,
+    again: bool,
     state: State<'_, InsertionState>,
 ) -> Result<(), String> {
-    let mut data = state.0.lock().map_err(|_| code::STATE_UNAVAILABLE)?;
-    data.dictation = None;
-    if data.clipboard_recovery.is_some() {
-        return Err(code::CLIPBOARD_RESTORE_BEFORE_DICTATION.into());
+    state.data()?.targets.forget(&session_id);
+    let found = NativeDestination::capture()?;
+    let trusted = {
+        let mut data = state.data()?;
+        let insisted = again && data.refused.is_some_and(|last| last.same_field(&found));
+        if insisted && !data.trusted.contains(&found.window) {
+            data.trusted.push(found.window);
+        }
+        data.trusted.contains(&found.window)
+    };
+    if !trusted && nowhere_to_type(found.window, found.focus) {
+        state.data()?.refused = Some(found);
+        return Err(code::NOWHERE.into());
     }
-    data.dictation = Some(DictationTarget {
-        session_id,
-        target: NativeDestination::capture()?,
-        paste_attempted: false,
-    });
+    state.data()?.targets.remember(session_id, found);
     Ok(())
 }
 
@@ -517,180 +592,58 @@ pub fn discard_dictation_target(
     session_id: String,
     state: State<'_, InsertionState>,
 ) -> Result<(), String> {
-    let mut data = state.0.lock().map_err(|_| code::STATE_UNAVAILABLE)?;
-    if data
-        .dictation
-        .as_ref()
-        .is_some_and(|item| item.session_id == session_id)
-    {
-        data.dictation = None;
-    }
+    state.data()?.targets.forget(&session_id);
     Ok(())
 }
 
-// Runs off the main thread: the paste waits for modifiers and sleeps before restoring the clipboard,
-// and blocking the window thread would stall other apps taking clipboard ownership from us.
-#[tauri::command(async)]
-pub fn insert_dictation_text(
+/// Answers right after the paste, so the overlay can say it's done, and puts
+/// the clipboard back afterwards. Runs off the main thread: it waits for keys,
+/// and blocking the window thread would stall other apps taking clipboard
+/// ownership from us.
+#[tauri::command]
+pub async fn insert_dictation_text(
     session_id: String,
     text: String,
-    window: tauri::WebviewWindow,
-    state: State<'_, InsertionState>,
+    window: WebviewWindow,
 ) -> InsertionResult {
-    let attempt = (|| {
-        let owner = window.hwnd().map_err(|_| code::APP_WINDOW_UNAVAILABLE)?.0 as isize;
-        let data = state.0.lock().map_err(|_| code::STATE_UNAVAILABLE)?;
-        let captured = data
-            .dictation
-            .as_ref()
-            .filter(|item| item.session_id == session_id)
-            .ok_or(code::DESTINATION_UNAVAILABLE)?;
-        if captured.paste_attempted {
-            return Ok(InsertionResult {
-                paste_attempted: true,
-                paste_sent: false,
-                clipboard_restored: false,
-                message: code::PASTE_ALREADY_ATTEMPTED.into(),
-            });
-        }
-        let original = captured.target;
-        drop(data);
-        insert_text(owner, &state, original, &text, Some(&session_id))
-    })();
-    attempt.unwrap_or_else(InsertionResult::refused)
+    let result = async {
+        let owner = window.hwnd().map_err(|_| code::APP_UNAVAILABLE)?.0 as isize;
+        let app = window.app_handle().clone();
+        let turn = app.state::<InsertionState>().clipboard.clone().lock_owned();
+        let turn = tokio::time::timeout(TURN_PATIENCE, turn)
+            .await
+            .map_err(|_| code::CLIPBOARD_BUSY)?;
+        let (send, receive) = tokio::sync::oneshot::channel();
+        tauri::async_runtime::spawn_blocking(move || {
+            let _turn = turn;
+            let state = app.state::<InsertionState>();
+            match paste_words(owner, &state, &session_id, &text) {
+                Ok((result, original, restore)) => {
+                    let _ = send.send(Ok(result));
+                    thread::sleep(PASTE_SETTLE);
+                    follow_paste(&state, original);
+                    restore.put_back(owner);
+                }
+                Err(error) => {
+                    let _ = send.send(Err(error));
+                }
+            }
+        });
+        receive
+            .await
+            .unwrap_or_else(|_| Err(code::STATE_UNAVAILABLE.into()))
+    }
+    .await;
+    result.unwrap_or_else(InsertionResult::refused)
 }
 
+/// A plain copy the user asked for. It replaces the clipboard for good.
 #[tauri::command(async)]
-pub fn insert_test_text(
-    window: tauri::WebviewWindow,
-    state: State<'_, InsertionState>,
-) -> Result<String, String> {
-    let owner = window
-        .hwnd()
-        .map_err(|_| code::APP_WINDOW_UNAVAILABLE.to_string())?
-        .0 as isize;
-    let original = state
-        .0
-        .lock()
-        .map_err(|_| code::STATE_UNAVAILABLE)?
-        .target
-        .take()
-        .ok_or(code::TARGET_MISSING)?;
-    let result = insert_text(owner, &state, original, TEST_TEXT, None)?;
-    if result.paste_sent {
-        Ok(result.message)
-    } else {
-        Err(result.message)
-    }
-}
-
-#[tauri::command]
-pub fn copy_dictation_text(
-    text: String,
-    without_backup: bool,
-    window: tauri::WebviewWindow,
-    state: State<'_, InsertionState>,
-) -> Result<String, String> {
+pub fn copy_text(text: String, window: WebviewWindow) -> Result<(), String> {
     validate_text(&text)?;
-    let owner = window.hwnd().map_err(|_| code::APP_WINDOW_UNAVAILABLE)?.0 as isize;
-    let mut data = state.0.lock().map_err(|_| code::STATE_UNAVAILABLE)?;
-    if data.clipboard_recovery.is_some() {
-        return Err(code::CLIPBOARD_RESTORE_BEFORE_COPY.into());
-    }
+    let owner = window.hwnd().map_err(|_| code::APP_UNAVAILABLE)?.0 as isize;
     let _clipboard = OpenClipboardGuard::new(owner)?;
-    if without_backup {
-        set_plain_clipboard(Some(&text))?;
-        return Ok(code::TRANSCRIPT_COPIED_WITHOUT_BACKUP.into());
-    }
-    let previous = NativeClipboard::snapshot().map_err(|_| code::CLIPBOARD_NOT_BACKUPABLE)?;
-    data.clipboard_recovery = Some(previous.clone());
-    if let Err(error) = set_plain_clipboard(Some(&text)) {
-        if set_clipboard_snapshot(&previous).is_ok() {
-            data.clipboard_recovery = None;
-        }
-        return Err(error);
-    }
-    Ok(code::TRANSCRIPT_COPIED.into())
-}
-
-#[tauri::command]
-pub fn restore_previous_clipboard(
-    window: tauri::WebviewWindow,
-    state: State<'_, InsertionState>,
-) -> Result<String, String> {
-    let owner = window
-        .hwnd()
-        .map_err(|_| code::APP_WINDOW_UNAVAILABLE.to_string())?
-        .0 as isize;
-    let previous = state
-        .0
-        .lock()
-        .map_err(|_| code::STATE_UNAVAILABLE)?
-        .clipboard_recovery
-        .clone()
-        .ok_or(code::CLIPBOARD_BACKUP_MISSING)?;
-    let _clipboard = OpenClipboardGuard::new(owner)?;
-    set_clipboard_snapshot(&previous)?;
-    state
-        .0
-        .lock()
-        .map_err(|_| code::STATE_UNAVAILABLE)?
-        .clipboard_recovery = None;
-    Ok(code::CLIPBOARD_RESTORED.into())
-}
-
-#[tauri::command]
-pub fn copy_test_text(
-    window: tauri::WebviewWindow,
-    state: State<'_, InsertionState>,
-) -> Result<String, String> {
-    let mut data = state.0.lock().map_err(|_| code::STATE_UNAVAILABLE)?;
-    if data.clipboard_recovery.is_some() {
-        return Err(code::CLIPBOARD_RESTORE_BEFORE_COPY.into());
-    }
-    let owner = window
-        .hwnd()
-        .map_err(|_| code::APP_WINDOW_UNAVAILABLE.to_string())?
-        .0 as isize;
-    let _clipboard = OpenClipboardGuard::new(owner)?;
-    let previous = NativeClipboard::snapshot().map_err(with_replace_explicitly)?;
-    data.clipboard_recovery = Some(previous.clone());
-    if let Err(error) = set_plain_clipboard(Some(TEST_TEXT)) {
-        if set_clipboard_snapshot(&previous).is_ok() {
-            data.clipboard_recovery = None;
-        }
-        return Err(error);
-    }
-    Ok(code::TEST_TEXT_COPIED.into())
-}
-
-#[tauri::command]
-pub fn copy_test_text_without_backup(
-    window: tauri::WebviewWindow,
-    state: State<'_, InsertionState>,
-) -> Result<String, String> {
-    let data = state.0.lock().map_err(|_| code::STATE_UNAVAILABLE)?;
-    if data.clipboard_recovery.is_some() {
-        return Err(code::CLIPBOARD_RESTORE_BEFORE_COPY.into());
-    }
-    let owner = window
-        .hwnd()
-        .map_err(|_| code::APP_WINDOW_UNAVAILABLE.to_string())?
-        .0 as isize;
-    let _clipboard = OpenClipboardGuard::new(owner)?;
-    set_plain_clipboard(Some(TEST_TEXT))?;
-    drop(data);
-    Ok(code::TEST_TEXT_COPIED_WITHOUT_BACKUP.into())
-}
-
-#[tauri::command]
-pub fn has_clipboard_backup(state: State<'_, InsertionState>) -> Result<bool, String> {
-    Ok(state
-        .0
-        .lock()
-        .map_err(|_| code::STATE_UNAVAILABLE)?
-        .clipboard_recovery
-        .is_some())
+    write_clipboard(&[text_format(&text)])
 }
 
 #[cfg(test)]
@@ -714,72 +667,110 @@ mod tests {
     fn changed_destinations_refuse_insertion() {
         let original = fixture_target();
         assert!(same_target(original, original).is_ok());
-        for changed in [
-            Target {
-                window: 3,
-                ..original
-            },
-            Target {
-                focus: 4,
-                ..original
-            },
-            Target {
-                caret: None,
-                ..original
-            },
-            Target {
-                caret: Some(Rect {
-                    left: 12,
-                    ..original.caret.unwrap()
-                }),
-                ..original
-            },
+        for (changed, expected) in [
+            (
+                Target {
+                    window: 3,
+                    ..original
+                },
+                code::FOCUS_CHANGED,
+            ),
+            (
+                Target {
+                    focus: 4,
+                    ..original
+                },
+                code::FOCUS_CHANGED,
+            ),
+            (
+                Target {
+                    caret: None,
+                    ..original
+                },
+                code::CARET_MOVED,
+            ),
+            (
+                Target {
+                    caret: Some(Rect {
+                        left: 12,
+                        ..original.caret.unwrap()
+                    }),
+                    ..original
+                },
+                code::CARET_MOVED,
+            ),
         ] {
-            assert!(same_target(original, changed).is_err());
+            assert_eq!(same_target(original, changed).unwrap_err(), expected);
         }
     }
 
     #[test]
-    fn session_token_and_paste_latch_prevent_duplicate_or_stale_insertion() {
-        let mut data = InsertionData {
-            dictation: Some(DictationTarget {
-                session_id: "current".into(),
-                target: fixture_target(),
-                paste_attempted: false,
-            }),
-            ..Default::default()
-        };
-        assert!(claim_paste(&mut data.dictation, "old").is_err());
-        assert!(!data.dictation.as_ref().unwrap().paste_attempted);
-        assert!(claim_paste(&mut data.dictation, "current").is_ok());
-        assert!(claim_paste(&mut data.dictation, "current").is_err());
-        data.dictation = None;
-        assert!(claim_paste(&mut data.dictation, "current").is_err());
-    }
-
-    #[test]
-    fn insertion_payload_preserves_unicode_and_rejects_clipboard_truncation() {
-        assert!(validate_text(
-            "你好 😀\nhttps://example.com?q=2\nsrc/main.ts AS5047P user_id 12.50"
-        )
-        .is_ok());
-        for text in ["", "  ", "hello\0hidden"] {
-            assert!(validate_text(text).is_err());
+    fn formats_that_are_not_bytes_are_skipped_and_ordinary_ones_kept() {
+        for format in [
+            2, 3, 9, 14, 0x80, 0x82, 0x83, 0x8e, 0x200, 0x2ff, 0x300, 0x3ff,
+        ] {
+            assert!(handle_format(format), "{format:#x}");
         }
-        assert!(validate_text(&"a".repeat(1024 * 1024 + 1)).is_err());
+        // Text, DIB, file list, locale, DIBV5 and registered formats (HTML, PNG).
+        for format in [1, 7, 8, 13, 15, 16, 17, 0xc001, 0xffff] {
+            assert!(!handle_format(format), "{format:#x}");
+        }
     }
 
+    /// Uses the real clipboard, and puts back what was on it. Run it alone:
+    /// `cargo test --lib device_clipboard -- --ignored`.
     #[test]
-    fn restoration_failure_keeps_successful_paste_distinct_from_refusal() {
-        let sent = insertion_outcome(Ok(()), Err("Clipboard busy".into()));
-        let serialized = serde_json::to_value(sent).unwrap();
-        assert_eq!(serialized["pasteAttempted"], true);
-        assert_eq!(serialized["pasteSent"], true);
-        assert_eq!(serialized["clipboardRestored"], false);
-        let partial = insertion_outcome(Err("Partial SendInput".into()), Ok(true));
-        assert!(partial.paste_attempted);
-        assert!(!partial.paste_sent);
-        assert!(partial.clipboard_restored);
-        assert!(!InsertionResult::refused("Target changed").paste_attempted);
+    #[ignore = "uses the real clipboard; run on a desktop"]
+    fn device_clipboard_image_survives_a_paste() {
+        const CF_DIB: u32 = 8;
+        const CF_BITMAP: u32 = 2;
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn IsClipboardFormatAvailable(format: u32) -> i32;
+        }
+        // A 2×2 24-bit image: BITMAPINFOHEADER, then two padded rows.
+        let mut image = Vec::new();
+        for value in [40i32, 2, 2] {
+            image.extend(value.to_le_bytes());
+        }
+        image.extend(1u16.to_le_bytes());
+        image.extend(24u16.to_le_bytes());
+        image.extend([0u8; 24]);
+        image.extend([
+            10u8, 20, 30, 40, 50, 60, 0, 0, 70, 80, 90, 100, 110, 120, 0, 0,
+        ]);
+
+        // Puts the user's clipboard back however this test ends.
+        struct Users(ClipboardSnapshot);
+        impl Drop for Users {
+            fn drop(&mut self) {
+                if let Ok(_clipboard) = OpenClipboardGuard::new(0) {
+                    let _ = write_clipboard(&self.0 .0);
+                }
+            }
+        }
+        let open = || OpenClipboardGuard::new(0).expect("clipboard is free");
+        let first = open();
+        let _users = Users(NativeClipboard::back_up().contents);
+        write_clipboard(&[(CF_DIB, image.clone())]).unwrap();
+        drop(first);
+
+        // Once closed, Windows also offers the bitmap handle that used to
+        // block pasting.
+        let _clipboard = open();
+        assert!(unsafe { IsClipboardFormatAvailable(CF_BITMAP) } != 0);
+        let backup = NativeClipboard::back_up();
+        assert!(!backup.lost, "a copied image must be saved");
+        let images = backup.contents.0.iter();
+        let images = images.filter(|(format, _)| IMAGE_FORMATS.contains(format));
+        assert_eq!(images.count(), 1);
+        write_words("our words").unwrap();
+        assert!(clipboard_contains_text("our words"));
+        write_clipboard(&backup.contents.0).unwrap();
+        let restored = read_format(CF_DIB, 1024).ok();
+        assert_eq!(restored.map(|bytes| bytes[..56].to_vec()), Some(image));
+        // Too large to keep: the paste still goes ahead, and says so.
+        let oversize = read_clipboard(16);
+        assert!(oversize.lost && oversize.contents.0.is_empty());
     }
 }

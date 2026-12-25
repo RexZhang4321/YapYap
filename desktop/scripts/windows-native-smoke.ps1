@@ -28,6 +28,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# It presses buttons that are gone, and its synthetic WebView2 microphone has
+# had no effect since YapYap records with WASAPI.
+throw 'This harness was written for the interface of YapYap 0.2 and earlier. It cannot test newer builds.'
 if ($PSVersionTable.PSEdition -ne 'Desktop') { throw 'Run with Windows PowerShell (powershell.exe); the harness compiler needs it.' }
 if (-not $Live) {
     Write-Output 'This run sends synthetic speech to OpenAI with the saved key. Re-run with -Live to authorize it.'

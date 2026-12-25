@@ -1,6 +1,7 @@
 //! Native microphone capture. Both platforms append mono Float32 samples to one
 //! in-memory buffer. The webview receives level and lifecycle events only;
-//! live upload and the final WAV are sliced from that buffer.
+//! live upload and the final WAV are sliced from that buffer. The microphone is
+//! open only between start and stop.
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -31,18 +32,23 @@ pub struct NativeCaptureStopped {
 
 const LEVEL_INTERVAL: Duration = Duration::from_millis(50);
 
+/// Receives the loudness for the overlay's bars.
+type Meter = Box<dyn Fn(f32) + Send + Sync>;
+
 pub(crate) struct SharedCapture {
     buffer: Mutex<PcmBuffer>,
     sink: Mutex<Option<Channel<InvokeResponseBody>>>,
     last_level: Mutex<Option<Instant>>,
+    meter: Option<Meter>,
 }
 
 impl SharedCapture {
-    fn new(events: Channel<InvokeResponseBody>) -> Self {
+    fn new(events: Channel<InvokeResponseBody>, meter: Option<Meter>) -> Self {
         Self {
             buffer: Mutex::new(PcmBuffer::new()),
             sink: Mutex::new(Some(events)),
             last_level: Mutex::new(None),
+            meter,
         }
     }
 
@@ -73,6 +79,9 @@ impl SharedCapture {
             } else {
                 0.0
             };
+            if let Some(meter) = &self.meter {
+                meter(rms);
+            }
             self.send_json(&serde_json::json!({"type": "level", "rms": rms}).to_string());
         }
     }
@@ -153,12 +162,15 @@ fn session() -> Result<Arc<SharedCapture>, String> {
         .ok_or_else(|| "microphone_not_recording".to_string())
 }
 
-pub(crate) fn begin(events: Channel<InvokeResponseBody>) -> Result<Arc<SharedCapture>, String> {
+pub(crate) fn begin(
+    events: Channel<InvokeResponseBody>,
+    meter: Option<Meter>,
+) -> Result<Arc<SharedCapture>, String> {
     let mut guard = SESSION.lock().map_err(|_| "microphone_busy".to_string())?;
     if guard.is_some() {
         return Err("microphone_busy".into());
     }
-    let capture = Arc::new(SharedCapture::new(events));
+    let capture = Arc::new(SharedCapture::new(events, meter));
     *guard = Some(capture.clone());
     Ok(capture)
 }
@@ -223,10 +235,12 @@ fn take_live(flush: bool) -> Result<Vec<u8>, String> {
 /// `flushed` after the last sample on stop.
 #[tauri::command]
 pub async fn start_native_capture(
+    app: tauri::AppHandle,
     device_name: Option<String>,
     events: Channel<InvokeResponseBody>,
 ) -> Result<NativeCaptureStarted, String> {
-    let capture = begin(events)?;
+    let meter: Meter = Box::new(move |rms| crate::overlay::voice_level(&app, rms));
+    let capture = begin(events, Some(meter))?;
     let started = tauri::async_runtime::spawn_blocking(move || {
         #[cfg(target_os = "macos")]
         {
@@ -304,6 +318,44 @@ pub fn clear_native_capture() -> Result<(), String> {
     }
     *guard = None;
     Ok(())
+}
+
+#[derive(Serialize)]
+pub struct Microphones {
+    /// The one "System default" means right now.
+    default: Option<String>,
+    names: Vec<String>,
+}
+
+/// Names of the connected microphones. Listing them doesn't open one.
+#[tauri::command(async)]
+pub fn list_microphones() -> Microphones {
+    #[cfg(target_os = "macos")]
+    let (default, listed) = macos::microphones();
+    #[cfg(windows)]
+    let (default, listed) = windows::microphones();
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let (default, listed): (Option<String>, Vec<String>) = (None, Vec::new());
+    let mut names: Vec<String> = Vec::new();
+    for name in listed {
+        // Two identical devices can't be told apart by name; list one.
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    Microphones { default, names }
+}
+
+/// What the user decided about the microphone, or None if they weren't asked yet.
+#[cfg(target_os = "macos")]
+pub(crate) fn microphone_allowed() -> Option<bool> {
+    macos::permission()
+}
+
+/// Shows the system's own question and waits for the answer.
+#[cfg(target_os = "macos")]
+pub(crate) fn request_microphone() {
+    let _ = macos::ensure_permission();
 }
 
 /// Averages deinterleaved channels into mono Float32.
@@ -458,9 +510,12 @@ mod tests {
             sink.lock().unwrap().push(body);
             Ok(())
         });
-        let capture = begin(channel).expect("session opens");
+        let heard = Arc::new(Mutex::new(Vec::new()));
+        let meter = heard.clone();
+        let meter: Meter = Box::new(move |rms| meter.lock().unwrap().push(rms));
+        let capture = begin(channel, Some(meter)).expect("session opens");
         let busy = Channel::new(|_| Ok(()));
-        assert_eq!(begin(busy).err().as_deref(), Some("microphone_busy"));
+        assert_eq!(begin(busy, None).err().as_deref(), Some("microphone_busy"));
         capture.set_rate(valid_rate(48_000.0).unwrap()).unwrap();
         capture.push_samples(&[0.5, -0.5, 0.25, 0.25]);
         let live = take_live(false).unwrap();
@@ -485,6 +540,8 @@ mod tests {
             Some("microphone_not_recording")
         );
         assert!(take_live(true).unwrap().is_empty());
+        let heard = heard.lock().unwrap();
+        assert!(!heard.is_empty() && heard.iter().all(|rms| *rms > 0.0));
         let events = seen.lock().unwrap();
         assert!(events
             .iter()

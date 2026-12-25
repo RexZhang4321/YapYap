@@ -1,5 +1,9 @@
 # macOS feature-parity probes
 
+> **Historical.** This is how the first Mac version was accepted in October 2026. Some
+> features in the table were dropped or replaced on December 25, 2026; see
+> [DECISIONS.md](DECISIONS.md). What is still open is in [TASKS.md](TASKS.md).
+
 Goal: match every existing Windows feature below, using native Mac conventions.
 All three probe groups passed in the packaged app on Apple Silicon by October 29, 2026.
 

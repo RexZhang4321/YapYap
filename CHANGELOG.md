@@ -4,6 +4,55 @@ All notable changes to YapYap are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+A new look for the overlay, the main window and Settings, and a dictation flow that no longer gets stuck. Your settings, key and vocabulary carry over.
+
+### Added
+
+- **First-run steps** in the main window: add your key, allow the microphone, let YapYap type in other apps (Mac), then try it.
+- **Tap mode.** Press the shortcut once to start and again to stop, instead of holding it. Settings › General › How to talk.
+- **Open when I sign in**, without opening the window. Settings › General.
+- **Dark mode**, following your system.
+- A **microphone test** in Settings.
+- The overlay tells you when YapYap learned a word from your correction.
+- When you dictate twice in a row, YapYap puts a space in between. For this it looks at the one character in front of your cursor, on your device and never in password fields.
+- On the Mac, **Settings…** (⌘,) and **Check for Updates…** are in the app menu.
+
+### Changed
+
+- **The overlay** shows moving bars and your words in one compact bar at the bottom of the screen, then a tick. On the Mac it now also shows over full-screen apps.
+- **The main window** has one headline: which keys to press, or the one thing that needs you with the button that fixes it. Below are your last ten dictations, ready to copy.
+- **Settings** has four short panels. The processing phases are now one switch, **Tidy up what I say**, and one choice, **Double-check the full recording** (Never, When needed, Always).
+- **You can start the next dictation right away**, even while the last one is being finished or waiting for you. Words arrive in the order you said them.
+- **When words can't be pasted**, click a text box and tap the shortcut. They go there, without recording again.
+- **Something you copied never blocks a paste any more**, such as a screenshot on Windows. In the rare case that it can't be put back afterward, YapYap says so.
+- On the Mac, YapYap also pastes into apps that don't report a text cursor, such as terminals.
+- **The microphone is off until you talk.** It used to open for a moment each time YapYap started.
+- Your OpenAI key is checked before it's saved, and a key OpenAI turns down is never stored.
+- Dictated words stay out of the Windows clipboard history and most Mac clipboard managers, and aren't synced to your other devices.
+- Quitting asks first if a dictation isn't finished. A recording that reaches the longest possible length is finished and pasted.
+- If your microphone disconnects while you talk, the overlay says so at once, and you still get the words until then.
+- The main window remembers its place and size.
+
+### Fixed
+
+- Words could go missing without a sign when another program looked at the clipboard at the same moment. This happened mostly with two quick dictations in a row.
+- After a failed dictation the shortcut did nothing until you opened the window.
+- Pressing the shortcut again shortly after letting go was ignored.
+- Esc stayed taken over after a dictation, and pressing it in another app deleted words you hadn't pasted yet.
+- **Copy** blocked all further pasting until you chose "Restore previous clipboard".
+- On Windows, YapYap said the words were inserted when no text box was selected. It now says there's nowhere to paste.
+- Reloading the window with F5, Ctrl+R or the right-click menu deleted recordings and words that were waiting for you.
+- If the live connection went quiet, YapYap waited 10 seconds. It now moves on after 2.5.
+- The shortcut did nothing visible when the key or the microphone wasn't set up yet. The overlay now says what is missing.
+- Choosing a shortcut that another app has often did nothing. YapYap now explains why.
+- On the Mac, the overlay appeared up to two seconds late when dictating into Chrome and Electron apps.
+- On the Mac, ⌘Q quit at once in the middle of a dictation.
+
+### Removed
+
+- The estimate of time saved, the shortcut and insertion test modes (**Test a paste** in Settings › Advanced › Troubleshooting takes their place), and **Restore previous clipboard**, which is no longer needed.
+- **Undo** for a learned word. Choose **Forget** in Settings › Vocabulary instead.
+
 ## [0.2.0] — 2026-12-14
 
 ### Added

@@ -1,3 +1,4 @@
+# For YapYap 0.2 and earlier: newer versions have no text insertion test mode.
 # Run while the insertion probe is open. This replaces the clipboard with disposable test text.
 # Focus a blank Notepad document and press Ctrl+Alt+F8 within 15 seconds of starting this script.
 param([int]$WaitSeconds = 15)

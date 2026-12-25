@@ -1,4 +1,5 @@
 # Run with: powershell -NoProfile -ExecutionPolicy Bypass -STA -File scripts/insertion-smoke.ps1
+# For YapYap 0.2 and earlier: newer versions have no text insertion test mode.
 # Requires the Tauri probe to be running. Does not change clipboard contents itself.
 Add-Type -AssemblyName System.Windows.Forms
 $clipboardBefore = [System.Windows.Forms.Clipboard]::GetText()

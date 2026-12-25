@@ -1,25 +1,19 @@
-export const preferencesSaveFailed =
-  "Settings work for this session. Your system could not save them for next time.";
-export const unsupportedCredentialMessage =
-  "Secure API-key storage and provider requests are unavailable in this build.";
-export const unsupportedCredentialHint =
-  "Key storage is unavailable in this build. API-key entry is disabled.";
+const printed: Readonly<Record<string, string>> = {
+  Up: "↑",
+  Down: "↓",
+  Left: "←",
+  Right: "→",
+  PageUp: "Page Up",
+  PageDown: "Page Down",
+};
 
-export function knownMessage(
-  messages: Readonly<Record<string, string>>,
-  code: string,
-): string | undefined {
-  return Object.prototype.hasOwnProperty.call(messages, code)
-    ? messages[code]
-    : undefined;
-}
-
-export function formatWithNames(
+/** The parts of a stored shortcut, each under its name on this platform. */
+export function named(
   shortcut: string,
   names: Readonly<Record<string, string>>,
-): string {
+): string[] {
   return shortcut
     .split("+")
-    .map((part) => names[part] ?? part)
-    .join("+");
+    .filter(Boolean)
+    .map((part) => names[part] ?? printed[part] ?? part);
 }

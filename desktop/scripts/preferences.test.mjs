@@ -1,0 +1,72 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { defaultPreferences, readPreferences, writePreferences } from "../src/preferences.ts";
+
+const read = (saved) => readPreferences(JSON.stringify(saved)).preferences;
+
+test("a new user gets the defaults, and unreadable settings don't break anything", () => {
+  for (const raw of [null, "", "{", "[]", "null", "42", '"text"'])
+    assert.deepEqual(readPreferences(raw), {
+      preferences: { ...defaultPreferences },
+      returning: false,
+      browserMicrophone: "",
+    });
+});
+
+test("settings are the same after storing and reading them", () => {
+  const preferences = {
+    shortcut: "Super+Shift+D",
+    talk: "tap",
+    showWords: false,
+    tidy: false,
+    check: "never",
+    microphone: "Desk microphone",
+    welcomed: true,
+  };
+  const stored = readPreferences(writePreferences(preferences));
+  assert.deepEqual(stored.preferences, preferences);
+  assert.equal(stored.returning, true);
+  assert.equal(stored.browserMicrophone, "");
+});
+
+test("settings from version 0.2 keep their meaning", () => {
+  const earlier = {
+    live: true,
+    cleanup: true,
+    fullAudio: true,
+    autoDecide: true,
+    microphone: "browser-id",
+    shortcut: "Ctrl+Alt+D",
+    action: "transcribe",
+  };
+  assert.deepEqual(readPreferences(JSON.stringify(earlier)), {
+    preferences: { ...defaultPreferences, shortcut: "Ctrl+Alt+D" },
+    returning: true,
+    browserMicrophone: "browser-id",
+  });
+  assert.equal(read({ ...earlier, fullAudio: false }).check, "never");
+  assert.equal(read({ ...earlier, autoDecide: false }).check, "always");
+  assert.equal(read({ ...earlier, live: false }).check, "always");
+  assert.equal(read({ ...earlier, live: false }).showWords, false);
+  assert.equal(read({ ...earlier, cleanup: false }).tidy, false);
+});
+
+test("values that make no sense are replaced one by one", () => {
+  const strange = read({
+    shortcut: "Shift+A",
+    talk: "shout",
+    showWords: "yes",
+    tidy: false,
+    check: "sometimes",
+    microphoneName: 7,
+    welcomed: 1,
+  });
+  assert.deepEqual(strange, { ...defaultPreferences, tidy: false });
+});
+
+test("nothing but settings is ever stored", () => {
+  const stored = JSON.parse(writePreferences({ ...defaultPreferences }));
+  assert.deepEqual(Object.keys(stored).sort(), [
+    "check", "microphoneName", "shortcut", "showWords", "talk", "tidy", "welcomed",
+  ]);
+});

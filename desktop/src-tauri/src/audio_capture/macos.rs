@@ -192,15 +192,24 @@ fn default_input_name() -> String {
         .unwrap_or_else(|| "System default microphone".into())
 }
 
-fn ensure_permission() -> Result<(), String> {
+pub(crate) fn microphones() -> (Option<String>, Vec<String>) {
+    let names = input_devices().into_iter().map(|(_, name)| name).collect();
+    (default_input().and_then(device_name), names)
+}
+
+/// The user's decision, or None while macOS hasn't asked yet.
+pub(crate) fn permission() -> Option<bool> {
     let status: isize = unsafe {
         msg_send![class!(AVCaptureDevice), authorizationStatusForMediaType: AVMediaTypeAudio]
     };
-    if status == AUTHORIZED {
-        return Ok(());
-    }
-    if status != NOT_DETERMINED {
-        return Err("microphone_denied".into());
+    (status != NOT_DETERMINED).then_some(status == AUTHORIZED)
+}
+
+pub(crate) fn ensure_permission() -> Result<(), String> {
+    match permission() {
+        Some(true) => return Ok(()),
+        Some(false) => return Err("microphone_denied".into()),
+        None => {}
     }
     let (send, receive) = mpsc::channel();
     let reply = RcBlock::new(move |granted: Bool| {
@@ -477,7 +486,7 @@ mod tests {
 
     fn open(label: Option<String>) -> Result<(NativeCaptureStarted, Arc<Mutex<Events>>), String> {
         let (channel, events) = recorder();
-        let session = super::super::begin(channel)?;
+        let session = super::super::begin(channel, None)?;
         match start(label, session) {
             Ok(started) => Ok((started, events)),
             Err(error) => {

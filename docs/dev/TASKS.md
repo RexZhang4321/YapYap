@@ -16,10 +16,12 @@ Status markers: `[ ]` not started, `[-]` in progress, `[x]` verified complete.
 
 ## Acceptance still open on shipped work
 
-- [-] **Task 10, combined Windows flow.** Verify on Windows that the overlay does not change the insertion target in the complete record → live overlay → transcribe → clean up → insert flow. Source and deterministic checks pass; the combined native run is pending.
-- [-] **UX checkpoint, native flow.** Verify the native recording and recovery interaction end to end. Rendered browser checks pass, but they have no Tauri IPC.
-- [ ] **UX checkpoint, physical Windows acceptance.** Confirm the tray and hotkey flow with a physical microphone, real application targets, restart readiness, permission denial and retry, shortcut conflicts, and cancellation during capture and finalization. Recording is now WASAPI: also confirm the chosen microphone, the desktop-app microphone privacy setting, unplugging the device, playback, and Download WAV. The checklist row that says Windows still records through WebView2 is historical.
-- [ ] **Windows native regression after the macOS port.** Work through the [Windows regression checklist](verification/windows-regression-verification.md).
+The redesign of December 25, 2026 was played through on Windows 11 and macOS 27.2 with real key presses into real windows, a pretend microphone and a local stand-in for OpenAI: first run, dictation in both modes, every way a paste or a request can fail, the clipboard, learning, Settings, closing, quitting and starting again. That covers the combined Windows flow (Task 10) and the native recording and recovery flow. It also replaces the [Windows regression checklist](verification/windows-regression-verification.md), which describes the old screens.
+
+- [ ] **With a real microphone:** the system's permission question and its denial, unplugging the microphone while talking, playing and saving a kept recording.
+- [ ] **On Windows:** sleep and resume, signing in with **Open when I sign in** on, a screen with another scale, and the clipboard history switched on.
+- [ ] **On the Mac:** a second screen, a Dock that is always visible, signing in with **Open when I sign in** on, and the permission page of macOS 27.3.
+- [ ] **On the Mac, guide people who aren't in the Accessibility list:** a small panel with YapYap's icon to drag into the list. It should also help when the switch is on but does nothing, because YapYap was signed differently before (remove it with **−**, then add it again).
 
 ## Milestone 3 — Full P0 processing pipeline
 

@@ -1,53 +1,102 @@
 # Using YapYap
 
-How to set up, dictate and recover your words. Shortcuts are shown for Windows; on a Mac the app shows the equivalent Command/Option keys.
+Hold a shortcut, talk, let go. Your words appear where your cursor is.
 
-## Quick start
-
-1. **Set up.** Open **Settings**, paste your OpenAI API key, choose **Save key**, and allow microphone access when asked. On a Mac, also allow YapYap in **System Settings → Privacy & Security → Accessibility** so it can paste.
-2. **Dictate.** Click into any text field. Hold `Ctrl+Alt+F8` and speak; live words appear in a small floating window. Release, and the final text is pasted at your cursor.
-3. **Cancel.** Press **Esc** before the text is pasted.
-4. **If something goes wrong,** your words aren't lost. Open YapYap from the tray: it says what failed and offers **Retry transcription**, **Copy original**, or pasting again into a field you choose.
-
-The rest of this guide covers each step in detail.
+The shortcut is `Ctrl+Alt+F8` on Windows and `Control+Option+F8` on a Mac. You can change it. If your Mac's F keys control brightness and sound, hold `Fn` as well.
 
 ## Set up once
 
-1. Open **Settings** or choose **Set up dictation** from the readiness screen.
-2. Paste your OpenAI API key and choose **Save key**. The masked field clears immediately. The key stays in Windows Credential Manager or the macOS Keychain; the application reads only its presence on launch. **Check connection** is optional and makes no recording upload.
-3. Allow microphone access when prompted. The application checks readiness automatically after a key is saved. If access is blocked, Settings explains the problem and offers **Allow microphone** to retry. On Windows, recording uses the system microphone, so desktop apps must be allowed to use it as well as the one-time prompt that fills the device list. Choose a microphone or leave the system default selected.
-4. Keep the default `Ctrl+Alt+F8`, or choose **Record shortcut**, then press and release your key combination to save it automatically. Esc cancels shortcut recording. A conflict leaves the previous shortcut available. Microphone selection, shortcut, live preview, and cleanup preferences are remembered on this user account.
+The first time YapYap opens, it leads you through this:
 
-## Dictate from the tray
+1. **Add your OpenAI key.** Paste it and choose **Save**. YapYap asks OpenAI whether the key works and only keeps it if it does. **Where do I get a key?** opens the right page. If you're offline, the key is saved and checked later.
+2. **Allow the microphone.** It's only on while you talk.
+3. **Let YapYap type in other apps** (Mac only). The button opens the right page in System Settings. Up to macOS 27.2, turn on YapYap under **Accessibility**. From macOS 27.3, click **+**, add YapYap, then choose **Override System Protections**. macOS lists everything this allows; YapYap uses it to paste your words and to learn from your corrections.
+4. **Try it.** Say something and watch it appear. Then choose **Start using YapYap**, or just close the window.
 
-Place the cursor in the intended text field, hold the shortcut, and speak. The passive floating window shows Listening and provisional live words. Release the shortcut to transcribe the complete recording, optionally tidy the text, and insert it. Keep the intended destination/cursor unchanged while the result finishes. A successful insertion hides the floating window, and you can dictate again without discarding the previous result.
+Closing the window never quits YapYap. It stays in the tray (Windows) or menu bar (Mac), and the shortcut keeps working.
 
-Press **Esc** while recording or finalizing to cancel before insertion is dispatched, or open **YapYap** from the tray and choose **Cancel dictation**. If another application prevents global Esc registration, the app shows that limitation and keeps the Cancel button available. Cancel clears the current session's local audio/text and unlocks the local session immediately; late responses are ignored. An already sent native request can still finish in the background. If a new transcription reaches its native busy guard, the app retains the new recording and explains how to retry shortly. A paste already dispatched cannot be cancelled.
+## Talk
 
-**Show live words** and **Light cleanup** are in Settings. Live words are a preview; the final transcript always uses the original recording. Turn cleanup off to insert the original transcript. Cleanup failure uses the original words. Audio and transcripts go directly to OpenAI; no dictation service or analytics receives them.
+1. Click where the words should go.
+2. Hold the shortcut and talk. A small bar at the bottom of the screen moves with your voice and shows the words as they are recognized.
+3. Let go. A tick means your words are in.
 
-## Recover your words
+Good to know:
 
-The main window shows the specific issue and recovery actions while processing, after failure, and when clipboard restoration fails. Failed transcription retains audio for **Retry transcription** and playback. **Download WAV** explicitly saves the current recording to Downloads; the file remains there after the session ends. If insertion is refused before any paste, or destination capture fails, focus your intended text field and press and release your shortcut again. This explicitly chooses that input and pastes the saved output without recording, retranscribing, or repeating cleanup. The input must remain unchanged during this retry's native checks. The alert includes the native refusal reason. An uncertain or partially dispatched paste cannot be retried with the shortcut; check the destination and use Copy for manual recovery. **Discard dictation** clears the current sources and dismisses its floating alert; it cannot retract an existing paste or remove a downloaded file.
+- **Esc** cancels while you talk, and for three seconds after you let go. The rest of the time Esc belongs to your other apps.
+- **You don't have to wait.** Start the next dictation right away. Words arrive in the order you said them, with a space in between.
+- **One recording can last about four minutes** with most microphones. After that, or if your microphone disconnects, YapYap stops by itself and says so. Let go, and it pastes what it has.
+- **Rather not hold the keys?** Under **Settings › General**, set **How to talk** to **Tap**: press once to start, again to stop.
+- **In YapYap's own window** the words go into the text box you're in, or just into the list.
 
-While processing, **Stop waiting · keep recovery** immediately unlocks the local session and preserves the recording or original transcript. **Skip cleanup · review original…** shows the exact canonical original with an unpolished-text warning. **Use live words · review…** shows the exact provisional snapshot and warns that it may be incomplete, contain gaps or recognition errors, and is not the final transcript. **Confirm and copy** stops waiting and copies only the displayed text. Return to the intended field and press Ctrl+V to paste manually. Dismissing the dialog keeps waiting and does not copy or cancel anything. Provisional text is never promoted to canonical text or passed to automatic insertion. **Copy live words** after failure uses the same confirmation.
+### When the words can't be pasted
 
-After 12 seconds, a stalled stage shows an actionable alert. Final transcription has a 100-second frontend deadline and preserves retry audio on timeout. Cleanup has a 30-second deadline and falls back to the original. Destination capture and insertion waits are bounded; a timed-out paste is treated as an uncertain outcome and cannot be automatically retried.
+YapYap pastes only where you started talking. If you clicked somewhere else meanwhile, moved the cursor, or no text box was selected, it says so instead of guessing. **Click a text box and tap the shortcut**, and the words go there. They also stay in the YapYap window, marked **Not pasted**.
 
-**Copy original** and **Original transcript** keep the canonical words available separately from cleanup. Earlier successful results move into **Saved for this session** as you dictate again; each can be copied or discarded. These results exist only in memory. Discard and quitting clear them; there is no permanent history or crash recovery.
+If you started without a text box and click into one before you finish, YapYap uses that one.
 
-Copy preserves supported clipboard contents for **Restore previous clipboard**. If preservation fails, **Clipboard options** offers an explicit **Replace clipboard** action. A newer user copy is not overwritten by automatic clipboard restoration.
+### Your clipboard
 
-## Teach YapYap your words
+The words pass through the clipboard. A quarter of a second later, YapYap puts back what you had copied, including pictures and files. If you copied something new in that moment, it stays. The dictated words are marked as temporary, so they don't show up in the Windows clipboard history or in most Mac clipboard managers, and your other devices don't get them. In rare cases, such as a copied picture of several hundred megabytes, the old contents can't be put back. The words are pasted anyway, and YapYap tells you.
 
-Open **Settings → Vocabulary and context** to add names and terms you use often, separated by commas. YapYap sends them to OpenAI as spelling hints with every transcription and fixes their casing in the result.
+## The window
 
-With **Adapt to the app you're dictating into** on, YapYap notes which kind of app is in front when you start dictating. For a code editor, terminal, chat, email or document app, it adds a one-line description of that kind of app to the request, and adjusts cleanup for chat and code. Only the kind of app is sent, never its name, title or contents.
+It shows your last ten dictations. **Copy** copies one. If the words were tidied, **Show original** shows what you actually said. YapYap forgets the list when you quit.
 
-YapYap also learns from words you fix yourself. For up to a minute after each paste, it rereads that text field on this device. When you change a word it misheard, like "tari" to "Tauri", it adds the spelling to your vocabulary. After you make the same fix twice, it corrects that word for you in later dictations. It only learns from short changes that sound like the original. Rewording, added sentences and edits like "Tuesday" to "Wednesday" are ignored. When it learns something, the main window shows **Learned … · Undo**. Learned fixes are listed in **Settings**, where you can remove them or turn off **Learn from words you correct after dictating**. The field's text is never saved or sent. Password fields and password managers are skipped. It works in apps that expose their text to screen readers, which covers most apps but not some terminals and games.
+If something needs you, such as a key OpenAI turned down or a microphone that isn't allowed, the headline says what it is and the button below fixes it.
 
-Your vocabulary and learned fixes stay in a file in YapYap's app data folder on this device.
+### When OpenAI can't finish a dictation
 
-## Processing phases
+**Your recording is safe.** It stays in YapYap's memory until you're done with it, and the shortcut keeps working for new dictations.
 
-The main window's **Processing phases** controls independently enable **Full audio transcription** and **gpt-6-luna cleanup**. Both default to on and your choices persist. Turning full audio transcription off uses the completed live transcript, enables live transcription for that mode, and skips the full-recording upload. Cleanup can tidy either transcript; turning it off inserts the received words directly. A failed or gapped live stream keeps the recording for **Retry full audio transcription**, which explicitly runs the full-recording pass. Unfinished live words are never inserted automatically.
+- **Try again** finishes it. So does adding a working key, if the key was the problem.
+- When it says **Your words are ready**, click a text box and tap the shortcut.
+- You can play the recording, or save it in your Downloads folder. A saved file stays there until you delete it.
+- **Discard recording** deletes it for good. It asks first.
+- If an answer takes longer than 12 seconds, **Stop waiting** gives up but keeps the recording.
+
+Recordings and words exist only in memory. If you quit with something unfinished, YapYap asks first. If your computer crashes, they are lost.
+
+## Settings
+
+### General
+
+- **OpenAI key** — replace or remove it. It's stored in Windows Credential Manager or the macOS Keychain.
+- **Microphone** — pick one, or leave the system default. **Test** listens for a moment and tells you if it hears you.
+- **Shortcut** — choose **Change** and press the new keys. If another app already uses them, YapYap tells you and keeps the old ones.
+- **How to talk** — **Hold** or **Tap**.
+- **Open when I sign in** — YapYap starts with your computer, without opening its window.
+
+### Dictation
+
+- **Show words while I talk** — the live words in the bar.
+- **Tidy up what I say** — fixes punctuation, drops "um" and repeated words, and keeps only the corrected version when you correct yourself. Numbers, names, links and file names stay as you said them. YapYap skips this step when the words already read well.
+- **Double-check the full recording** — sends the whole recording once more after you let go:
+  - **Never** is the fastest. If the live words fail, the recording is kept, and **Try again** sends it.
+  - **When needed** does it only if the live words fail or look incomplete.
+  - **Always** is the most accurate, and a little slower.
+- **Match the app I'm in** — casual in chat, exact in code. OpenAI is told only the kind of app (code editor, terminal, chat, email or document), never its name, its window title or what's in it.
+
+**What YapYap sends to OpenAI** sums this up in the app.
+
+### Vocabulary
+
+Add names and words YapYap should get right. They are sent to OpenAI as spelling hints.
+
+With **Learn from my corrections** on, YapYap looks at the text box it just pasted into for up to a minute. If you change a word it misheard, like "tari" to "Tauri", the overlay shows what it learned. After you fix the same word twice, YapYap corrects it by itself. It only learns from small changes that sound like the original, so rewriting a sentence teaches it nothing. What it reads never leaves your computer and isn't saved, except for the learned word pairs. Password fields and password managers are never read. It works in most apps, but not in some terminals and games.
+
+**Forget** removes a learned word. The list is stored in a file in YapYap's app data folder on this computer.
+
+### Advanced
+
+- **Last dictation** — how long each step took.
+- **Troubleshooting** — **Test a paste** puts a short line into any text box you click, without recording. **What happened lately** is a list to copy into a bug report. It never includes what you said.
+- **Version** — **Check now** looks for an update.
+
+## Updates
+
+YapYap looks for an update each time it opens and installs it by itself, never while you're dictating or while a recording is waiting for you. If an update is ready later on, the window offers **Restart to update**.
+
+## Quit
+
+Choose **Quit YapYap** from the tray or menu bar icon.

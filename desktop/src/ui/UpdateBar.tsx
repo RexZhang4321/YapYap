@@ -1,58 +1,25 @@
-import { useEffect, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
-import { updateBarView, type UpdateStatus } from "../updateStatus";
+import { updateBarView } from "../updateStatus.ts";
+import { useApp } from "./useApp.ts";
 
-// Shows update progress and the "Restart to update" action. The native
-// updater (src-tauri/src/updater.rs) owns the state; this only displays it.
 export function UpdateBar() {
-  const [status, setStatus] = useState<UpdateStatus>({ state: "idle" });
-  useEffect(() => {
-    let disposed = false;
-    let unlisten: (() => void) | undefined;
-    listen<UpdateStatus>(
-      "update-status",
-      (event) => event.payload?.state && setStatus(event.payload),
-    )
-      .then((stop) => {
-        if (disposed) stop();
-        else unlisten = stop;
-      })
-      .catch(() => undefined);
-    invoke<UpdateStatus>("update_status")
-      .then((current) => {
-        if (!disposed && current?.state) setStatus(current);
-      })
-      .catch(() => undefined);
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
-  }, []);
-
-  const view = updateBarView(status);
+  const app = useApp();
+  const view = updateBarView(app.update);
   if (!view) return null;
   return (
-    <section className="update-bar" role="status" aria-label="App update">
-      <p>{view.text}</p>
+    <div className="update" role="status">
+      <span>{view.text}</span>
       {view.progress !== null && (
-        <progress
-          max={100}
-          value={view.progress}
-          aria-label="Update download"
-        />
+        <progress max={100} value={view.progress} aria-label="Download" />
       )}
       {view.action && (
         <button
           type="button"
-          className="primary-button"
-          onClick={() => {
-            invoke("restart_to_update").catch(() => undefined);
-          }}
+          className="button"
+          onClick={() => app.restartToUpdate()}
         >
           {view.action}
         </button>
       )}
-    </section>
+    </div>
   );
 }
