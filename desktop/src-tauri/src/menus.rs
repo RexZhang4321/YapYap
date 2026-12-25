@@ -59,8 +59,9 @@ fn on_menu(app: &AppHandle, id: &str) {
     }
 }
 
-/// Builds the icon and its menu. Returns the update item, which the updater renames.
 pub fn build(app: &tauri::App) -> tauri::Result<()> {
+    // One handler for every menu: Tauri gives each handler all clicks.
+    app.on_menu_event(|app, event| on_menu(app, event.id.as_ref()));
     let open = MenuItem::with_id(app, OPEN, "Open YapYap", true, None::<&str>)?;
     let settings = MenuItem::with_id(app, SETTINGS, "Settings…", true, None::<&str>)?;
     let updates = MenuItem::with_id(
@@ -72,12 +73,11 @@ pub fn build(app: &tauri::App) -> tauri::Result<()> {
     )?;
     let quit = MenuItem::with_id(app, QUIT, "Quit YapYap", true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&open, &settings, &updates, &quit])?;
+    #[cfg(target_os = "macos")]
+    app.set_menu(app_menu(app, &updates)?)?;
     app.manage(updater::UpdaterState::new(updates));
 
-    let tray = TrayIconBuilder::new()
-        .tooltip("YapYap")
-        .menu(&menu)
-        .on_menu_event(|app, event| on_menu(app, event.id.as_ref()));
+    let tray = TrayIconBuilder::new().tooltip("YapYap").menu(&menu);
 
     // A click opens the menu on a Mac and the window on Windows, as other apps do.
     #[cfg(target_os = "macos")]
@@ -100,25 +100,16 @@ pub fn build(app: &tauri::App) -> tauri::Result<()> {
             }
         });
     tray.build(app)?;
-
-    #[cfg(target_os = "macos")]
-    app.set_menu(app_menu(app)?)?;
     Ok(())
 }
 
 /// The Edit menu gives text boxes their usual shortcuts, so it has to stay.
+/// `updates` is the tray's item, so the updater renames both at once.
 #[cfg(target_os = "macos")]
-fn app_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
+fn app_menu(app: &tauri::App, updates: &MenuItem<tauri::Wry>) -> tauri::Result<Menu<tauri::Wry>> {
     use tauri::menu::{PredefinedMenuItem, Submenu};
     let separator = || PredefinedMenuItem::separator(app);
     let about = PredefinedMenuItem::about(app, None, None)?;
-    let updates = MenuItem::with_id(
-        app,
-        updater::MENU_ID,
-        updater::CHECK_LABEL,
-        true,
-        None::<&str>,
-    )?;
     let settings = MenuItem::with_id(app, SETTINGS, "Settings…", true, Some("CmdOrCtrl+,"))?;
     let quit = MenuItem::with_id(app, QUIT, "Quit YapYap", true, Some("CmdOrCtrl+Q"))?;
     let yapyap = Submenu::with_items(
@@ -127,7 +118,7 @@ fn app_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
         true,
         &[
             &about,
-            &updates,
+            updates,
             &separator()?,
             &settings,
             &separator()?,
@@ -161,7 +152,5 @@ fn app_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
             &PredefinedMenuItem::close_window(app, None)?,
         ],
     )?;
-    let menu = Menu::with_items(app, &[&yapyap, &edit, &window])?;
-    app.on_menu_event(|app, event| on_menu(app, event.id.as_ref()));
-    Ok(menu)
+    Menu::with_items(app, &[&yapyap, &edit, &window])
 }
