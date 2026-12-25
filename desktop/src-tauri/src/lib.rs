@@ -180,13 +180,11 @@ pub fn run() {
             match event {
                 WindowEvent::CloseRequested { api, .. } => {
                     api.prevent_close();
-                    let _ = webview().map(|webview| {
-                        if overlay {
-                            overlay::hide(&webview)
-                        } else {
-                            webview.hide()
-                        }
-                    });
+                    if !overlay {
+                        menus::hide_main_window(window);
+                    } else if let Some(webview) = webview() {
+                        let _ = overlay::hide(&webview);
+                    }
                 }
                 WindowEvent::ThemeChanged(theme) if !overlay => {
                     if let Some(webview) = webview() {
