@@ -142,7 +142,7 @@ YapYap/
 │   │   ├── platform/        # build-time platform modules (windows / macos / unsupported)
 │   │   └── ui/              # React components of the main window and Settings
 │   ├── src-tauri/           # Rust: capture, credentials, shortcuts, overlay, insertion, transport
-│   └── scripts/             # tests, smoke harnesses, install and release scripts
+│   └── scripts/             # tests, install and release scripts
 └── docs/
     ├── USER_GUIDE.md        # setting up, dictating and recovering your words
     ├── KEY_SECURITY.md      # API-key handling and leak audit
