@@ -72,6 +72,9 @@ const FLIGHTS: u32 = 3;
 const FIRST_FLIGHT: Duration = Duration::from_millis(700);
 const NEXT_FLIGHT: Duration = Duration::from_millis(3600);
 const FLIGHT: Duration = Duration::from_millis(1200);
+/// Parts of that time.
+const PICKED_UP: f64 = 0.14;
+const LET_GO: f64 = 0.85;
 
 /// What the card says.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -438,9 +441,11 @@ const FLOATING: isize = 3;
 /// of cycling through windows.
 const COMPANION: usize = (1 << 1) | (1 << 6) | (1 << 8);
 
-/// AppKit's fade for panels, and none at all.
-const FADES: isize = 4;
+/// AppKit animates no window of an app in the background, so the card fades by
+/// itself.
 const NO_ANIMATION: isize = 2;
+const FADE_IN: f64 = 0.16;
+const FADE_OUT: f64 = 0.12;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Part {
@@ -461,7 +466,7 @@ thread_local! {
 }
 
 /// A borderless panel that never takes the keyboard from System Settings.
-unsafe fn new_panel(frame: Rect, animation: isize) -> *mut AnyObject {
+unsafe fn new_panel(frame: Rect) -> *mut AnyObject {
     let panel: *mut AnyObject = msg_send![class!(NSPanel), alloc];
     let panel: *mut AnyObject = msg_send![panel, initWithContentRect: frame,
         styleMask: NONACTIVATING, backing: BUFFERED, defer: false];
@@ -476,7 +481,7 @@ unsafe fn new_panel(frame: Rect, animation: isize) -> *mut AnyObject {
     let _: () = msg_send![panel, setExcludedFromWindowsMenu: true];
     let _: () = msg_send![panel, setLevel: FLOATING];
     let _: () = msg_send![panel, setCollectionBehavior: COMPANION];
-    let _: () = msg_send![panel, setAnimationBehavior: animation];
+    let _: () = msg_send![panel, setAnimationBehavior: NO_ANIMATION];
     panel
 }
 
@@ -503,17 +508,42 @@ unsafe fn draw_card(say: Say, window: Rect) {
     let _: () = msg_send![view, setNeedsDisplay: true];
     let _: () = msg_send![view, displayIfNeeded];
     let _: () = msg_send![panel, invalidateShadow];
+    stay(panel);
     let visible: bool = msg_send![panel, isVisible];
     if !visible {
+        let _: () = msg_send![panel, setAlphaValue: 0.0f64];
         let _: () = msg_send![panel, orderFrontRegardless];
     }
+    fade(panel, 1.0, FADE_IN);
+}
+
+unsafe fn fade(panel: *mut AnyObject, alpha: f64, seconds: f64) {
+    let _: () = msg_send![class!(NSAnimationContext), beginGrouping];
+    let context: *mut AnyObject = msg_send![class!(NSAnimationContext), currentContext];
+    let _: () = msg_send![context, setDuration: seconds];
+    let animator: *mut AnyObject = msg_send![panel, animator];
+    let _: () = msg_send![animator, setAlphaValue: alpha];
+    let _: () = msg_send![class!(NSAnimationContext), endGrouping];
+}
+
+/// Fades the card away. Then `gone` takes the panel off the screen.
+unsafe fn leave(panel: *mut AnyObject, gone: Sel) {
+    stay(panel);
+    fade(panel, 0.0, FADE_OUT);
+    let _: () = msg_send![panel, performSelector: gone,
+        withObject: ptr::null_mut::<AnyObject>(), afterDelay: FADE_OUT];
+}
+
+/// Takes back an earlier `leave`.
+unsafe fn stay(panel: *mut AnyObject) {
+    let _: () = msg_send![class!(NSObject), cancelPreviousPerformRequestsWithTarget: panel];
 }
 
 unsafe fn new_card(frame: Rect) -> *mut AnyObject {
     let Some(class) = card_class() else {
         return ptr::null_mut();
     };
-    let panel = new_panel(frame, FADES);
+    let panel = new_panel(frame);
     if panel.is_null() {
         return panel;
     }
@@ -544,7 +574,7 @@ unsafe fn new_card(frame: Rect) -> *mut AnyObject {
 unsafe fn hide() {
     let panel = CARD.get();
     if !panel.is_null() {
-        let _: () = msg_send![panel, orderOut: ptr::null_mut::<AnyObject>()];
+        leave(panel, sel!(orderOut:));
     }
 }
 
@@ -553,7 +583,8 @@ unsafe fn close() {
     HOVER.set(Part::Nothing);
     let panel = CARD.replace(ptr::null_mut());
     if !panel.is_null() {
-        let _: () = msg_send![panel, close];
+        let _: () = msg_send![panel, setIgnoresMouseEvents: true];
+        leave(panel, sel!(close));
     }
 }
 
@@ -684,8 +715,10 @@ extern "C-unwind" fn dragged(view: *mut AnyObject, _: Sel, event: *mut AnyObject
         let _: () = msg_send![item, setDraggingFrame: ICON, contents: icon()];
         let items: *mut AnyObject = msg_send![class!(NSArray), arrayWithObject: item];
         let _: () = msg_send![item, release];
-        let _: *mut AnyObject = msg_send![view, beginDraggingSessionWithItems: items,
+        let session: *mut AnyObject = msg_send![view, beginDraggingSessionWithItems: items,
             event: event, source: view];
+        // Sliding back, it would fade out in its place before it is drawn there again.
+        let _: () = msg_send![session, setAnimatesToStartingPositionsOnCancelOrFail: false];
     }
 }
 extern "C-unwind" fn operations(_: *mut AnyObject, _: Sel, _: *mut AnyObject, _: isize) -> usize {
@@ -696,9 +729,11 @@ extern "C-unwind" fn picked_up(view: *mut AnyObject, _: Sel, _: *mut AnyObject, 
     DRAGGED.store(true, Ordering::Release);
     unsafe {
         land();
-        // The card may lie over the list.
+        // A card over the list lets the icon through. Anywhere else, letting go
+        // too early must not leave a copy of YapYap on the desktop behind it.
+        let over = CONTENT.get().1 == Side::Over;
         let panel: *mut AnyObject = msg_send![view, window];
-        let _: () = msg_send![panel, setIgnoresMouseEvents: true];
+        let _: () = msg_send![panel, setIgnoresMouseEvents: over];
         let _: () = msg_send![view, setNeedsDisplay: true];
     }
 }
@@ -994,7 +1029,7 @@ unsafe fn fly(to: Point) {
         width: (from.x - to.x).abs() + 2.0 * ROOM,
         height: (from.y - to.y).abs() + 2.0 * ROOM,
     };
-    let panel = new_panel(frame, NO_ANIMATION);
+    let panel = new_panel(frame);
     if panel.is_null() {
         return;
     }
@@ -1054,28 +1089,34 @@ unsafe fn fly(to: Point) {
     }
     let path = keyframes("position", places, None);
     let cubic = CFString::from_static_string("cubic");
-    let _: () = msg_send![path, setCalculationMode: cubic.as_CFTypeRef() as *mut AnyObject];
-    let fade = keyframes(
-        "opacity",
-        numbers(&[0.0, 0.95, 0.95, 0.0]),
-        Some(numbers(&[0.0, 0.12, 0.82, 1.0])),
-    );
-    let shrink = keyframes(
-        "transform.scale",
-        numbers(&[1.0, 1.08, 1.0, 0.6]),
-        Some(numbers(&[0.0, 0.12, 0.82, 1.0])),
-    );
-    let together: *mut AnyObject = msg_send![class!(NSMutableArray), array];
-    for animation in [path, fade, shrink] {
-        let _: () = msg_send![together, addObject: animation];
-    }
-    let flight: *mut AnyObject = msg_send![class!(CAAnimationGroup), animation];
     let ease = CFString::from_static_string("easeInEaseOut");
     let ease: *mut AnyObject = msg_send![class!(CAMediaTimingFunction),
         functionWithName: ease.as_CFTypeRef() as *mut AnyObject];
+    let both = CFString::from_static_string("both");
+    let _: () = msg_send![path, setCalculationMode: cubic.as_CFTypeRef() as *mut AnyObject];
+    let _: () = msg_send![path, setTimingFunction: ease];
+    let _: () = msg_send![path, setFillMode: both.as_CFTypeRef() as *mut AnyObject];
+    // It is picked up first, then carried over, and let go once it is there.
+    let length = FLIGHT.as_secs_f64() - 0.1;
+    let _: () = msg_send![path, setBeginTime: PICKED_UP * length];
+    let _: () = msg_send![path, setDuration: (LET_GO - PICKED_UP) * length];
+    let fade = keyframes(
+        "opacity",
+        numbers(&[0.0, 1.0, 1.0, 0.0]),
+        Some(numbers(&[0.0, 0.08, LET_GO, 1.0])),
+    );
+    let lift = keyframes(
+        "transform.scale",
+        numbers(&[1.0, 1.1, 1.1, 0.7]),
+        Some(numbers(&[0.0, PICKED_UP, LET_GO, 1.0])),
+    );
+    let together: *mut AnyObject = msg_send![class!(NSMutableArray), array];
+    for animation in [path, fade, lift] {
+        let _: () = msg_send![together, addObject: animation];
+    }
+    let flight: *mut AnyObject = msg_send![class!(CAAnimationGroup), animation];
     let _: () = msg_send![flight, setAnimations: together];
-    let _: () = msg_send![flight, setTimingFunction: ease];
-    let _: () = msg_send![flight, setDuration: FLIGHT.as_secs_f64() - 0.1];
+    let _: () = msg_send![flight, setDuration: length];
     let _: () = msg_send![panel, orderFrontRegardless];
     let _: () = msg_send![ghost, addAnimation: flight,
         forKey: ptr::null_mut::<AnyObject>()];
@@ -1138,7 +1179,7 @@ mod tests {
         let (card, side) = place(settings, AREA, Say::Drag);
         assert_eq!(side, Side::Below);
         assert_eq!(card.top(), settings.y - GAP);
-        assert_eq!(card.center().x, 386.0 + SIDEBAR + 257.0);
+        assert_eq!(card.center().x, 386.0 + SIDEBAR + 254.0);
         // The steps leave the middle to the windows that open there.
         let (card, side) = place(settings, AREA, Say::Steps);
         assert_eq!(side, Side::Right);
