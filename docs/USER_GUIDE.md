@@ -12,7 +12,7 @@ The first time YapYap opens, it leads you through this:
 2. **Allow the microphone.** It's only on while you talk.
 3. **Let YapYap type in other apps** (Mac only). The button opens the right page in System Settings, with a small card next to it. YapYap uses this permission to paste your words and to learn from your corrections.
    - **Up to macOS 27.2:** drag YapYap from the card into the list, and approve with Touch ID or your password. If YapYap is in the list already, turn it on. If it's on and YapYap still can't type, select it, remove it with **−**, then drag it in again.
-   - **From macOS 27.3:** the card lists the steps. Click **+**, add YapYap, then choose **Override System Protections**. macOS warns you about everything this allows.
+   - **From macOS 27.3:** the card lists the steps. Click **+**, pick YapYap (or find it with **Choose App…**), then choose **Override System Protections**. macOS warns you about everything this allows.
 4. **Try it.** Say something and watch it appear. Then choose **Start using YapYap**, or just close the window.
 
 Closing the window never quits YapYap. It stays in the tray (Windows) or menu bar (Mac), and the shortcut keeps working.

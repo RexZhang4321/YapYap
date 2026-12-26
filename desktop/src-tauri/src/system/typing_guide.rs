@@ -1,6 +1,6 @@
 //! Helps people let YapYap type, right beside System Settings: a small card with
-//! YapYap's icon to drag into the list there. macOS 27.3 wants more steps, so
-//! for that the card lists them.
+//! YapYap's icon to drag into the list there. From macOS 27.3 that list takes no
+//! dropped app, so the card lists the steps instead.
 //!
 //! AppKit draws the card. A WebView can't hand a file to another app, and this
 //! one is on screen at once.
@@ -83,15 +83,15 @@ enum Say {
     /// macOS keeps the entry of a YapYap that was signed differently. It looks
     /// switched on, and only adding YapYap again helps.
     DragAgain,
-    /// macOS 27.3 and later take no app dragged into the list itself, only into
-    /// the file window behind its + button.
+    /// macOS 27.3 and later take no app dragged into the list. Its + button opens
+    /// a menu with the apps that asked lately, and "Choose App…" for the others.
     Steps,
     Allowed,
 }
 
 const STEPS: [&str; 4] = [
     "Click + below the list",
-    "Pick YapYap, or drag it in",
+    "Pick YapYap, or use Choose App…",
     "Choose Override System Protections",
     "Click OK on each warning, then Allow",
 ];
@@ -667,6 +667,8 @@ fn part_at(point: Point) -> Part {
     match CONTENT.get().0 {
         Say::Allowed => Part::Nothing,
         _ if CLOSE.contains(point) => Part::Close,
+        // Only a picture there: nothing beside the card would take it.
+        Say::Steps => Part::Nothing,
         _ if ICON.contains(point) => Part::Icon,
         _ => Part::Nothing,
     }
@@ -1346,6 +1348,21 @@ mod tests {
             assert!(ms >= 700 || flights == 0);
         }
         assert_eq!(flights, FLIGHTS);
+    }
+
+    #[test]
+    fn icon_is_only_for_dragging_where_the_list_takes_it() {
+        for (say, icon) in [
+            (Say::Drag, Part::Icon),
+            (Say::DragAgain, Part::Icon),
+            (Say::Steps, Part::Nothing),
+            (Say::Allowed, Part::Nothing),
+        ] {
+            CONTENT.set((say, Side::Below));
+            assert_eq!(part_at(ICON.center()), icon, "{say:?}");
+        }
+        CONTENT.set((Say::Steps, Side::Below));
+        assert_eq!(part_at(CLOSE.center()), Part::Close);
     }
 
     #[test]
