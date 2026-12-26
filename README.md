@@ -13,7 +13,7 @@ Hold your shortcut, talk, let go. Your words appear where your cursor is.
 
 <sub>Windows 11 x64 · macOS on Apple Silicon and Intel · [All releases](https://github.com/RexZhang4321/YapYap/releases)</sub>
 
-![Version](https://img.shields.io/badge/version-0.2.0-blue)
+![Version](https://img.shields.io/badge/version-0.3.0-blue)
 ![Windows](https://img.shields.io/badge/Windows-signed%20installer-0078D4?logo=windows&logoColor=white)
 ![macOS](https://img.shields.io/badge/macOS-notarized%20app-000000?logo=apple&logoColor=white)
 ![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri&logoColor=white)
