@@ -20,8 +20,8 @@ The redesign of December 25, 2026 was played through on Windows 11 and macOS 27.
 
 - [ ] **With a real microphone:** the system's permission question and its denial, unplugging the microphone while talking, playing and saving a kept recording.
 - [ ] **On Windows:** sleep and resume, signing in with **Open when I sign in** on, a screen with another scale, and the clipboard history switched on.
-- [ ] **On the Mac:** a second screen, a Dock that is always visible, signing in with **Open when I sign in** on, and the permission page of macOS 27.3.
-- [ ] **On the Mac, guide people who aren't in the Accessibility list:** a small panel with YapYap's icon to drag into the list. It should also help when the switch is on but does nothing, because YapYap was signed differently before (remove it with **−**, then add it again).
+- [ ] **On the Mac:** a second screen, a Dock that is always visible, signing in with **Open when I sign in** on, and the permission page of macOS 27.3 with the steps YapYap lists for it.
+- [-] **On the Mac, the card for the typing permission:** everything up to the drop was tried on macOS 27.2.1. Left is the drop itself, which needs Touch ID or a password: the card stays while macOS asks for it, YapYap is added and on, the card says so, and the first paste works without a restart. Reduce Motion and VoiceOver weren't tried either.
 
 ## Milestone 3 — Full P0 processing pipeline
 

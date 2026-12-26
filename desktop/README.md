@@ -137,10 +137,13 @@ The per-task implementation and manual-check notes that used to follow here are 
 
 ## macOS insertion and clipboard notes
 
-YapYap needs to be allowed under **System Settings → Privacy & Security**: in
-**Accessibility**, or from macOS 27.3 in the list where you choose **Override
-System Protections**. Without it, YapYap can only type into its own window. A
-rebuilt ad-hoc app may need approval again. If it is already allowed but pasting
+YapYap needs to be allowed under **System Settings → Privacy & Security**. The
+page is called **Accessibility** up to macOS 26, **Device Control and Data
+Access** from 27.0, and **System & App Protection Override** from 27.3, so
+YapYap's own texts don't name it. Its button opens the page, and
+`src-tauri/src/system/typing_guide.rs` puts a card next to it with YapYap's icon
+to drag into the list. Without the permission, YapYap can only type into its own
+window. A rebuilt ad-hoc app may need approval again. If it is already allowed but pasting
 still fails, quit YapYap, remove its entry, add the current packaged
 `YapYap.app` again, and start that exact app. macOS may ask for Touch ID or your
 login password. Check which bundle is running rather than assuming another app

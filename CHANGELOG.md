@@ -16,6 +16,8 @@ A new look for the overlay, the main window and Settings, and a dictation flow t
 - The overlay tells you when YapYap learned a word from your correction.
 - When you dictate twice in a row, YapYap puts a space in between. For this it looks at the one character in front of your cursor, on your device and never in password fields.
 - On the Mac, **Settings…** (⌘,) and **Check for Updates…** are in the app menu.
+- **Help with the Mac's typing permission.** System Settings opens with a small card next to it: drag YapYap from the card into the list. From macOS 27.3 the card lists the steps.
+- The Mac download shows where to drag YapYap.
 
 ### Changed
 
