@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { DONE_MS, ESCAPE_MS, STALLED_MS, STILL_WORKING_MS } from "../src/dictations.ts";
+import { defaultPreferences } from "../src/preferences.ts";
 import { open, room, settle } from "./fakes.mjs";
 
 const refused = (message) => ({
@@ -13,7 +14,9 @@ const pastes = (w) => (_id, text) => {
   w.native.pasted.push(text);
   return { pasteAttempted: true, pasteSent: true, message: "insertion_pasted" };
 };
-const main = "Ctrl+Alt+F8";
+const main = defaultPreferences.shortcut;
+/** Esc, with the shortcut's other keys still held. */
+const heldEsc = main.replace(/[^+]+$/, "Escape");
 
 test("holding the shortcut, talking and letting go pastes the words once", async () => {
   const w = await open();
@@ -184,9 +187,9 @@ test("a message about an earlier failure is gone once words have landed, or whil
 test("Esc stops a recording and forgets it", async () => {
   const w = await open();
   await w.press();
-  assert.deepEqual([...w.native.shortcuts.keys()], [main, "Escape", "Ctrl+Alt+Escape"]);
+  assert.deepEqual([...w.native.shortcuts.keys()], [main, "Escape", heldEsc]);
   await w.speak();
-  await w.press("Ctrl+Alt+Escape");
+  await w.press(heldEsc);
   await w.release();
   assert.equal(w.overlay.phase, "hidden");
   assert.equal(w.native.microphone, null);
@@ -222,8 +225,8 @@ test("when another app has Esc, holding the shortcut's keys with it still cancel
   const w = await open();
   w.native.shortcuts.set("Escape", () => {});
   await w.press();
-  assert.ok(w.native.shortcuts.has("Ctrl+Alt+Escape"));
-  await w.press("Ctrl+Alt+Escape");
+  assert.ok(w.native.shortcuts.has(heldEsc));
+  await w.press(heldEsc);
   assert.equal(w.app.dictations.recording, null);
   assert.deepEqual([...w.native.shortcuts.keys()], [main, "Escape"]);
 });
@@ -382,7 +385,7 @@ test("with nowhere to paste, the words wait and the shortcut pastes them", async
   assert.equal(entry.placed, false);
   assert.equal(w.overlay.text, "Nowhere to paste that.");
   assert.equal(w.overlay.hint, "Click a text box, then press");
-  assert.equal(w.overlay.keys.length, 3);
+  assert.equal(w.overlay.keys.length, main.split("+").length);
   assert.equal(w.native.unfinished.at(-1), true);
 
   w.native.reply("paste", pastes(w));

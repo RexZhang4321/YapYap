@@ -8,6 +8,7 @@ import { resolvePlatform, platformAlias } from "../platform.config.mjs";
 import * as windows from "../src/platform/platform.windows.ts";
 import * as macos from "../src/platform/platform.macos.ts";
 import * as unsupported from "../src/platform/platform.unsupported.ts";
+import { acceptableShortcut } from "../src/shortcuts.ts";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 
@@ -39,6 +40,16 @@ test("each platform names keys and system apps the way its users know them", () 
   assert.equal(unsupported.supported, false);
   // The Mac test also covers what is hard to paste: Chinese, emoji, a new line.
   assert.match(macos.insertionTestText, /\n你好 😀/);
+});
+
+test("YapYap and YapYap Dev start with keys one hand can press, and not the same ones", () => {
+  const names = (platform) =>
+    [platform.defaultShortcut, platform.devShortcut].map(platform.shortcutName);
+  assert.deepEqual(names(windows), ["Ctrl+Alt+D", "Ctrl+Alt+F"]);
+  assert.deepEqual(names(macos), ["Option+D", "Option+F"]);
+  for (const { defaultShortcut, devShortcut } of [windows, macos, unsupported])
+    for (const shortcut of [defaultShortcut, devShortcut])
+      assert.ok(acceptableShortcut(shortcut), shortcut);
 });
 
 test("Node conditions select the same named modules for non-bundled tests", () => {

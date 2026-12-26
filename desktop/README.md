@@ -44,8 +44,8 @@ installed and open next to YapYap:
 - It is called **YapYap Dev** everywhere and has an orange icon. In the Mac's
   menu bar, where icons have no colour, it says "Dev" next to the icon.
 - It has its own key, settings and vocabulary, and asks for a key the first time.
-- Its shortcut is `Ctrl+Alt+F9` (`Control+Option+F9` on a Mac), so only one of the
-  two answers.
+- Its shortcut is `Ctrl+Alt+F` (`Option+F` on a Mac), so only one of the two
+  answers.
 - It never updates itself. **Settings › Advanced** shows its commit, such as
   `0.2.0+89c5ef3`.
 

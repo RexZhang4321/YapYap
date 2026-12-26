@@ -35,6 +35,11 @@ export function isModifier(code: string): boolean {
   return /^(Control|Alt|Shift|Meta|OS)/.test(code);
 }
 
+/** F1 to F12 need Fn on keyboards where they control sound and music. */
+export function usesFunctionKey(shortcut: string): boolean {
+  return /\+F\d+$/.test(shortcut);
+}
+
 export function shortcutFromKey(event: ShortcutKey): string | null {
   const { code } = event;
   if (event.repeat || isModifier(code)) return null;

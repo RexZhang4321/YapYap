@@ -2,7 +2,9 @@
 
 Hold a shortcut, talk, let go. Your words appear where your cursor is.
 
-The shortcut is `Ctrl+Alt+F8` on Windows and `Control+Option+F8` on a Mac. You can change it. If your Mac's F keys control brightness and sound, hold `Fn` as well.
+The shortcut is `Ctrl+Alt+D` on Windows and `Option+D` on a Mac, so one hand is enough. You can change it under **Settings › General**. If you used YapYap before version 0.3, you keep the keys you had (`Ctrl+Alt+F8`, or `Control+Option+F8` on a Mac, if you never changed them).
+
+Other apps don't get these keys while YapYap is open. If you choose an F key and your Mac's F keys control brightness and sound, hold `Fn` as well.
 
 ## Set up once
 

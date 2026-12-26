@@ -39,6 +39,8 @@ mod transcription;
 #[cfg(desktop)]
 mod updater;
 mod user_activity;
+#[cfg(windows)]
+mod windows_shortcuts;
 
 fn command_available(webview: &str, command: &str) -> bool {
     webview == "main" || (webview == "overlay" && command == "overlay_snapshot")
@@ -134,7 +136,9 @@ pub fn run() {
 
     #[cfg(target_os = "macos")]
     let builder = builder.plugin(macos_shortcuts::init());
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    let builder = builder.plugin(windows_shortcuts::init());
+    #[cfg(not(any(windows, target_os = "macos")))]
     let builder = builder.plugin(tauri_plugin_global_shortcut::Builder::new().build());
 
     // Used from Rust only; no capability grants these plugins to a WebView.

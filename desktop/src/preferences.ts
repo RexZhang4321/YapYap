@@ -1,3 +1,4 @@
+import * as platform from "#platform";
 import { devBuild } from "./build.ts";
 import { acceptableShortcut } from "./shortcuts.ts";
 
@@ -22,10 +23,13 @@ export interface Preferences {
 
 // Keep the original storage key so existing preferences survive the rename.
 export const preferencesKey = "com.jingxuan-zhang.yapyap/preferences";
+/** Version 0.2 kept a tally here after every dictation. */
+export const earlierUseKey = "com.jingxuan-zhang.yapyap/latency-ledger";
+/** Version 0.2 stored its shortcut only once a setting was changed. */
+const earlierShortcut = "Ctrl+Alt+F8";
 
 export const defaultPreferences: Readonly<Preferences> = Object.freeze({
-  // Both apps can be open at once.
-  shortcut: devBuild ? "Ctrl+Alt+F9" : "Ctrl+Alt+F8",
+  shortcut: devBuild ? platform.devShortcut : platform.defaultShortcut,
   talk: "hold",
   showWords: true,
   tidy: true,
@@ -49,7 +53,10 @@ function earlierCheck(saved: Record<string, unknown>): Check {
   return saved.autoDecide === false ? "always" : "needed";
 }
 
-export function readPreferences(raw: string | null): StoredPreferences {
+export function readPreferences(
+  raw: string | null,
+  usedEarlier = false,
+): StoredPreferences {
   let saved: Record<string, unknown> = {};
   try {
     const value: unknown = JSON.parse(raw ?? "{}");
@@ -69,7 +76,10 @@ export function readPreferences(raw: string | null): StoredPreferences {
     preferences: {
       shortcut: acceptableShortcut(text("shortcut"))
         ? text("shortcut")
-        : defaultPreferences.shortcut,
+        : // An update never changes the keys someone is used to.
+          usedEarlier
+          ? earlierShortcut
+          : defaultPreferences.shortcut,
       talk: talk === "tap" ? "tap" : "hold",
       showWords: flag(["showWords", "live"], defaultPreferences.showWords),
       tidy: flag(["tidy", "cleanup"], defaultPreferences.tidy),
@@ -80,7 +90,7 @@ export function readPreferences(raw: string | null): StoredPreferences {
       microphone: text("microphoneName"),
       welcomed: flag(["welcomed"], false),
     },
-    returning: Object.keys(saved).length > 0,
+    returning: usedEarlier || Object.keys(saved).length > 0,
     browserMicrophone:
       typeof saved.microphoneName === "string" ? "" : text("microphone"),
   };

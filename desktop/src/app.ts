@@ -19,6 +19,7 @@ import {
   type Personalization,
 } from "./personalization.ts";
 import {
+  earlierUseKey,
   type Preferences,
   preferencesKey,
   readPreferences,
@@ -128,12 +129,14 @@ export class App {
     private readonly clock: Clock = systemClock,
   ) {
     let raw: string | null = null;
+    let usedEarlier = false;
     try {
       raw = browser.storage.getItem(preferencesKey);
+      usedEarlier = browser.storage.getItem(earlierUseKey) !== null;
     } catch {
       this.unsaved = true;
     }
-    const stored = readPreferences(raw);
+    const stored = readPreferences(raw, usedEarlier);
     this.preferences = stored.preferences;
     this.returning = stored.returning;
     this.browserMicrophone = stored.browserMicrophone;

@@ -18,7 +18,7 @@ test("a dictation goes through native code and into the list", async ({
   page,
 }) => {
   await open(page);
-  await expect(heading(page)).toHaveText(/^Hold .*F8 and talk\.$/);
+  await expect(heading(page)).toHaveText(/^Hold .*D and talk\.$/);
   await talk(page);
   await expect(page.getByText("Listening…")).toBeVisible();
   await page.evaluate(() => fake.words("Let's meet"));
@@ -53,7 +53,7 @@ test("the keys on screen work like the real ones, by mouse and by keyboard", asy
   page,
 }) => {
   await open(page);
-  const keys = button(page, /^Hold (Ctrl|Control)/);
+  const keys = button(page, /^Hold (Ctrl|Option)/);
   await keys.hover();
   await page.mouse.down();
   await expect(page.getByText("Listening…")).toBeVisible();
@@ -263,7 +263,9 @@ test("words can be copied, unfolded and compared with what was said", async ({
 
 test("Esc cancels even where another app has that key", async ({ page }) => {
   await open(page);
-  await page.evaluate(() => fake.taken.push("Escape", "Ctrl+Alt+Escape"));
+  await page.evaluate(() =>
+    fake.taken.push("Escape", "Ctrl+Alt+Escape", "Alt+Escape"),
+  );
   await talk(page);
   await page.waitForTimeout(400);
   await page.keyboard.press("Escape");

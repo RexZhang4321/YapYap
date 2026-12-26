@@ -21,6 +21,7 @@ A new look for the overlay, the main window and Settings, and a dictation flow t
 
 ### Changed
 
+- **One hand is enough for the shortcut.** It's now `Ctrl+Alt+D` on Windows and `Option+D` on the Mac. If you already use YapYap, you keep your keys, and you can change them in Settings › General.
 - **The overlay** shows moving bars and your words in one compact bar at the bottom of the screen, then a tick. On the Mac it now also shows over full-screen apps.
 - **The main window** has one headline: which keys to press, or the one thing that needs you with the button that fixes it. Below are your last ten dictations, ready to copy.
 - **Settings** has four short panels. The processing phases are now one switch, **Tidy up what I say**, and one choice, **Double-check the full recording** (Never, When needed, Always).
@@ -43,6 +44,7 @@ A new look for the overlay, the main window and Settings, and a dictation flow t
 - Esc stayed taken over after a dictation, and pressing it in another app deleted words you hadn't pasted yet.
 - **Copy** blocked all further pasting until you chose "Restore previous clipboard".
 - On Windows, YapYap said the words were inserted when no text box was selected. It now says there's nowhere to paste.
+- On Windows, letting go of the shortcut's keys in another order could type letters into your app or set off one of its own shortcuts.
 - Reloading the window with F5, Ctrl+R or the right-click menu deleted recordings and words that were waiting for you.
 - If the live connection went quiet, YapYap waited 10 seconds. It now moves on after 2.5.
 - The shortcut did nothing visible when the key or the microphone wasn't set up yet. The overlay now says what is missing.

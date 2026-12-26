@@ -2,7 +2,7 @@
 // native code that reaches no microphone, OpenAI account or clipboard.
 import * as platform from "#platform";
 import { App } from "../src/app.ts";
-import { preferencesKey } from "../src/preferences.ts";
+import { earlierUseKey, preferencesKey } from "../src/preferences.ts";
 
 /** Lets everything happen that isn't waiting for time to pass. */
 export async function settle() {
@@ -241,6 +241,8 @@ export function fakeNative(clock) {
  */
 export async function open({
   preferences = { welcomed: true },
+  /** Version 0.2 was used for dictating. It stored no settings by itself. */
+  earlier = false,
   key = "saved",
   system = {},
   prepare = () => {},
@@ -252,6 +254,7 @@ export async function open({
   const stored = new Map(
     preferences && [[preferencesKey, JSON.stringify(preferences)]],
   );
+  if (earlier) stored.set(earlierUseKey, "{}");
   const browser = {
     storage: {
       getItem: (name) => stored.get(name) ?? null,
