@@ -120,7 +120,7 @@ test("what to allow on the Mac follows its version, and can cover some apps only
   const sub = (w) => homeView(w.app).sub;
   const typing = "blocked";
   const before = await open({ system: { typing, typingSetting: "accessibility" } });
-  assert.equal(sub(before), "Turn on YapYap under Accessibility.");
+  assert.match(sub(before), /^Add YapYap to the list that opens,/);
   const w = await open({ system: { typing, typingSetting: "override" } });
   assert.match(sub(w), /^Click \+, add YapYap,/);
 

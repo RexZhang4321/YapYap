@@ -89,7 +89,7 @@ test("a new user gets through the first run without a mouse", async ({
   await expect(page.getByText("Microphone allowed")).toBeVisible();
   if (platform === "macos") {
     await expect(
-      page.getByText("Turn on YapYap under Accessibility."),
+      page.getByText(/^Add YapYap to the list that opens,/),
     ).toBeVisible();
     await button(page, "Open System Settings").focus();
     await page.keyboard.press("Enter");

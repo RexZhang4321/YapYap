@@ -1,5 +1,5 @@
 //! Whether macOS lets YapYap read the focused field of other apps and paste
-//! there. One Accessibility switch covered every app until macOS 27.3, where
+//! there. One switch covered every app until macOS 27.3, where
 //! "System & App Protection Override" took its place and can cover a few apps
 //! only. `AXIsProcessTrusted` then still says yes, and keys sent to any other
 //! app may simply not arrive, so the app in question has to be named.
@@ -57,10 +57,6 @@ pub(crate) fn allowed_somewhere() -> bool {
     unsafe { AXIsProcessTrusted() }
 }
 
-pub(crate) fn allowed_everywhere() -> bool {
-    allowed_for(constant(c"kAXTrustedCheckTargetAllApplications"))
-}
-
 pub(crate) fn allowed_in(pid: i32) -> bool {
     let identifier = unsafe {
         let application: *mut AnyObject = msg_send![class!(NSRunningApplication),
@@ -84,6 +80,6 @@ mod tests {
         assert!(constant(c"kYapYapNoSuchConstant").is_none());
         assert!(constant(c"kAXTrustedCheckOptionPrompt").is_some());
         // Naming an app never allows more than the general answer.
-        assert!(allowed_somewhere() || !(allowed_everywhere() || allowed_in(1)));
+        assert!(allowed_somewhere() || !allowed_in(1));
     }
 }
