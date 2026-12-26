@@ -23,6 +23,11 @@ Hold your shortcut, talk, let go. Your words appear where your cursor is.
 ![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)
 ![Rust](https://img.shields.io/badge/Rust-native-000000?logo=rust&logoColor=white)
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/yapyap-dark.png" />
+  <img src="docs/images/yapyap-light.png" alt="YapYap while someone talks. The window shows the shortcut being held, the voice, and what was said before. A small overlay below shows the words as they are spoken." width="1000" />
+</picture>
+
 </div>
 
 ---

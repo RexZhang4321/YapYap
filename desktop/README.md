@@ -121,6 +121,9 @@ overlay's native window has a fixed size and lets clicks through; only the pill
 inside it moves. Colours, type and spacing are in `src/styles.css`, for light
 and dark. No styles in the HTML: the Content Security Policy forbids them.
 
+When the windows look different, draw the project README's pictures again with
+`node scripts/readme-picture.mjs`. Use Windows, for its font.
+
 API-key drafts stay in an uncontrolled password input and are cleared before
 they are sent to native code. They never enter the app's state or preferences.
 
