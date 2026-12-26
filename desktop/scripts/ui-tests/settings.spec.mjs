@@ -218,6 +218,24 @@ test("the microphone can be chosen and tested, and is off otherwise", async ({
   await expect(page.getByTitle("Microphone")).toHaveText("Desk microphone");
 });
 
+test("a microphone is only called turned off when someone did that", async ({
+  page,
+  platform,
+}) => {
+  const row = page.locator(".option", { hasText: "Microphone" });
+  await open(page, "?microphone=ask");
+  await button(page, "Settings").click();
+  await expect(row.getByRole("status")).toHaveText("Not allowed yet.");
+  await open(page, "?microphone=blocked");
+  await button(page, "Settings").click();
+  await expect(row.getByRole("status")).toHaveText(
+    platform === "macos"
+      ? "Turned off in System Settings."
+      : "Turned off in Windows Settings.",
+  );
+  await expect(row.getByRole("button", { name: "Allow" })).toBeVisible();
+});
+
 test("the key is checked here, and removing it asks first", async ({
   page,
 }) => {
