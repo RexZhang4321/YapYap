@@ -2,17 +2,17 @@
 
 Developer notes for the Tauri app. For an overview, install steps and project status, start with the [project README](../README.md). For how to use the app, see the [user guide](../docs/USER_GUIDE.md).
 
-YapYap's npm and Rust packages are `yapyap`, its native library is `yapyap_lib`, and its Windows executable is `yapyap.exe`. Install the generated `YapYap_0.3.0_x64-setup.exe` and launch **YapYap** from Start.
+YapYap's npm and Rust packages are `yapyap`, its native library is `yapyap_lib`, and its Windows executable is `yapyap.exe`. Install the generated `YapYap_<version>_x64-setup.exe` and launch **YapYap** from Start.
 
-For the Windows installer, required permissions, release checks and signing workflow, see [Windows release guide](RELEASE.md). Run `npm.cmd run release:windows` for an unsigned local test installer; installed-app acceptance and trusted signing remain separate release gates.
+For the Windows installer, required permissions, release checks and signing workflow, see [Windows release guide](RELEASE.md). Run `npm.cmd run release:windows` for an unsigned local test installer. GitHub Actions builds and signs the public releases for both platforms.
 
 Run `npm install` and `npm run tauri dev` from this directory. The normal flow is **hold shortcut → speak → release → insert**; the app stays available in the system tray when its window closes.
 
 ## macOS
 
-The Mac build runs on Apple Silicon. All three parity probe groups (recording and
-overlay, insertion and clipboard, pipeline and recovery) passed in the packaged
-app; Developer ID signing, notarization and downloaded-app acceptance are pending.
+The public Mac app runs on Apple Silicon and Intel, is signed with a Developer ID
+and notarized. All three parity probe groups (recording and overlay, insertion and
+clipboard, pipeline and recovery) passed in the packaged app.
 See the [Mac checklist](../docs/dev/MACOS_PROBES.md) and historical
 [MP-00 evidence](https://github.com/RexZhang4321/YapYap/blob/a111e24/docs/archive/verification/macos-mp-00-verification.md).
 
@@ -33,7 +33,8 @@ typing permission, Microphone and Keychain always refer to one copy.
 
 The local app and DMG are in `src-tauri/target/release/bundle/macos/` and
 `src-tauri/target/release/bundle/dmg/`. These use ad-hoc signing for local probes;
-Developer ID signing, notarization and downloaded-app acceptance are pending.
+the release workflow signs the public ones with the Developer ID and has them
+notarized.
 Microphone and physical-shortcut acceptance are separate probes.
 
 ## YapYap Dev
@@ -172,8 +173,8 @@ The probe config uses ad-hoc signing (`signingIdentity: "-"`). Its designated
 requirement identifies an exact binary, so rebuilding can change the permission
 identity even with the same bundle identifier/path. See [Apple's code-signing
 requirements](https://developer.apple.com/library/archive/documentation/Security/Conceptual/CodeSigningGuide/RequirementLang/RequirementLang.html).
-Stable permission identity across updates requires consistent certificate signing;
-this is part of the trusted-distribution work after parity.
+A permission survives an update only if both builds are signed by the same
+developer, as the public ones are.
 
 Before pasting, the Mac adapter asks the app in front which window and text box
 have the focus and where the selection is, waits until no modifier key is down,
