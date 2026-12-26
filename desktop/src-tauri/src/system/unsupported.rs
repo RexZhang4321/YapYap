@@ -7,7 +7,7 @@ pub(super) fn access(_: Permission) -> Access {
 pub(super) fn typing_setting() -> Option<TypingSetting> {
     None
 }
-pub(super) fn request_access(_: Permission) -> Access {
+pub(super) fn request_access(_: &AppHandle, _: Permission) -> Access {
     Access::Blocked
 }
 pub(super) fn open(_: &str) -> bool {

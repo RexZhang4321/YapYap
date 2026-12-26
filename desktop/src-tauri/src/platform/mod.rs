@@ -18,3 +18,5 @@ pub(crate) use insertion_macos as insertion;
 #[cfg(not(any(windows, target_os = "macos")))]
 #[path = "../insertion_unsupported.rs"]
 pub(crate) mod insertion;
+#[cfg(target_os = "macos")]
+pub(crate) mod screen_macos;

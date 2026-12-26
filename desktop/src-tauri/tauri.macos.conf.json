@@ -4,7 +4,8 @@
     "targets": ["app", "dmg"],
     "macOS": {
       "signingIdentity": "-",
-      "entitlements": "Entitlements.plist"
+      "entitlements": "Entitlements.plist",
+      "dmg": { "background": "icons/disk-image.png" }
     }
   }
 }

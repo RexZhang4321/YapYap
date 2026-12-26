@@ -1,3 +1,4 @@
+import { devBuild } from "./build.ts";
 import { acceptableShortcut } from "./shortcuts.ts";
 
 /** Hold the shortcut while talking, or press it to start and again to stop. */
@@ -23,7 +24,8 @@ export interface Preferences {
 export const preferencesKey = "com.jingxuan-zhang.yapyap/preferences";
 
 export const defaultPreferences: Readonly<Preferences> = Object.freeze({
-  shortcut: "Ctrl+Alt+F8",
+  // Both apps can be open at once.
+  shortcut: devBuild ? "Ctrl+Alt+F9" : "Ctrl+Alt+F8",
   talk: "hold",
   showWords: true,
   tidy: true,

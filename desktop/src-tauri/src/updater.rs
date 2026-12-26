@@ -139,7 +139,7 @@ fn set_status<R: Runtime>(app: &AppHandle<R>, status: UpdateStatus) {
 /// Runs the launch-time check. Debug builds never check, so `tauri dev`
 /// doesn't replace itself with the released app.
 pub fn start_background_checks<R: Runtime>(app: &AppHandle<R>) {
-    if cfg!(debug_assertions) {
+    if cfg!(any(debug_assertions, feature = "dev-build")) {
         return;
     }
     let app = app.clone();
@@ -254,6 +254,10 @@ fn percent(received: u64, total: Option<u64>) -> u8 {
 }
 
 async fn check_and_download<R: Runtime>(app: &AppHandle<R>, trigger: Trigger) -> Checked {
+    // An update would install the released app.
+    if cfg!(feature = "dev-build") {
+        return Checked::Latest;
+    }
     let Some(state) = app.try_state::<UpdaterState<R>>() else {
         return Checked::Failed;
     };

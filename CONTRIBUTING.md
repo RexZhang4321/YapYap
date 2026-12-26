@@ -13,7 +13,7 @@ npm run tauri -- dev       # Windows
 npm run dev:macos          # macOS
 ```
 
-On macOS, use `npm run install:macos` when you need a packaged build. It keeps one signed copy in `/Applications`, so your Accessibility, Microphone and Keychain grants survive rebuilds. See [desktop/README.md](desktop/README.md) for details.
+To try a packaged build, use `npm run build:dev` on Windows or `npm run install:macos` on a Mac. Both make **YapYap Dev**, which has its own name, icon, key and settings, so your installed YapYap stays as it is. See [desktop/README.md](desktop/README.md#yapyap-dev) for details.
 
 ## Test
 

@@ -263,13 +263,14 @@ for (const reducedMotion of ["reduce", "no-preference"])
           all.map((bar) => bar.getBoundingClientRect().height),
         );
     const tallest = async () => Math.max(...(await bars()));
-    const hear = async (rms, tall) =>
-      expect
-        .poll(async () => {
-          await page.evaluate((level) => fake.emit("voice-level", level), rms);
-          return tall(await tallest());
-        })
-        .toBe(true);
+    const hear = async (rms, tall) => {
+      // A voice goes on. After a single syllable the bars soon rest again.
+      await page.evaluate((level) => {
+        clearInterval(window.voice);
+        window.voice = setInterval(() => fake.emit("voice-level", level), 40);
+      }, rms);
+      await expect.poll(async () => tall(await tallest())).toBe(true);
+    };
     await show(page, { phase: "listening" });
     await hear(0.002, (height) => height > 3 && height < 10);
     await hear(0.15, (height) => height > 14);

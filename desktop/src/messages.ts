@@ -193,7 +193,7 @@ export function refusedNotice(code: string, entry: string): Notice {
 export function typingSteps(setting: TypingSetting | null | undefined): string {
   return setting === "override"
     ? "Click +, add YapYap, then choose Override System Protections."
-    : "Turn on YapYap under Accessibility.";
+    : "Add YapYap to the list that opens, or turn it on if it's already there.";
 }
 
 /** Why the microphone didn't start. */

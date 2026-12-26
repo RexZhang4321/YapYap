@@ -111,7 +111,7 @@ export function homeView(app: App): HomeView {
       sub:
         system?.typingSetting === "override"
           ? "Click the info button next to YapYap, then add the app."
-          : "Turn YapYap off and on again under Accessibility.",
+          : "Turn YapYap off and on again in the list that opens.",
       actions: ["typing"],
     };
   if (app.shortcut === "taken")

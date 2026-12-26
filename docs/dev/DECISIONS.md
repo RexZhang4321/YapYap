@@ -293,6 +293,17 @@ native conflict helpers were removed. Insertion and the full pipeline remain ope
 - **Decision:** The microphone opens when the shortcut is pressed and closes right after. The device list comes from native code, so its names no longer need the webview to open the microphone.
 - **Decision:** On the Mac, the overlay is a non-activating `NSPanel` that joins every Space, because an ordinary window of a Dock app never shows over another app's full-screen window. Accessibility questions to other apps run off the main thread.
 
+### December 25, 2026 — A drag instead of a question (Mac)
+
+- **Decision:** While YapYap may not type in other apps, its button opens the page in System Settings and puts a small native card next to it, with YapYap's icon to drag into the list. The card shows the gesture, follows the window, says so when YapYap may type, and then YapYap's window comes back. macOS's own question is only used with VoiceOver on, where dragging is no help.
+- **Why:** The question only adds a switched-off entry to a long list, doesn't always come again, and is one more window before the page. Dragging YapYap in adds it and turns it on. The user had to do that once by hand, after an entry of an older signature was on but did nothing, and asked for a guide. The card explains that case too.
+- **Texts name no page.** It was called Accessibility up to macOS 26, Device Control and Data Access from 27.0 (where Accessibility is a different page), and System & App Protection Override from 27.3.
+- From 27.3 the list takes no dropped app, only the file window behind **+** › **Choose App…** does, so the card lists the steps and says where to drop the icon. Tried on 27.3.1 up to that window; the steps after it follow the texts in System Settings.
+- To stand beside System Settings, YapYap reads who owns which window and where it is, never window titles.
+- macOS can't limit a drag to one app, so dropping the icon on the desktop copies YapYap there. The card itself catches an icon that is let go too early.
+- **Alternative:** A page in YapYap's own window. It would lie under System Settings, and a WebView can't hand a file to another app.
+- **Revisit when:** most users have macOS 27.3.
+
 ### December 25, 2026 — Windows are created last
 
 - Tauri creates the windows in `tauri.conf.json` before it runs the setup function. The page could then call a command whose state didn't exist yet. The window appeared after 3.3 seconds instead of 0.3, when its fallback timer ran out.
@@ -302,3 +313,11 @@ native conflict helpers were removed. Insertion and the full pipeline remain ope
 
 - **Decision:** `npm run test:ui` builds both platforms for production and serves them under the app's Content Security Policy, with only the native commands replaced. The separate fixture page and dev server are gone.
 - **Why:** The fixture couldn't see problems of the real build, such as styles the policy blocks.
+
+### December 26, 2026 — YapYap Dev is an app of its own
+
+- A local build used to be the same app as the released one: the same name, icon, key, settings and permissions. On the Mac it replaced it, and an installed one updated itself to the released version. The user couldn't tell which one was running.
+- **Decision:** Builds to try out are called **YapYap Dev**, with their own identifier. So the name, icon, key, settings, vocabulary, single instance, start at sign-in and Mac permissions are separate, and both apps can be open. The default shortcut differs too, so only one of them answers. It never updates itself.
+- **Cost:** It asks for a key and the permissions once more. Copying them from the released app would need access to another app's key.
+- One name in the sources: `app_name!` in native code, and the front end's "YapYap" is replaced while building. Releases are built as before.
+- `tauri dev` still shares the released app's identity.
