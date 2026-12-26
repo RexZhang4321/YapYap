@@ -313,3 +313,11 @@ native conflict helpers were removed. Insertion and the full pipeline remain ope
 
 - **Decision:** `npm run test:ui` builds both platforms for production and serves them under the app's Content Security Policy, with only the native commands replaced. The separate fixture page and dev server are gone.
 - **Why:** The fixture couldn't see problems of the real build, such as styles the policy blocks.
+
+### December 26, 2026 — YapYap Dev is an app of its own
+
+- A local build used to be the same app as the released one: the same name, icon, key, settings and permissions. On the Mac it replaced it, and an installed one updated itself to the released version. The user couldn't tell which one was running.
+- **Decision:** Builds to try out are called **YapYap Dev**, with their own identifier. So the name, icon, key, settings, vocabulary, single instance, start at sign-in and Mac permissions are separate, and both apps can be open. The default shortcut differs too, so only one of them answers. It never updates itself.
+- **Cost:** It asks for a key and the permissions once more. Copying them from the released app would need access to another app's key.
+- One name in the sources: `app_name!` in native code, and the front end's "YapYap" is replaced while building. Releases are built as before.
+- `tauri dev` still shares the released app's identity.

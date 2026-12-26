@@ -85,7 +85,7 @@ pub fn quit(app: &AppHandle) {
     let handle = app.clone();
     app.dialog()
         .message("Your last dictation isn't finished. If you quit now, it's lost.")
-        .title("Quit YapYap?")
+        .title(concat!("Quit ", app_name!(), "?"))
         .kind(MessageDialogKind::Warning)
         .buttons(MessageDialogButtons::OkCancelCustom(
             "Quit".into(),
@@ -165,7 +165,7 @@ pub fn build(app: &tauri::App) -> tauri::Result<()> {
     ask_before_terminating(app.handle());
     // One handler for every menu: Tauri gives each handler all clicks.
     app.on_menu_event(|app, event| on_menu(app, event.id.as_ref()));
-    let open = MenuItem::with_id(app, OPEN, "Open YapYap", true, None::<&str>)?;
+    let open = MenuItem::with_id(app, OPEN, concat!("Open ", app_name!()), true, None::<&str>)?;
     let settings = MenuItem::with_id(app, SETTINGS, "Settings…", true, None::<&str>)?;
     let updates = MenuItem::with_id(
         app,
@@ -174,19 +174,24 @@ pub fn build(app: &tauri::App) -> tauri::Result<()> {
         true,
         None::<&str>,
     )?;
-    let quit = MenuItem::with_id(app, QUIT, "Quit YapYap", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, QUIT, concat!("Quit ", app_name!()), true, None::<&str>)?;
     let menu = Menu::with_items(app, &[&open, &settings, &updates, &quit])?;
+    #[cfg(feature = "dev-build")]
+    menu.remove(&updates)?;
     #[cfg(target_os = "macos")]
     app.set_menu(app_menu(app, &updates)?)?;
     app.manage(updater::UpdaterState::new(updates));
 
-    let tray = TrayIconBuilder::new().tooltip("YapYap").menu(&menu);
+    let tray = TrayIconBuilder::new().tooltip(app_name!()).menu(&menu);
 
     // A click opens the menu on a Mac and the window on Windows, as other apps do.
     #[cfg(target_os = "macos")]
     let tray = tray
         .icon(tauri::include_image!("icons/menu-bar.png"))
         .icon_as_template(true);
+    // Icons in the menu bar have no colour to tell the two apart.
+    #[cfg(all(target_os = "macos", feature = "dev-build"))]
+    let tray = tray.title("Dev");
     #[cfg(not(target_os = "macos"))]
     let tray = tray
         .icon(app.default_window_icon().unwrap().clone())
@@ -214,10 +219,16 @@ fn app_menu(app: &tauri::App, updates: &MenuItem<tauri::Wry>) -> tauri::Result<M
     let separator = || PredefinedMenuItem::separator(app);
     let about = PredefinedMenuItem::about(app, None, None)?;
     let settings = MenuItem::with_id(app, SETTINGS, "Settings…", true, Some("CmdOrCtrl+,"))?;
-    let quit = MenuItem::with_id(app, QUIT, "Quit YapYap", true, Some("CmdOrCtrl+Q"))?;
+    let quit = MenuItem::with_id(
+        app,
+        QUIT,
+        concat!("Quit ", app_name!()),
+        true,
+        Some("CmdOrCtrl+Q"),
+    )?;
     let yapyap = Submenu::with_items(
         app,
-        "YapYap",
+        app_name!(),
         true,
         &[
             &about,
@@ -232,6 +243,8 @@ fn app_menu(app: &tauri::App, updates: &MenuItem<tauri::Wry>) -> tauri::Result<M
             &quit,
         ],
     )?;
+    #[cfg(feature = "dev-build")]
+    yapyap.remove(updates)?;
     let edit = Submenu::with_items(
         app,
         "Edit",

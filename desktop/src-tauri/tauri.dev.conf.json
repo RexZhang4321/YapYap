@@ -1,0 +1,25 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "YapYap Dev",
+  "mainBinaryName": "yapyap-dev",
+  "identifier": "com.jingxuan-zhang.yapyap.dev",
+  "build": {
+    "features": ["dev-build"],
+    "beforeBuildCommand": "npm run build -- --mode dev-build"
+  },
+  "bundle": {
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/dev/icon.ico",
+        "uninstallerIcon": "icons/dev/icon.ico"
+      }
+    },
+    "icon": [
+      "icons/dev/32x32.png",
+      "icons/dev/128x128.png",
+      "icons/dev/128x128@2x.png",
+      "icons/dev/icon.icns",
+      "icons/dev/icon.ico"
+    ]
+  }
+}

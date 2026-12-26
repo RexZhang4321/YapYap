@@ -1,13 +1,12 @@
-// Build, sign and install the single probe copy at /Applications/YapYap.app.
-// macOS privacy grants follow the app's code requirement: ad-hoc builds change
-// it on every rebuild, while a stable signing identity keeps grants valid.
+// Builds "YapYap Dev" and installs it at /Applications/YapYap Dev.app. The
+// released app next to it stays as it is.
 import { spawnSync } from "node:child_process";
 import { existsSync, rmSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const built = `${root}src-tauri/target/release/bundle/macos/YapYap.app`;
-const installed = "/Applications/YapYap.app";
+const built = `${root}src-tauri/target/release/bundle/macos/YapYap Dev.app`;
+const installed = "/Applications/YapYap Dev.app";
 
 function run(command, args, options = {}) {
   const result = spawnSync(command, args, { cwd: root, encoding: "utf8", ...options });
@@ -23,34 +22,12 @@ function must(command, args, options) {
   }
 }
 
-function signingIdentity() {
-  if (process.env.YAPYAP_SIGNING_IDENTITY) return process.env.YAPYAP_SIGNING_IDENTITY;
-  // Keychain listing order varies, so prefer by kind: Developer ID requirements
-  // follow the team and survive certificate renewal. Use the fingerprint, since
-  // an expired certificate may share the valid one's name.
-  const valid = run("security", ["find-identity", "-v", "-p", "codesigning"]).stdout ?? "";
-  const identities = [...valid.matchAll(/^\s*\d+\)\s+([0-9A-F]{40})\s+"([^"]+)"/gm)];
-  const match = ["Developer ID Application:", "Apple Development:"]
-    .map((kind) => identities.find((identity) => identity[2].startsWith(kind)))
-    .find(Boolean) ?? identities[0];
-  if (match) console.log(`Code-signing identity: ${match[2]}`);
-  return match?.[1] ?? "-";
-}
-
 function runningPids() {
-  const out = run("pgrep", ["-f", "YapYap.app/Contents/MacOS/yapyap"]).stdout ?? "";
+  const out = run("pgrep", ["-f", "YapYap Dev.app/Contents/MacOS/yapyap-dev"]).stdout ?? "";
   return out.split("\n").filter(Boolean);
 }
 
-const identity = signingIdentity();
-console.log(identity === "-"
-  ? "Signing ad hoc: macOS will ask for Accessibility and Keychain approval again after every install."
-  : `Signing with "${identity}": privacy grants carry over between installs.`);
-
-if (!process.argv.includes("--skip-build")) {
-  must("npx", ["tauri", "build", "--config", "src-tauri/tauri.macos.conf.json", "--bundles", "app", "--ci"],
-    { env: { ...process.env, APPLE_SIGNING_IDENTITY: identity } });
-}
+if (!process.argv.includes("--skip-build")) must(process.execPath, ["scripts/build-dev.mjs"]);
 if (!existsSync(built)) {
   console.error(`No build found at ${built}.`);
   process.exit(1);

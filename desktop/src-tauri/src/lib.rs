@@ -2,6 +2,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{window::Color, Manager, Theme, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_window_state::StateFlags;
 
+/// What the app calls itself. The dev build has its own name, key and settings,
+/// so nobody takes it for the released app next to it.
+#[cfg(not(feature = "dev-build"))]
+macro_rules! app_name {
+    () => {
+        "YapYap"
+    };
+}
+#[cfg(feature = "dev-build")]
+macro_rules! app_name {
+    () => {
+        "YapYap Dev"
+    };
+}
+
 mod audio_capture;
 mod cleanup;
 mod correction_watch;
@@ -157,7 +172,8 @@ pub fn run() {
             app.manage(Launch { in_background });
             // Their pages call commands as soon as they load, which can be before
             // the next window exists. So everything commands need comes first.
-            for config in app.config().app.windows.clone() {
+            for mut config in app.config().app.windows.clone() {
+                config.title = config.title.replace("YapYap", app_name!());
                 let window = WebviewWindowBuilder::from_config(app, &config)?.build()?;
                 if window.label() == "overlay" {
                     overlay::prepare(&window)?;

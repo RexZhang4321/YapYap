@@ -16,6 +16,7 @@
     "tauri": "tauri",
     "dev:macos": "tauri dev --config src-tauri/tauri.macos.conf.json",
     "build:macos": "tauri build --config src-tauri/tauri.macos.conf.json --bundles app,dmg",
+    "build:dev": "node scripts/build-dev.mjs",
     "install:macos": "node scripts/install-macos.mjs",
     "test:ui": "playwright test",
     "test:group3": "node scripts/group3-regression.mjs",

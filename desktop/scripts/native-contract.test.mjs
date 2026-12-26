@@ -33,6 +33,29 @@ test("every command the windows use exists, and none is left over", () => {
   assert.deepEqual(used, offered.sort());
 });
 
+test("the dev build has its own name, key and data", () => {
+  const config = (name) =>
+    JSON.parse(readFileSync(new URL(`../src-tauri/${name}`, import.meta.url), "utf8"));
+  const [released, dev] = [config("tauri.conf.json"), config("tauri.dev.conf.json")];
+  for (const name of ["productName", "mainBinaryName", "identifier"]) {
+    assert.ok(dev[name]);
+    assert.notEqual(dev[name], released[name]);
+  }
+  assert.deepEqual(dev.build.features, ["dev-build"]);
+  assert.match(dev.build.beforeBuildCommand, / --mode dev-build$/);
+  assert.deepEqual(
+    all(read("lib.rs"), /macro_rules! app_name \{\s*\(\) => \{\s*"([^"]+)"/g),
+    [released.productName, dev.productName],
+  );
+  assert.deepEqual(
+    all(read("credentials.rs"), /const TARGET: &str = "([^"]+)"/g),
+    [released, dev].map((app) => `${app.identifier}/openai-api-key`).sort(),
+  );
+  // The search for leaked keys has to know both.
+  const audit = readFileSync(new URL("./audit-key-leaks.py", import.meta.url), "utf8");
+  assert.ok(audit.includes(`APPS = ("${released.identifier}", "${dev.identifier}")`));
+});
+
 test("every event a window listens to is sent", () => {
   const app = readFileSync(new URL("../src/app.ts", import.meta.url), "utf8");
   const heard = [

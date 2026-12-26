@@ -1,6 +1,7 @@
 """Scan local files/builds and every Git object. Never print secret values.
 
---check-saved-key compares against this app's Windows credential in memory only.
+--check-saved-key compares against the keys saved by YapYap and YapYap Dev in
+Windows, in memory only.
 No API requests are made, and no credential is exported or changed on disk.
 """
 import argparse
@@ -11,7 +12,8 @@ import re
 import subprocess
 import sys
 
-TARGET = "com.jingxuan-zhang.yapyap/openai-api-key"
+# YapYap and YapYap Dev: each has its own key and data.
+APPS = ("com.jingxuan-zhang.yapyap", "com.jingxuan-zhang.yapyap.dev")
 KEY_PATTERN = re.compile(rb"sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{32,}")
 # Invalid test markers can concatenate with adjacent strings in native binaries.
 # Exact saved-key matching is independent of this fixture allowlist.
@@ -45,7 +47,7 @@ def safe_label(label, needles):
     return KEY_PATTERN.sub(b"[REDACTED]", data).decode("utf-8", errors="replace")
 
 
-def read_saved_key():
+def read_saved_key(app):
     if os.name != "nt":
         raise RuntimeError("Saved-key comparison requires Windows")
     from ctypes import wintypes
@@ -69,7 +71,7 @@ def read_saved_key():
     api.CredFree.argtypes = [ctypes.c_void_p]
     api.CredFree.restype = None
     pointer = ctypes.POINTER(Credential)()
-    if not api.CredReadW(TARGET, 1, 0, ctypes.byref(pointer)):
+    if not api.CredReadW(f"{app}/openai-api-key", 1, 0, ctypes.byref(pointer)):
         if ctypes.get_last_error() == 1168:  # ERROR_NOT_FOUND
             return None
         raise RuntimeError("Saved credential could not be read")
@@ -191,21 +193,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check-saved-key", action="store_true")
     parser.add_argument("--check-app-data", action="store_true",
-                        help="Also scan this app's local Windows WebView/profile data")
+                        help="Also scan the apps' local Windows WebView/profile data")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
     needles = []
     try:
         if args.check_saved_key:
-            saved = read_saved_key()
-            if saved is None:
-                print("Saved-key comparison: no saved credential found.")
-            else:
+            for app in APPS:
+                saved = read_saved_key(app)
+                if saved is None:
+                    print(f"Saved-key comparison: {app} has no saved credential.")
+                    continue
                 wide = bytearray()
                 for byte in saved:
                     wide.extend((byte, 0))
-                needles = [("saved key UTF-8", saved), ("saved key UTF-16", wide)]
-                print("Saved-key comparison: enabled; values will not be printed.")
+                needles += [("saved key UTF-8", saved), ("saved key UTF-16", wide)]
+                print(f"Saved-key comparison: enabled for {app}; values will not be printed.")
         findings = []
         errors = []
         file_count = 0
@@ -213,14 +216,15 @@ def main():
         if args.check_app_data:
             if os.name != "nt":
                 raise RuntimeError("App data comparison requires Windows")
-            app_data = Path(os.environ["LOCALAPPDATA"]) / "com.jingxuan-zhang.yapyap"
-            if app_data.exists():
-                paths.extend(directory_files(app_data))
-                print("App-owned local data comparison: enabled.")
-            else:
-                print("App-owned local data comparison: directory not found.")
+            local = Path(os.environ["LOCALAPPDATA"])
+            for app in APPS:
+                if (local / app).exists():
+                    paths.extend(directory_files(local / app))
+                    print(f"App-owned local data comparison: enabled for {app}.")
+                else:
+                    print(f"App-owned local data comparison: {app} has none.")
         for path in paths:
-            label = path.relative_to(root) if path.is_relative_to(root) else "app-data/" + str(path.relative_to(app_data))
+            label = path.relative_to(root) if path.is_relative_to(root) else "app-data/" + str(path.relative_to(local))
             try:
                 found = scan_file(path, needles)
                 file_count += 1

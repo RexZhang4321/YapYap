@@ -26,25 +26,43 @@ npm run build:macos -- --ci
 ```
 
 For probing, run `npm run install:macos` instead of copying builds around. It
-builds the app, quits any running YapYap, replaces `/Applications/YapYap.app`,
-verifies the signature and launches it, so Accessibility, Microphone and
-Keychain always refer to one copy. It signs with `YAPYAP_SIGNING_IDENTITY`,
-else a valid Developer ID Application, else Apple Development identity, so
-grants survive rebuilds; with no
-valid identity it falls back to ad-hoc signing, which macOS treats as a new
-app after every rebuild. `--skip-build` installs the existing build and
-`--no-launch` leaves it closed.
+builds [YapYap Dev](#yapyap-dev), quits a running one, replaces
+`/Applications/YapYap Dev.app`, verifies the signature and launches it, so the
+typing permission, Microphone and Keychain always refer to one copy.
+`--skip-build` installs the existing build and `--no-launch` leaves it closed.
 
 The local app and DMG are in `src-tauri/target/release/bundle/macos/` and
 `src-tauri/target/release/bundle/dmg/`. These use ad-hoc signing for local probes;
 Developer ID signing, notarization and downloaded-app acceptance are pending.
 Microphone and physical-shortcut acceptance are separate probes.
 
+## YapYap Dev
+
+`npm run build:dev` builds the current commit as an app of its own, which can be
+installed and open next to YapYap:
+
+- It is called **YapYap Dev** everywhere and has an orange icon. In the Mac's
+  menu bar, where icons have no colour, it says "Dev" next to the icon.
+- It has its own key, settings and vocabulary, and asks for a key the first time.
+- Its shortcut is `Ctrl+Alt+F9` (`Control+Option+F9` on a Mac), so only one of the
+  two answers.
+- It never updates itself. **Settings › Advanced** shows its commit, such as
+  `0.2.0+89c5ef3`.
+
+On Windows, run the installer from `src-tauri/target/release/bundle/nsis/`. On a
+Mac, `npm run install:macos` also installs it. There it signs with
+`YAPYAP_SIGNING_IDENTITY`, else a valid Developer ID Application, else Apple
+Development identity, so macOS keeps its permissions after a rebuild. With no
+valid identity it signs ad hoc, which macOS treats as a new app each time.
+
+What differs is in `src-tauri/tauri.dev.conf.json`, the `dev-build` feature of the
+native code, and `src/build.ts`.
+
 ## Native development
 
 To launch the native client from the repository root, run `cd desktop`, then `npm run tauri -- dev`. Tauri starts Vite automatically; do not start a separate `npm run dev` first. If startup reports **Port 1420 is already in use**, stop the earlier Vite/Tauri terminal with Ctrl+C and retry. `npm run dev` alone is only the browser frontend and does not provide native dictation capabilities.
 
-Opening the native app again restores and focuses its existing window, including when it is minimized or hidden in the tray. Closing the main window keeps dictation active; use the tray's **Quit** command to exit. Quit before switching between an installed build and a development build, which share the same app identity.
+Opening the native app again restores and focuses its existing window, including when it is minimized or hidden in the tray. Closing the main window keeps dictation active; use the tray's **Quit** command to exit. Quit an installed YapYap before you start `tauri dev`: they share the same app identity. YapYap Dev has its own.
 
 ## Frontend development
 

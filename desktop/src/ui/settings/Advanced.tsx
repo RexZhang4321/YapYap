@@ -1,5 +1,6 @@
 import { useState } from "react";
 import * as platform from "#platform";
+import { devBuild } from "../../build.ts";
 import { seconds } from "../../format.ts";
 import type { Step, Timings } from "../../timings.ts";
 import { CopyButton, Option } from "../controls.tsx";
@@ -142,6 +143,13 @@ function Version() {
         return "It looks for updates each time it opens.";
     }
   };
+  if (devBuild)
+    return (
+      <Option
+        name={`YapYap ${app.version}`}
+        hint="A dev build. It doesn't update itself."
+      />
+    );
   return (
     <Option
       name={`YapYap ${app.version}`}
