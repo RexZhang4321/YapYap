@@ -715,8 +715,10 @@ extern "C-unwind" fn dragged(view: *mut AnyObject, _: Sel, event: *mut AnyObject
         let _: () = msg_send![item, setDraggingFrame: ICON, contents: icon()];
         let items: *mut AnyObject = msg_send![class!(NSArray), arrayWithObject: item];
         let _: () = msg_send![item, release];
-        let _: *mut AnyObject = msg_send![view, beginDraggingSessionWithItems: items,
+        let session: *mut AnyObject = msg_send![view, beginDraggingSessionWithItems: items,
             event: event, source: view];
+        // Sliding back, it would fade out in its place before it is drawn there again.
+        let _: () = msg_send![session, setAnimatesToStartingPositionsOnCancelOrFail: false];
     }
 }
 extern "C-unwind" fn operations(_: *mut AnyObject, _: Sel, _: *mut AnyObject, _: isize) -> usize {
@@ -727,9 +729,11 @@ extern "C-unwind" fn picked_up(view: *mut AnyObject, _: Sel, _: *mut AnyObject, 
     DRAGGED.store(true, Ordering::Release);
     unsafe {
         land();
-        // The card may lie over the list.
+        // A card over the list lets the icon through. Anywhere else, letting go
+        // too early must not leave a copy of YapYap on the desktop behind it.
+        let over = CONTENT.get().1 == Side::Over;
         let panel: *mut AnyObject = msg_send![view, window];
-        let _: () = msg_send![panel, setIgnoresMouseEvents: true];
+        let _: () = msg_send![panel, setIgnoresMouseEvents: over];
         let _: () = msg_send![view, setNeedsDisplay: true];
     }
 }
