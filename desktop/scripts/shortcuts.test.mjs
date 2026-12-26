@@ -7,6 +7,7 @@ import {
   ScopedShortcut,
   ShortcutBinding,
   shortcutFromKey,
+  usesFunctionKey,
 } from "../src/shortcuts.ts";
 import { settle } from "./fakes.mjs";
 
@@ -41,6 +42,13 @@ test("stored shortcuts are checked before they are used", () => {
     assert.equal(acceptableShortcut(good), true, good);
   for (const bad of ["", "F8", "Shift+A", "Ctrl+", "Ctrl+Escape", "Ctrl+Alt", "Ctrl+Alt+F25", "Hyper+A"])
     assert.equal(acceptableShortcut(bad), false, bad);
+});
+
+test("only F1 to F24 need a word about Fn", () => {
+  for (const yes of ["Ctrl+Alt+F8", "Alt+F1", "Super+F12"])
+    assert.equal(usesFunctionKey(yes), true, yes);
+  for (const no of ["Alt+F", "Alt+D", "Ctrl+Alt+1", "Ctrl+Right"])
+    assert.equal(usesFunctionKey(no), false, no);
 });
 
 test("Esc cancels on its own and while the shortcut's modifiers are still down", () => {

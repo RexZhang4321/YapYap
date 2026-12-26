@@ -73,7 +73,7 @@ Open work is listed in [TASKS.md](docs/dev/TASKS.md), and the reasoning behind d
 
 1. [Download the installer](https://github.com/RexZhang4321/YapYap/releases/latest/download/YapYap-Windows-x64-setup.exe), run it, then launch **YapYap** from the Start menu.
    It installs for the current user only, in `%LOCALAPPDATA%\YapYap`. It needs no admin rights, except that Windows may ask for permission if it has to install the WebView2 runtime.
-2. YapYap leads you through the rest: add your [OpenAI API key](https://platform.openai.com/api-keys), check the microphone, and try it. The shortcut is `Ctrl+Alt+F8`, and you can change it.
+2. YapYap leads you through the rest: add your [OpenAI API key](https://platform.openai.com/api-keys), check the microphone, and try it. The shortcut is `Ctrl+Alt+D`, and you can change it.
 3. Closing the window keeps YapYap running in the tray. Choose **Quit YapYap** from the tray icon to exit.
 
 The [user guide](docs/USER_GUIDE.md) covers everything else, including what happens when something goes wrong.
@@ -81,7 +81,7 @@ The [user guide](docs/USER_GUIDE.md) covers everything else, including what happ
 ### macOS
 
 1. [Download the app](https://github.com/RexZhang4321/YapYap/releases/latest/download/YapYap-macOS-universal.dmg), open it and drag **YapYap** to **Applications**. It runs on Apple Silicon and Intel Macs, and it's signed and notarized by Apple.
-2. YapYap leads you through the rest: add your [OpenAI API key](https://platform.openai.com/api-keys), allow the microphone, let YapYap type in other apps, and try it. For typing, System Settings opens with a small card next to it: drag YapYap from the card into the list and approve. From macOS 27.3 the card shows the steps instead: add YapYap with **+**, then choose **Override System Protections**. The shortcut is `Control+Option+F8` (with `Fn` if your F keys control brightness and sound), and you can change it.
+2. YapYap leads you through the rest: add your [OpenAI API key](https://platform.openai.com/api-keys), allow the microphone, let YapYap type in other apps, and try it. For typing, System Settings opens with a small card next to it: drag YapYap from the card into the list and approve. From macOS 27.3 the card shows the steps instead: add YapYap with **+**, then choose **Override System Protections**. The shortcut is `Option+D`, and you can change it.
 3. Closing the window keeps YapYap running in the menu bar. Choose **Quit YapYap** from the menu bar icon to exit.
 
 ### Updates
@@ -123,7 +123,7 @@ npm run install:macos      # build YapYap Dev, install it in /Applications and l
 
 ### YapYap Dev
 
-To try a build like an installed app, make **YapYap Dev**: `npm run install:macos` on a Mac, `npm run build:dev` on Windows (then run the installer from the folder above). It has its own name, an orange icon, its own key and settings, and the shortcut `Ctrl+Alt+F9` (`Control+Option+F9` on a Mac), so it can sit next to YapYap. It never updates itself.
+To try a build like an installed app, make **YapYap Dev**: `npm run install:macos` on a Mac, `npm run build:dev` on Windows (then run the installer from the folder above). It has its own name, an orange icon, its own key and settings, and the shortcut `Ctrl+Alt+F` (`Option+F` on a Mac), so it can sit next to YapYap. It never updates itself.
 
 ### Tests
 

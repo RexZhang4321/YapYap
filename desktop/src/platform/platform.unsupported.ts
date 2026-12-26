@@ -5,6 +5,8 @@ export const supported = false;
 export const asksToType = false;
 export const keyStore = "this computer";
 export const systemSettings = "your system settings";
+export const defaultShortcut = "Ctrl+Alt+D";
+export const devShortcut = "Ctrl+Alt+F";
 export const functionKeyHint = null;
 export const shortcutRule =
   "Use Ctrl, Alt or the system key together with another key.";

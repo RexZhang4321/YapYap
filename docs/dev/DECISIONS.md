@@ -321,3 +321,13 @@ native conflict helpers were removed. Insertion and the full pipeline remain ope
 - **Cost:** It asks for a key and the permissions once more. Copying them from the released app would need access to another app's key.
 - One name in the sources: `app_name!` in native code, and the front end's "YapYap" is replaced while building. Releases are built as before.
 - `tauri dev` still shares the released app's identity.
+
+### December 26, 2026 — A shortcut for one hand
+
+- `Ctrl+Alt+F8` takes two hands on most keyboards, and the user holds it for every dictation.
+- **Decision:** New users start with `Ctrl+Alt+D` on Windows and `Option+D` on the Mac, YapYap Dev with F instead of D. Nobody's keys change with an update. Version 0.2 stored its shortcut only once a setting was changed, but kept a tally of its dictations, so that tells who used it.
+- **Alternatives:** `Ctrl+Shift+V` pastes without formatting in browsers, and pastes in terminals. With any `Ctrl+Shift` shortcut held, Esc opens the Task Manager instead of cancelling.
+- **The price:** Other apps don't get these keys while YapYap runs. In Word `Ctrl+Alt+D` inserts an endnote, and on layouts with AltGr (which is Ctrl+Alt) it can be a letter, such as ð. On the Mac `Option+D` types ∂, and deletes a word in terminals that use Option as Meta.
+- **Stray keys on Windows:** A held key repeats. When Alt was let go a moment before D, the app in front got `Ctrl+D`, which deletes the selected file in Explorer. With Ctrl first it got `Alt+D`, and with both first it typed "ddd". macOS keeps the key from other apps until it's up, in any order.
+- **Decision:** On Windows YapYap has its own hotkey thread (`windows_shortcuts.rs`), as it already has its own code on the Mac. From the press of a shortcut until its key is up, the same key with fewer modifiers belongs to YapYap as well. The overlay also reacts sooner to letting go: 18 ms later, where the plugin alone took 50 to 100 ms to notice.
+- The Tauri plugin can't do this: when other hotkeys are registered during the press, Windows reports the press again, and the plugin passes that on as a second one. A low-level keyboard hook could, but it sees everything the user types, and antivirus programs treat it like a keylogger.

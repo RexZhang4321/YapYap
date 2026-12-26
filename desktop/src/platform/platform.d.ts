@@ -8,6 +8,10 @@ export declare const asksToType: boolean;
 export declare const keyStore: string;
 /** The app where the user changes a permission. */
 export declare const systemSettings: string;
+/** Within reach of one hand, and not in the way of other apps. */
+export declare const defaultShortcut: string;
+/** The same for YapYap Dev, so that both apps can be open. */
+export declare const devShortcut: string;
 /** For keyboards where F8 and friends control music. */
 export declare const functionKeyHint: string | null;
 /** What a shortcut needs, when the pressed keys can't be one. */

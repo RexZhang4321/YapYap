@@ -2,6 +2,7 @@ import { type ReactNode, useEffect, useRef, useState } from "react";
 import * as platform from "#platform";
 import type { StepName } from "../app.ts";
 import { typingSteps } from "../messages.ts";
+import { usesFunctionKey } from "../shortcuts.ts";
 import { Footer } from "./Footer.tsx";
 import { Tick } from "./icons.tsx";
 import { KeyForm } from "./KeyForm.tsx";
@@ -43,7 +44,7 @@ function Practice({ done }: { done: boolean }) {
 export function FirstRun() {
   const app = useApp();
   const { steps, system } = app;
-  const { talk } = app.preferences;
+  const { shortcut, talk } = app.preferences;
   const now = steps.find((step) => !step.done)?.name ?? null;
   // Counted once: "Three things" shouldn't become "Two" while they do them.
   const [things] = useState(() => steps.filter((step) => !step.done).length);
@@ -117,7 +118,9 @@ export function FirstRun() {
               {talk === "tap"
                 ? ", say hello, then press them again."
                 : " and say hello."}
-              {platform.functionKeyHint && ` ${platform.functionKeyHint}`}
+              {platform.functionKeyHint &&
+                usesFunctionKey(shortcut) &&
+                ` ${platform.functionKeyHint}`}
             </>
           )}
           <Practice done={app.tried} />

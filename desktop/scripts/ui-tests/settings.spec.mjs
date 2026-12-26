@@ -6,6 +6,8 @@ const stored = (page) =>
   page.evaluate(() =>
     JSON.parse(localStorage.getItem("com.jingxuan-zhang.yapyap/preferences")),
   );
+/** What YapYap has registered right now. */
+const shortcuts = (page) => page.evaluate(() => fake.shortcuts);
 async function settings(page, panel) {
   await open(page);
   await button(page, "Settings").click();
@@ -17,7 +19,7 @@ test("a new shortcut is chosen by pressing it", async ({ page, platform }) => {
   const keys = page.locator(".option .keys");
   await button(page, "Change").click();
   await expect(page.getByText("Press the new keys.")).toBeVisible();
-  expect(await page.evaluate(() => fake.shortcuts)).toEqual([]);
+  expect(await shortcuts(page)).toEqual([]);
   await page.keyboard.press("k");
   await expect(page.getByText(/together with another key\.$/)).toBeVisible();
   const [modifier, name, caps] =
@@ -29,12 +31,12 @@ test("a new shortcut is chosen by pressing it", async ({ page, platform }) => {
   await page.keyboard.down("k");
   await expect(keys.locator("kbd")).toHaveCount(3);
   // Only once the keys are up, or it would start a dictation right away.
-  expect(await page.evaluate(() => fake.shortcuts)).toEqual([]);
+  expect(await shortcuts(page)).toEqual([]);
   await page.keyboard.up("k");
   await page.keyboard.up("Shift");
   await page.keyboard.up(modifier);
   await expect(button(page, "Change")).toBeVisible();
-  expect(await page.evaluate(() => fake.shortcuts)).toEqual([name]);
+  expect(await shortcuts(page)).toEqual([name]);
   expect((await stored(page)).shortcut).toBe(name);
   expect(
     await keys
@@ -53,20 +55,21 @@ test("a new shortcut is chosen by pressing it", async ({ page, platform }) => {
   await page.keyboard.press("Escape");
   await expect(button(page, "Change")).toBeVisible();
   await expect(page.getByText("Works in other apps too.")).toBeVisible();
-  expect(await page.evaluate(() => fake.shortcuts)).toEqual([name]);
+  expect(await shortcuts(page)).toEqual([name]);
 });
 
 test("a shortcut another app has isn't taken over", async ({ page }) => {
   await settings(page);
-  await page.evaluate(() => fake.taken.push("Ctrl+Alt+D"));
+  const before = await shortcuts(page);
+  await page.evaluate(() => fake.taken.push("Ctrl+Alt+K"));
   await button(page, "Change").click();
-  await page.keyboard.press("Control+Alt+d");
+  await page.keyboard.press("Control+Alt+k");
   await expect(
     page.getByText(
-      /^Another app already uses (Ctrl\+Alt|Control\+Option)\+D\.$/,
+      /^Another app already uses (Ctrl\+Alt|Control\+Option)\+K\.$/,
     ),
   ).toBeVisible();
-  expect(await page.evaluate(() => fake.shortcuts)).toEqual(["Ctrl+Alt+F8"]);
+  expect(await shortcuts(page)).toEqual(before);
   expect(await page.evaluate(() => fake.count("start_native_capture"))).toBe(0);
 });
 
@@ -107,22 +110,22 @@ test("keys that never arrive because another app has them are explained", async 
   await comesUp(false);
   await expect(taken).toBeVisible();
   // It's still choosing, and the message goes with the next keys.
-  await page.keyboard.press("Control+Alt+d");
+  await page.keyboard.press("Control+Alt+k");
   await expect(button(page, "Change")).toBeVisible();
   await expect(taken).toBeHidden();
-  expect(await page.evaluate(() => fake.shortcuts)).toEqual(["Ctrl+Alt+D"]);
+  expect(await shortcuts(page)).toEqual(["Ctrl+Alt+K"]);
 });
 
 test("leaving the window while choosing keeps the old shortcut", async ({
   page,
 }) => {
   await settings(page);
+  const before = await shortcuts(page);
+  expect(before).toHaveLength(1);
   await button(page, "Change").click();
   await page.evaluate(() => window.dispatchEvent(new Event("blur")));
   await expect(button(page, "Change")).toBeVisible();
-  await expect
-    .poll(() => page.evaluate(() => fake.shortcuts))
-    .toEqual(["Ctrl+Alt+F8"]);
+  await expect.poll(() => shortcuts(page)).toEqual(before);
 });
 
 test("Tap starts with one press and stops with the next", async ({ page }) => {

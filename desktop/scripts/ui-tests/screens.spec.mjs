@@ -40,7 +40,7 @@ const screens = {
     query: "?typing=blocked&setting=override",
   },
   "the shortcut is taken": {
-    act: (page) => page.evaluate(() => fake.taken.push("Ctrl+Alt+F8")),
+    act: (page) => page.evaluate(() => fake.taken.push(...fake.shortcuts)),
     async then(page) {
       await settings(page);
       await page.getByRole("button", { name: "Change" }).click();

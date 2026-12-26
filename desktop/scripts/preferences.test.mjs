@@ -51,6 +51,16 @@ test("settings from version 0.2 keep their meaning", () => {
   assert.equal(read({ ...earlier, cleanup: false }).tidy, false);
 });
 
+test("only new users get the new shortcut", () => {
+  const shortcut = (raw, usedEarlier) =>
+    readPreferences(raw, usedEarlier).preferences.shortcut;
+  assert.equal(shortcut(null, false), defaultPreferences.shortcut);
+  // Version 0.2 stored nothing until a setting was changed.
+  assert.equal(shortcut(null, true), "Ctrl+Alt+F8");
+  assert.equal(readPreferences(null, true).returning, true);
+  assert.equal(shortcut('{"shortcut":"Ctrl+Alt+K"}', true), "Ctrl+Alt+K");
+});
+
 test("values that make no sense are replaced one by one", () => {
   const strange = read({
     shortcut: "Shift+A",

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import * as platform from "#platform";
 import { homeView } from "../src/homeView.ts";
+import { defaultPreferences } from "../src/preferences.ts";
 import { open, settle, speech } from "./fakes.mjs";
 
 const names = (app) => app.steps.map((step) => step.name);
@@ -82,6 +83,13 @@ test("someone who already used YapYap doesn't see the first-run steps", async ()
 
   const without = await open({ preferences: { cleanup: true }, key: "missing" });
   assert.equal(without.app.firstRun, true, "without a key there is something left to do");
+});
+
+test("an update doesn't change the keys of someone who never opened Settings", async () => {
+  const w = await open({ preferences: null, earlier: true });
+  assert.equal(w.app.firstRun, false);
+  assert.deepEqual([...w.native.shortcuts.keys()], ["Ctrl+Alt+F8"]);
+  assert.equal(w.stored.shortcut, "Ctrl+Alt+F8");
 });
 
 test("changes made elsewhere are noticed when the window comes back", async () => {
@@ -218,20 +226,20 @@ test("a connection is kept ready only while it's of use", async () => {
 
 test("a shortcut another app has is reported, and the old one keeps working", async () => {
   const w = await open();
-  w.native.shortcuts.set("Ctrl+Alt+D", () => {});
-  assert.equal(await w.app.changeShortcut("Ctrl+Alt+D"), false);
+  w.native.shortcuts.set("Ctrl+Alt+J", () => {});
+  assert.equal(await w.app.changeShortcut("Ctrl+Alt+J"), false);
   assert.equal(w.app.shortcut, "ready");
-  assert.equal(w.app.preferences.shortcut, "Ctrl+Alt+F8");
+  assert.equal(w.app.preferences.shortcut, defaultPreferences.shortcut);
   assert.equal(await w.app.changeShortcut("Ctrl+Alt+K"), true);
   assert.equal(w.stored.shortcut, "Ctrl+Alt+K");
-  assert.deepEqual([...w.native.shortcuts.keys()].sort(), ["Ctrl+Alt+D", "Ctrl+Alt+K"]);
+  assert.deepEqual([...w.native.shortcuts.keys()].sort(), ["Ctrl+Alt+J", "Ctrl+Alt+K"]);
   await w.press("Ctrl+Alt+K");
   await w.speak();
   await w.release("Ctrl+Alt+K");
   assert.deepEqual(w.native.pasted, ["Let's meet at ten."]);
 
   const taken = await open({
-    prepare: (native) => native.shortcuts.set("Ctrl+Alt+F8", () => {}),
+    prepare: (native) => native.shortcuts.set(defaultPreferences.shortcut, () => {}),
   });
   assert.equal(taken.app.shortcut, "taken");
   assert.equal(homeView(taken.app).say, "Another app uses your shortcut.");
@@ -243,7 +251,7 @@ test("while choosing a shortcut the old one is off, and comes back afterwards", 
   assert.equal(w.native.shortcuts.size, 0);
   assert.equal(w.app.shortcut, "paused");
   await w.app.keepShortcut();
-  assert.deepEqual([...w.native.shortcuts.keys()], ["Ctrl+Alt+F8"]);
+  assert.deepEqual([...w.native.shortcuts.keys()], [defaultPreferences.shortcut]);
   assert.equal(w.app.shortcut, "ready");
 });
 
