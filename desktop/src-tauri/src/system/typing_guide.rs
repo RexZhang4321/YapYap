@@ -36,7 +36,12 @@ const SETTINGS_WIDTH: f64 = 600.0;
 /// The part of that window beside the list.
 const SIDEBAR: f64 = 232.0;
 
-const WIDTH: f64 = 336.0;
+/// The dev build's longer name needs more room.
+const WIDTH: f64 = if cfg!(feature = "dev-build") {
+    368.0
+} else {
+    336.0
+};
 const HEIGHT: f64 = 84.0;
 const ICON: Rect = Rect {
     x: 16.0,
@@ -91,7 +96,7 @@ enum Say {
 
 const STEPS: [&str; 4] = [
     "Click +, then Choose App…",
-    "Drag YapYap into that window",
+    concat!("Drag ", app_name!(), " into that window"),
     "Choose Override System Protections",
     "Click OK on each warning, then Allow",
 ];
@@ -99,9 +104,9 @@ const STEPS: [&str; 4] = [
 impl Say {
     fn title(self) -> &'static str {
         match self {
-            Say::Drag | Say::DragAgain => "Drag YapYap into the list",
-            Say::Steps => "Add YapYap to the list",
-            Say::Allowed => "YapYap can type now",
+            Say::Drag | Say::DragAgain => concat!("Drag ", app_name!(), " into the list"),
+            Say::Steps => concat!("Add ", app_name!(), " to the list"),
+            Say::Allowed => concat!(app_name!(), " can type now"),
         }
     }
     fn hint(self) -> &'static str {

@@ -3,7 +3,10 @@ use serde::Serialize;
 use zeroize::Zeroizing;
 
 // Keep the original credential target so existing saved keys survive the rename.
+#[cfg(not(feature = "dev-build"))]
 const TARGET: &str = "com.jingxuan-zhang.yapyap/openai-api-key";
+#[cfg(feature = "dev-build")]
+const TARGET: &str = "com.jingxuan-zhang.yapyap.dev/openai-api-key";
 const MAX_KEY_BYTES: usize = 2560;
 
 // Validate only the token's transport/storage constraints, not a changing prefix.

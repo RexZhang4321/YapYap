@@ -118,10 +118,12 @@ To build a local unsigned installer, run `npm.cmd run release:windows`. The outp
 cd desktop
 npm ci
 npm run dev:macos          # development app
-npm run install:macos      # build, sign, replace /Applications/YapYap.app and launch it
+npm run install:macos      # build YapYap Dev, install it in /Applications and launch it
 ```
 
-`install:macos` keeps a single signed copy of the app. That way the Accessibility, Microphone and Keychain grants survive rebuilds.
+### YapYap Dev
+
+To try a build like an installed app, make **YapYap Dev**: `npm run install:macos` on a Mac, `npm run build:dev` on Windows (then run the installer from the folder above). It has its own name, an orange icon, its own key and settings, and the shortcut `Ctrl+Alt+F9` (`Control+Option+F9` on a Mac), so it can sit next to YapYap. It never updates itself.
 
 ### Tests
 

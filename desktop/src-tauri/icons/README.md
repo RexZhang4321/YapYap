@@ -15,6 +15,8 @@ The icon uses a brighter teal gradient. The app's own colours are in
 `src/styles.css`, for light and dark. The bars that move with your voice are the
 icon's five capsules.
 
+`dev/` holds the same artwork in orange, for [YapYap Dev](../../README.md#yapyap-dev).
+
 `disk-image.png` is the arrow between YapYap and Applications in the Mac
 download. The Finder draws the rest of that window, always on white. It is
 `disk-image.svg` at twice its size, marked as 144 dpi, so it is sharp on Retina

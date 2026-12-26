@@ -15,6 +15,10 @@ edition = "2021"
 name = "yapyap_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+# "YapYap Dev", which can sit next to the released app: see tauri.dev.conf.json.
+dev-build = []
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
