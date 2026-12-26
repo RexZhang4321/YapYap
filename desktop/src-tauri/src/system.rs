@@ -23,7 +23,7 @@ pub enum Access {
 #[serde(rename_all = "lowercase")]
 pub enum Permission {
     Microphone,
-    /// Pasting into other apps. macOS calls it Accessibility.
+    /// Pasting into other apps.
     Typing,
 }
 
@@ -31,7 +31,8 @@ pub enum Permission {
 #[serde(rename_all = "lowercase")]
 #[allow(dead_code)]
 pub enum TypingSetting {
-    /// "Accessibility": YapYap is in the list and has a switch.
+    /// A list with a switch for each app: "Accessibility", or on macOS 27
+    /// "Device Control and Data Access".
     Accessibility,
     /// "System & App Protection Override", macOS 27.3 and later: the user adds
     /// YapYap with the + button and chooses the apps.
@@ -94,8 +95,8 @@ pub fn system_status(app: AppHandle) -> SystemStatus {
 /// or the right page of its settings. Blocks while a question is open, and
 /// returns what applies by then.
 #[tauri::command(async)]
-pub fn request_access(kind: Permission) -> Access {
-    native::request_access(kind)
+pub fn request_access(app: AppHandle, kind: Permission) -> Access {
+    native::request_access(&app, kind)
 }
 
 #[tauri::command(async)]

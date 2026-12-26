@@ -3,51 +3,13 @@
 //! WebView moves into a panel of our own, and Tauri's window stays hidden.
 //! Everything here runs on the main thread, in AppKit's points and coordinates
 //! (the origin is the bottom left of the primary screen).
-use core_foundation::{
-    array::{CFArray, CFArrayRef},
-    base::{CFType, TCFType},
-    dictionary::CFDictionary,
-    number::CFNumber,
-    string::CFString,
-};
-use objc2::{
-    class,
-    encode::{Encode, Encoding},
-    msg_send,
-    runtime::AnyObject,
-};
+use crate::platform::screen_macos::{screen_at, windows_of, Rect};
+use objc2::{class, msg_send, runtime::AnyObject};
 use std::{
     ptr,
     sync::atomic::{AtomicPtr, Ordering},
 };
 use tauri::WebviewWindow;
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Rect {
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-}
-// Same layout as CGRect, which nests its origin and size.
-unsafe impl Encode for Rect {
-    const ENCODING: Encoding = Encoding::Struct(
-        "CGRect",
-        &[
-            Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]),
-            Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING]),
-        ],
-    );
-}
-impl Rect {
-    fn contains(&self, x: f64, y: f64) -> bool {
-        x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
-    }
-    fn top(&self) -> f64 {
-        self.y + self.height
-    }
-}
 
 const BORDERLESS_NONACTIVATING: usize = 1 << 7;
 const BUFFERED: usize = 2;
@@ -120,22 +82,8 @@ fn panel() -> tauri::Result<*mut AnyObject> {
     }
 }
 
-/// The frontmost app's top window, in CoreGraphics' coordinates (the origin is
-/// the top left of the primary screen). Reads geometry only, never titles.
+/// The frontmost app's top window.
 fn front_window() -> Option<Rect> {
-    #[link(name = "CoreGraphics", kind = "framework")]
-    extern "C" {
-        fn CGWindowListCopyWindowInfo(options: u32, relative_to: u32) -> CFArrayRef;
-    }
-    fn value(dictionary: &CFDictionary, key: &str) -> Option<CFType> {
-        let key = CFString::new(key);
-        dictionary
-            .find(key.as_CFTypeRef())
-            .map(|value| unsafe { CFType::wrap_under_get_rule(*value) })
-    }
-    fn number(dictionary: &CFDictionary, key: &str) -> Option<f64> {
-        value(dictionary, key)?.downcast::<CFNumber>()?.to_f64()
-    }
     let pid: i32 = unsafe {
         let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
         let application: *mut AnyObject = msg_send![workspace, frontmostApplication];
@@ -144,29 +92,7 @@ fn front_window() -> Option<Rect> {
         }
         msg_send![application, processIdentifier]
     };
-    let list = unsafe { CGWindowListCopyWindowInfo(1 | 16, 0) }; // On-screen, exclude desktop.
-    if list.is_null() {
-        return None;
-    }
-    let windows = unsafe { CFArray::<CFType>::wrap_under_create_rule(list) };
-    for item in windows.iter() {
-        let Some(window) = item.downcast::<CFDictionary>() else {
-            continue;
-        };
-        if number(&window, "kCGWindowOwnerPID") != Some(pid as f64)
-            || number(&window, "kCGWindowLayer") != Some(0.0)
-        {
-            continue;
-        }
-        let bounds = value(&window, "kCGWindowBounds")?.downcast::<CFDictionary>()?;
-        return Some(Rect {
-            x: number(&bounds, "X")?,
-            y: number(&bounds, "Y")?,
-            width: number(&bounds, "Width")?,
-            height: number(&bounds, "Height")?,
-        });
-    }
-    None
+    windows_of(pid).first().copied()
 }
 
 /// Where the pill's window may stand: the area beside the Dock and menu bar,
@@ -197,30 +123,8 @@ fn frame_in(area: Rect, size: (f64, f64)) -> Rect {
 pub(super) fn place(_: &WebviewWindow, size: (f64, f64)) -> tauri::Result<()> {
     let panel = panel()?;
     unsafe {
-        let screens: *mut AnyObject = msg_send![class!(NSScreen), screens];
-        let count: usize = msg_send![screens, count];
-        if count == 0 {
-            return Ok(());
-        }
-        let primary: *mut AnyObject = msg_send![screens, objectAtIndex: 0usize];
-        let primary: Rect = msg_send![primary, frame];
-        let front = front_window().map(|front| Rect {
-            y: primary.height - front.top(),
-            ..front
-        });
-        // Without a front window, the screen that has the keyboard focus.
-        let mut screen: *mut AnyObject = msg_send![class!(NSScreen), mainScreen];
-        if let Some(front) = front {
-            let (x, y) = (front.x + front.width / 2.0, front.y + front.height / 2.0);
-            for index in 0..count {
-                let candidate: *mut AnyObject = msg_send![screens, objectAtIndex: index];
-                let frame: Rect = msg_send![candidate, frame];
-                if frame.contains(x, y) {
-                    screen = candidate;
-                    break;
-                }
-            }
-        }
+        let front = front_window();
+        let screen = screen_at(front.map(|front| front.center()));
         if screen.is_null() {
             return Ok(());
         }
@@ -295,7 +199,6 @@ mod tests {
         let beside_dock = rect(-1850.0, -400.0, 1850.0, 1055.0);
         let area = standing_area(screen, beside_dock, None);
         assert_eq!(frame_in(area, SIZE), rect(-1205.0, -400.0, 560.0, 170.0));
-        assert!(screen.contains(-1920.0, -400.0) && !screen.contains(0.0, 0.0));
         let tiny = rect(0.0, 0.0, 500.0, 120.0);
         assert_eq!(frame_in(tiny, SIZE), tiny);
     }

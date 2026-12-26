@@ -81,7 +81,7 @@ The [user guide](docs/USER_GUIDE.md) covers everything else, including what happ
 ### macOS
 
 1. [Download the app](https://github.com/RexZhang4321/YapYap/releases/latest/download/YapYap-macOS-universal.dmg), open it and drag **YapYap** to **Applications**. It runs on Apple Silicon and Intel Macs, and it's signed and notarized by Apple.
-2. YapYap leads you through the rest: add your [OpenAI API key](https://platform.openai.com/api-keys), allow the microphone, let YapYap type in other apps, and try it. The last permission is under **System Settings → Privacy & Security**: turn on YapYap in **Accessibility**, or from macOS 27.3 add it with **+** and choose **Override System Protections**. The shortcut is `Control+Option+F8` (with `Fn` if your F keys control brightness and sound), and you can change it.
+2. YapYap leads you through the rest: add your [OpenAI API key](https://platform.openai.com/api-keys), allow the microphone, let YapYap type in other apps, and try it. For typing, System Settings opens with a small card next to it: drag YapYap from the card into the list and approve. From macOS 27.3 the card shows the steps instead: add YapYap with **+**, then choose **Override System Protections**. The shortcut is `Control+Option+F8` (with `Fn` if your F keys control brightness and sound), and you can change it.
 3. Closing the window keeps YapYap running in the menu bar. Choose **Quit YapYap** from the menu bar icon to exit.
 
 ### Updates
@@ -142,7 +142,7 @@ YapYap/
 │   │   ├── platform/        # build-time platform modules (windows / macos / unsupported)
 │   │   └── ui/              # React components of the main window and Settings
 │   ├── src-tauri/           # Rust: capture, credentials, shortcuts, overlay, insertion, transport
-│   └── scripts/             # tests, smoke harnesses, install and release scripts
+│   └── scripts/             # tests, install and release scripts
 └── docs/
     ├── USER_GUIDE.md        # setting up, dictating and recovering your words
     ├── KEY_SECURITY.md      # API-key handling and leak audit

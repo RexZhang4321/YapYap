@@ -15,7 +15,13 @@ The icon uses a brighter teal gradient. The app's own colours are in
 `src/styles.css`, for light and dark. The bars that move with your voice are the
 icon's five capsules.
 
-From `desktop`, regenerate into a disposable output directory with:
+`disk-image.png` is the arrow between YapYap and Applications in the Mac
+download. The Finder draws the rest of that window, always on white. It is
+`disk-image.svg` at twice its size, marked as 144 dpi, so it is sharp on Retina
+screens. Its position belongs to Tauri's default window of 660 × 400 points with
+the icons at 180 and 480.
+
+From `desktop`, regenerate the app icon into a disposable output directory with:
 
 ```powershell
 npm.cmd run tauri -- icon src-tauri/icons/source.png --output src-tauri/target/generated-icons
