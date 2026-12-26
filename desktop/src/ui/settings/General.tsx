@@ -101,7 +101,8 @@ function MicrophoneOption() {
         silent: "It hears nothing. Is it muted?",
         failed: "problem" in test ? test.problem : "",
       }[test.state];
-    if (system && system.microphone !== "ready")
+    if (system?.microphone === "ask") return "Not allowed yet.";
+    if (system?.microphone === "blocked")
       return `Turned off in ${platform.systemSettings}.`;
     if (gone) return "Not connected. YapYap uses the default for now.";
     return "Off until you talk.";
