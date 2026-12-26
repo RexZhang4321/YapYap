@@ -302,7 +302,7 @@ native conflict helpers were removed. Insertion and the full pipeline remain ope
 - To stand beside System Settings, YapYap reads who owns which window and where it is, never window titles.
 - macOS can't limit a drag to one app, so dropping the icon on the desktop copies YapYap there. The card itself catches an icon that is let go too early.
 - **Alternative:** A page in YapYap's own window. It would lie under System Settings, and a WebView can't hand a file to another app.
-- **Revisit when:** macOS 27.3 can be tried, or most users have it.
+- **Revisit when:** most users have macOS 27.3.
 
 ### December 25, 2026 — Windows are created last
 
