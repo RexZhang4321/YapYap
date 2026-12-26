@@ -13,13 +13,20 @@ Hold your shortcut, talk, let go. Your words appear where your cursor is.
 
 <sub>Windows 11 x64 · macOS on Apple Silicon and Intel · [All releases](https://github.com/RexZhang4321/YapYap/releases)</sub>
 
-![Version](https://img.shields.io/badge/version-0.3.0-blue)
+[![Release](https://img.shields.io/github/v/release/RexZhang4321/YapYap?label=release&color=blue)](https://github.com/RexZhang4321/YapYap/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/RexZhang4321/YapYap/ci.yml?branch=main&label=CI&logo=githubactions&logoColor=white)](https://github.com/RexZhang4321/YapYap/actions/workflows/ci.yml?query=branch%3Amain)
+[![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
 ![Windows](https://img.shields.io/badge/Windows-signed%20installer-0078D4?logo=windows&logoColor=white)
 ![macOS](https://img.shields.io/badge/macOS-notarized%20app-000000?logo=apple&logoColor=white)
 ![Tauri](https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri&logoColor=white)
 ![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)
 ![Rust](https://img.shields.io/badge/Rust-native-000000?logo=rust&logoColor=white)
-![License](https://img.shields.io/badge/license-MIT-green)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/yapyap-dark.png" />
+  <img src="docs/images/yapyap-light.png" alt="YapYap while someone talks. The window shows the shortcut being held, the voice, and what was said before. A small overlay below shows the words as they are spoken." width="1000" />
+</picture>
 
 </div>
 
@@ -30,6 +37,7 @@ Hold your shortcut, talk, let go. Your words appear where your cursor is.
 - **Bring your own key.** Audio goes straight to OpenAI. There is no dictation backend in between, and no analytics.
 - **Fast.** Live words show up in a small overlay while you talk, and the final text is usually there a moment after you let go. If the live words look incomplete, YapYap transcribes the full recording. You can also have it do that always, or never.
 - **Tidied up, not rewritten.** An optional light pass drops filler words and fixes punctuation. Numbers, identifiers, URLs and filenames are left as you said them.
+- **Learns your words.** Add names and terms YapYap should get right, or just fix a word it misheard. After the same fix twice, it corrects that word by itself.
 - **Your words aren't lost.** If OpenAI can't be reached or a paste isn't possible, YapYap keeps the recording and the words in memory until you've used them. The shortcut keeps working meanwhile.
 - **Pastes where you started, or not at all.** If you clicked somewhere else, YapYap doesn't guess: click a text box, tap the shortcut, and the words go there. What you had copied is put back afterward, and a newer copy is never overwritten.
 - **Keeps itself up to date.** YapYap checks for a new version when it opens and updates itself silently, never in the middle of a dictation. Every update is signature-checked before it installs.
@@ -100,7 +108,7 @@ All of these are under **Settings › Dictation**. See [OpenAI pricing](https://
 
 ## Develop
 
-You need Node.js, Rust and the Tauri 2 prerequisites for your platform. All app source is in [`desktop/`](desktop/).
+You need Node.js 22.12 to 25 (the tests don't run on 26 yet), Rust and the Tauri 2 prerequisites for your platform. All app source is in [`desktop/`](desktop/).
 
 ### Windows
 
