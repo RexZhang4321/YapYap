@@ -20,6 +20,8 @@ use std::{
 };
 use tauri::AppHandle;
 
+mod typing_guide;
+
 const MICROPHONE_SETTINGS: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone";
 const TYPING_SETTINGS: &str =
@@ -60,24 +62,48 @@ pub(super) fn typing_setting() -> Option<TypingSetting> {
     })
 }
 
-pub(super) fn request_access(kind: Permission) -> Access {
+pub(super) fn request_access(app: &AppHandle, kind: Permission) -> Access {
     match (kind, access(kind)) {
         (Permission::Microphone, Access::Ready) => {}
-        (Permission::Typing, _) if app_control::allowed_everywhere() => {}
         (Permission::Microphone, Access::Ask) => {
             audio_capture::request_microphone();
         }
         (Permission::Microphone, _) => {
             open(MICROPHONE_SETTINGS);
         }
+        // It may type, but not in the app they just talked to.
+        (Permission::Typing, Access::Ready) => {
+            open(TYPING_SETTINGS);
+        }
         (Permission::Typing, _) => {
             // Never the question and the settings on top of each other.
-            if app_control::chosen_per_app() || !system_asks_about_typing() {
-                open(TYPING_SETTINGS);
+            if app_control::chosen_per_app() {
+                // Shows nothing. It makes YapYap one of the suggested apps.
+                ask_about_typing();
+            } else if voice_over() && system_asks_about_typing() {
+                return access(kind);
             }
+            open(TYPING_SETTINGS);
+            typing_guide::show(app);
         }
     }
     access(kind)
+}
+
+fn ask_about_typing() {
+    unsafe {
+        let prompt = CFString::wrap_under_get_rule(kAXTrustedCheckOptionPrompt);
+        let options = CFDictionary::from_CFType_pairs(&[(prompt, CFBoolean::true_value())]);
+        AXIsProcessTrustedWithOptions(options.as_concrete_TypeRef());
+    }
+}
+
+/// Dragging is no help to someone who can't see where to.
+fn voice_over() -> bool {
+    autoreleasepool(|_| unsafe {
+        let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+        msg_send![workspace, isVoiceOverEnabled]
+    })
 }
 
 /// The system's own question puts YapYap in the list, so the user only has to
@@ -85,11 +111,7 @@ pub(super) fn request_access(kind: Permission) -> Access {
 /// and never says so. Returns whether the question is on screen.
 fn system_asks_about_typing() -> bool {
     const PATIENCE: Duration = Duration::from_millis(1200);
-    unsafe {
-        let prompt = CFString::wrap_under_get_rule(kAXTrustedCheckOptionPrompt);
-        let options = CFDictionary::from_CFType_pairs(&[(prompt, CFBoolean::true_value())]);
-        AXIsProcessTrustedWithOptions(options.as_concrete_TypeRef());
-    }
+    ask_about_typing();
     let deadline = Instant::now() + PATIENCE;
     loop {
         if on_screen("universalAccessAuthWarn") {

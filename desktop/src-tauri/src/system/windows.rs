@@ -90,7 +90,7 @@ pub(super) fn typing_setting() -> Option<TypingSetting> {
     None
 }
 
-pub(super) fn request_access(kind: Permission) -> Access {
+pub(super) fn request_access(_: &AppHandle, kind: Permission) -> Access {
     let access = access(kind);
     if access == Access::Blocked {
         open(MICROPHONE_SETTINGS);
