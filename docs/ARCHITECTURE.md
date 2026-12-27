@@ -1,0 +1,100 @@
+# YapYap — Architecture & Current Defaults
+
+Living one-page map of how YapYap works right now. **Update this file in the same PR whenever behavior, defaults, models, IPC commands, or module responsibilities change.** Historical rationale lives in [`docs/dev/DECISIONS.md`](dev/DECISIONS.md).
+
+---
+
+## 1. High-Level Topology
+
+YapYap is a local-first, bring-your-own-key **Tauri 2** dictation app for **Windows 11** and **macOS** (Apple Silicon & Intel). Audio and transcripts travel directly between native Rust and OpenAI; there is no YapYap backend.
+
+```text
+Main Webview (index.html — stays alive while hidden in tray)
+  React 19 UI (desktop/src/ui/*)
+      │ subscribes via useApp
+      ▼
+  Plain-TS State & Session Orchestration
+  App (src/app.ts) ──► Dictations (src/dictations.ts) ──► Dictation (src/dictation.ts)
+                                                            ├─ Recorder (src/recorder.ts)
+                                                            └─ LiveTranscription (src/liveTranscription.ts)
+      │ Tauri IPC (src/native.ts — 41 commands; names/events checked by native-contract.test.mjs)
+      ▼
+Rust Native Core (desktop/src-tauri/src/)
+  lib.rs · audio_capture · pcm_buffer · streaming · transcription · cleanup
+  credentials · openai · platform/insertion_* · correction_watch · overlay · system · updater
+      │                                              │
+      ▼                                              ▼
+OS Hardware / Security / Accessibility        Overlay Webview (overlay.html)
+  Win11: WASAPI (cpal), Cred Manager,           Plain-DOM TS (overlay.ts, pill.ts)
+         Win32 hotkey thread, UI Automation     Click-through, non-activating window;
+  macOS: AVAudioEngine, Keychain, NSPanel,      calls overlay_snapshot on startup, then
+         Carbon hotkeys, Accessibility/CGEvent  renders snapshots & voice levels from Rust events
+```
+
+**Core architectural split:**
+- **TypeScript (`desktop/src/`)** owns session orchestration: dictation lifecycle, overlapping post-capture processing sessions, serialized microphone handover (`Recorder`), ordered paste queueing, live-vs-WAV resolution, regex pre-checks for cleanup, in-memory WAV `Blob` retention for retry/download, and UI/notice state.
+- **Rust (`desktop/src-tauri/src/`)** owns stored secrets, microphone hardware capture, native PCM buffering/WAV encoding, all OpenAI HTTPS/WebSocket networking, global hotkeys, OS accessibility inspection, clipboard save/paste/restore, and auto-updates.
+
+---
+
+## 2. Lifecycle of One Dictation
+
+1. **Press, Concurrency & Target Capture:** Global hotkey press triggers `Dictations.press()`, creating a `Dictation` session and asking Rust to snapshot the focused text destination. Post-release processing or kept sessions never block a new press, while `Recorder` serializes physical microphone takes so a new capture starts as soon as the prior take releases the device. In `"hold"` mode only, presses shorter than **350 ms** count as a tap (pastes an actionable on-screen notice or explains holding). `Esc` stays registered during capture and for up to **3 s** afterward while processing remains cancellable.
+2. **Native Capture & In-Memory Audio Transfer:** Rust opens the microphone on press (`audio_capture.rs`), records mono Float32 samples into `pcm_buffer.rs` (capped at the 25 MB WAV limit), and emits level/lifecycle events. `Recorder` pulls 24 kHz PCM16 slices (`take_native_live_audio`) and, on stop, the encoded WAV (`native_capture_wav`) across binary IPC into an in-memory main-webview `Blob` (retained only while needed for upload, retry, or user WAV export), then calls `clear_native_capture` to wipe and free Rust's buffer. Neither side writes audio to disk.
+3. **Live Streaming (`showWords || check !== "always"`):** Whenever live words are shown or `check` may rely on the live transcript, `LiveTranscription` pushes the 24 kHz PCM16 slices through Rust's WebSocket (`streaming.rs`) to OpenAI Realtime (`intent=transcription`, `turn_detection: null`, `delay: "low"`). Provisional deltas appear in the overlay when `showWords` is on.
+4. **Release & Transcript Resolution (`Dictation.understand`):**
+   - If `check === "always"`, any active live preview stream is cancelled on release; silent/empty recordings return `{ kind: "nothing" }` without uploading, and audible recordings upload their WAV to `gpt-transcribe`.
+   - Otherwise, `live.finish` waits for the committed live turn with an inactivity timeout that resets on incoming events (**2.5 s** under `needed`, **8 s** under `never`). If completed non-empty words arrive, they move straight to polish/paste without waiting for WAV extraction.
+   - On live failure/timeout or empty live text: silent recordings return `{ kind: "nothing" }` without uploading; under `needed`, API-key errors (`isKeyProblem`) surface trouble immediately rather than retrying via WAV, while other live failures fall back to `gpt-transcribe`; under `never`, errors retain the recording in memory (an explicit user retry via `again(recording)`, or saving/unlocking a valid API key, retries retained recordings via `gpt-transcribe`).
+5. **Conditional Cleanup (`tidy: true`):** `autoDecision.ts` checks the transcript with local regexes for fillers, stutters, punctuation, or capitalization issues. Only when triggered does Rust call `gpt-6-luna` (`cleanup.rs`), validating output against the original transcript before accepting it.
+6. **Ordered, Best-Effort Guarded Paste (`platform/insertion_*.rs`):** Paste waits up to **4 s** for earlier dictations (preserving spoken order) and until any held shortcut keys are released. Rust re-verifies target focus and reads **1 character** before the caret (skipping password fields; **150 ms** UI Automation timeout on Windows, **0.3 s** AX messaging timeout on macOS) to prepend a space when needed. Clipboard backup and restoration are **best-effort**: inability to back up every clipboard format never blocks a paste—a successful paste reports `insertion_pasted_clipboard_lost` when initial clipboard backup signals loss, while asynchronous post-paste restoration is best-effort and never overwrites anything the user copied meanwhile. Dictated clipboard payloads carry exclusion/transient/host-only markers to stay out of clipboard history and Universal Clipboard, and Windows waits (up to a **225 ms** escape deadline) until **both** **45 ms** have elapsed since clipboard write **and** no process has opened the clipboard for **8 ms** before sending paste keys.
+7. **Implicit Correction Learning (`correction_watch.rs`, `personalization.rs`):** When learning is enabled and the frontmost app is not in the private-app exclusion list, Rust watches the target field for up to 60 s (until focus moves). Only short, non-common, sound-alike word substitutions (`sounds_alike`) count: the corrected word is saved immediately as a vocabulary hint, while an automatic `"heard -> meant"` replacement rule activates only after **2 matching observations** (`RULE_MIN_COUNT = 2`).
+
+---
+
+## 3. Compiled Models, Defaults & App Identities (v0.3.0)
+
+### OpenAI Models (`desktop/src-tauri/src/models.rs`)
+
+| Stage | Constant | Model ID | Transport & Key Options |
+| :--- | :--- | :--- | :--- |
+| Live words while speaking | `LIVE_STT` | `gpt-live-transcribe` | `wss://api.openai.com/v1/realtime?intent=transcription`, 24 kHz PCM16, `delay: "low"` |
+| Full-recording transcription | `FINAL_STT` | `gpt-transcribe` | Multipart HTTPS `/v1/audio/transcriptions` from in-memory WAV |
+| Transcript tidy-up | `CLEANUP` | `gpt-6-luna` | HTTPS `/v1/responses`, `service_tier: "fast"`, `reasoning.effort: "none"` |
+
+### Default Preferences (`desktop/src/preferences.ts`)
+
+| Setting | Default (New Users) | Notes |
+| :--- | :--- | :--- |
+| `shortcut` (Windows) | `Ctrl+Alt+D` | Win32 hotkey thread (`windows_shortcuts.rs`) suppresses partial-modifier repeats on release. Valid saved shortcuts are preserved on upgrade; detected v0.2 installs (`latency-ledger`) without a valid saved shortcut keep `Ctrl+Alt+F8` |
+| `shortcut` (macOS) | `Option+D` | Carbon `RegisterEventHotKey` (`macos_shortcuts.rs`). Valid saved shortcuts are preserved on upgrade; detected v0.2 installs without a valid saved shortcut keep `Ctrl+Alt+F8` |
+| `talk` | `"hold"` | `"hold"` (push-to-talk) or `"tap"` (toggle) |
+| `showWords` | `true` | Displays live preview words in the overlay |
+| `tidy` | `true` | Regex-gated cleanup via `gpt-6-luna` |
+| `check` | `"needed"` | `"never"` \| `"needed"` \| `"always"` |
+| `microphone` | `""` | Empty tracks system default device |
+| `welcomed` | `false` | Set `true` once first-run steps complete |
+
+### Production `YapYap` vs. `YapYap Dev`
+
+| Property | Released `YapYap` | `YapYap Dev` (`dev-build` Cargo feature / `build:dev` / `install:macos`) |
+| :--- | :--- | :--- |
+| Display name & icon | **YapYap** (standard icon) | **YapYap Dev** (orange icon; `"Dev"` menu bar label on macOS) |
+| Default shortcut | `Ctrl+Alt+D` (Win) / `Option+D` (Mac) | `Ctrl+Alt+F` (Win) / `Option+F` (Mac) |
+| Storage & permissions | Production credential target, preferences, TCC identity | Separate credential target, preferences, vocabulary, single-instance lock, and TCC entry |
+| Auto-updater | Enabled (signed releases) | Disabled |
+
+---
+
+## 4. Key Module Boundaries
+
+| Path | Responsibility & Invariants |
+| :--- | :--- |
+| `desktop/src/app.ts`, `homeView.ts`, `overlayView.ts` | Onboarding, settings, and single-headline home/overlay state projection (plain TypeScript; no network requests or stored keys) |
+| `desktop/src/dictations.ts`, `dictation.ts`, `recorder.ts`, `liveTranscription.ts`, `autoDecision.ts` | Overlapping dictation sessions, serialized mic handover, live/WAV resolution, cleanup gating, and paste ordering |
+| `desktop/src/native.ts` ↔ `desktop/src-tauri/src/lib.rs` | **Contract-first IPC boundary** (41 commands; command & selected event names verified by `scripts/native-contract.test.mjs`) |
+| `desktop/src/platform/*` (`#platform`) | Build-time Vite/Node platform module selection (`windows`, `macos`, `unsupported`) checked against `platform.d.ts` |
+| `desktop/src/ui/*` vs. `overlay.ts` + `pill.ts` | React 19 main window vs. plain-DOM overlay pill; packaged under strict CSP (`default-src 'self'`, IPC-only `connect-src`, windows created at end of Tauri `setup`) |
+| `desktop/src-tauri/src/audio_capture*`, `pcm_buffer.rs`, `recording_export.rs` | WASAPI shared-mode (`cpal`) & macOS `AVAudioEngine` capture into Rust RAM; zero disk writes except explicit user WAV download |
+| `desktop/src-tauri/src/credentials*`, `openai.rs`, `streaming.rs`, `transcription.rs`, `cleanup.rs` | Credential Manager / Keychain storage (owned secret buffers wiped after read) and native TLS OpenAI requests mapped to fixed error codes |
+| `desktop/src-tauri/src/platform/*`, `*_shortcuts.rs`, `overlay/*`, `system/typing_guide.rs` | Per-OS hotkeys, focus/caret reads, best-effort guarded clipboard paste, non-activating overlay window, and macOS typing-permission guide card (including macOS 27.3 `+ › Choose App…` flow) |
