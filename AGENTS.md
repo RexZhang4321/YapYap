@@ -36,13 +36,14 @@ Never overwrite, quit, or disturb the user's installed **YapYap** app or saved c
 ## Non-Negotiable Ground Rules
 
 1. **Zero sensitive logging:** Never log, display, or echo the OpenAI API key, raw audio, or dictated text—including provider error bodies (map failures to fixed error codes).
-2. **Memory-only audio:** Never persist recordings or transcripts to disk (the sole exception is an explicit user export to Downloads).
-3. **Key isolation & strict CSP:** Only native Rust reads the API key from Windows Credential Manager / macOS Keychain. Never expose the key over IPC, and never loosen the packaged Content Security Policy (webviews make zero network requests).
-4. **Source-of-truth order:** `original audio` › `canonical transcript` (`gpt-transcribe`) › `cleaned transcript` (`gpt-6-luna`) › `live preview` (`gpt-live-transcribe`). Unfinished live words are never auto-inserted.
-5. **Compile-time platform separation:** OS differences belong in `desktop/src/platform/` (`#platform`) and per-OS modules under `desktop/src-tauri/src/`, never behind ad-hoc runtime OS checks in shared logic.
+2. **Memory-only audio:** Never persist recordings or transcripts to disk. The sole exception is an explicit user-requested WAV download to Downloads (`download_recording`).
+3. **Key isolation & strict CSP:** Newly entered keys travel from the settings UI to Rust via `save_api_key`, and only native Rust reads stored keys from Windows Credential Manager / macOS Keychain—never add a command that returns a stored key to any webview, and never loosen the packaged Content Security Policy (webviews make zero network requests).
+4. **Never commit keys or certificates:** Not even expired ones. Use obviously fake placeholders such as `sk-disposable-…` in fixtures.
+5. **Source-of-truth order:** `original audio` › `canonical transcript` (`gpt-transcribe`) › `cleaned transcript` (`gpt-6-luna`) › `live preview` (`gpt-live-transcribe`). Provisional live preview deltas are never auto-inserted; only a cleanly completed live turn (`live.finish`) or canonical WAV transcription is eligible for insertion.
+6. **Compile-time platform separation:** OS differences belong in `desktop/src/platform/` (`#platform`) and per-OS modules under `desktop/src-tauri/src/`, never behind ad-hoc runtime OS checks in shared logic.
 
 ## Orchestration & Visibility Rules
 
 - **Root checkout stays clean:** When coordinating multi-agent work, keep the root checkout on `main` and run edits inside isolated Git worktrees.
-- **Contract-first IPC:** `desktop/src/native.ts` and `desktop/src-tauri/src/lib.rs` are verified against each other by `scripts/native-contract.test.mjs`. Land shared IPC contract changes before fanning out parallel frontend and native branches.
+- **Contract-first IPC:** `desktop/src/native.ts` and `desktop/src-tauri/src/lib.rs` command and event names are checked by `scripts/native-contract.test.mjs`. Land shared IPC contract changes before fanning out parallel frontend and native branches.
 - **Keep `docs/ARCHITECTURE.md` current:** Every PR that alters user-visible behavior, default settings/shortcuts, OpenAI models, IPC commands, or module responsibilities **must update [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)** (and [`CHANGELOG.md`](CHANGELOG.md) under **Unreleased** if user-facing; [`docs/dev/DECISIONS.md`](docs/dev/DECISIONS.md) for non-obvious trade-offs) in the same diff.
