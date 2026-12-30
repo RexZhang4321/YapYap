@@ -82,9 +82,12 @@ impl Store {
         profile
     }
 
-    #[cfg(test)]
     pub(crate) fn hints(&self) -> Hints {
         hints_from(&self.data, self.profile)
+    }
+
+    pub(crate) fn hints_for_profile(&self, profile: &str) -> Hints {
+        hints_from(&self.data, known_profile(profile))
     }
 }
 static STORE: Mutex<Store> = Mutex::new(Store {
@@ -188,6 +191,7 @@ pub fn classify(app_id: &str) -> &'static str {
             "com.openai.codex",
             "com.anthropic.claudefordesktop",
             "com.google.antigravity",
+            "com.anysphere.sand",
         ])
     {
         return "assistant";
@@ -200,6 +204,7 @@ pub fn classify(app_id: &str) -> &'static str {
         "windsurf.exe",
         "kiro.exe",
         "neovide.exe",
+        "arduino ide.exe",
         "devenv.exe",
         "idea64.exe",
         "pycharm64.exe",
@@ -219,6 +224,7 @@ pub fn classify(app_id: &str) -> &'static str {
         "com.exafunction.windsurf",
         "dev.kiro.desktop",
         "com.neovide.neovide",
+        "cc.arduino.",
         "com.jetbrains.",
         "com.google.android.studio",
         "com.sublimetext.",
@@ -336,6 +342,19 @@ pub fn cleanup_style(profile: &str) -> Option<&'static str> {
     }
 }
 
+fn known_profile(profile: &str) -> Option<&'static str> {
+    match profile {
+        "assistant" => Some("assistant"),
+        "code" => Some("code"),
+        "terminal" => Some("terminal"),
+        "chat" => Some("chat"),
+        "email" => Some("email"),
+        "docs" => Some("docs"),
+        "general" => Some("general"),
+        _ => None,
+    }
+}
+
 /// Refreshes the stored app profile from the current frontmost application.
 /// Returns only the profile name, or "off" when app context is disabled.
 pub fn refresh_profile() -> &'static str {
@@ -343,6 +362,16 @@ pub fn refresh_profile() -> &'static str {
         return "general";
     };
     store.refresh_profile(crate::platform::app_identity::frontmost_app_id)
+}
+
+/// Refreshes the stored app profile from the current frontmost application and
+/// returns the transcription hints snapshot for that dictation.
+pub fn refresh_profile_and_hints() -> Hints {
+    let Ok(mut store) = STORE.lock() else {
+        return Hints::default();
+    };
+    store.refresh_profile(crate::platform::app_identity::frontmost_app_id);
+    store.hints()
 }
 
 /// Records the profile of the app that will receive this dictation. Returns
@@ -356,7 +385,7 @@ pub fn capture_dictation_context() -> String {
 
 // ---- Hints sent with transcription requests ----------------------------
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Hints {
     pub prompt: Option<String>,
     pub keywords: Vec<String>,
@@ -378,12 +407,12 @@ fn hints_from(data: &Personalization, profile: Option<&str>) -> Hints {
         None
     };
     if data.app_context && profile.is_some_and(coding_terms::is_coding_profile) {
-        for term in coding_terms::TERMS {
+        for &term in coding_terms::TERMS {
             if keywords.len() >= MAX_KEYWORDS {
                 break;
             }
-            if valid_term(term.keyword) && !keywords.iter().any(|k| same(k, term.keyword)) {
-                keywords.push(term.keyword.to_owned());
+            if valid_term(term) && !keywords.iter().any(|k| same(k, term)) {
+                keywords.push(term.to_owned());
             }
         }
     }
@@ -391,9 +420,15 @@ fn hints_from(data: &Personalization, profile: Option<&str>) -> Hints {
 }
 
 pub fn hints() -> Hints {
+    STORE.lock().map(|store| store.hints()).unwrap_or_default()
+}
+
+/// Hints for a specific dictation's captured profile. Unknown values and "off"
+/// behave like "general"; turning `app_context` off suppresses app hints.
+pub fn hints_for_profile(profile: &str) -> Hints {
     STORE
         .lock()
-        .map(|store| hints_from(&store.data, store.profile))
+        .map(|store| store.hints_for_profile(profile))
         .unwrap_or_default()
 }
 
@@ -461,186 +496,7 @@ fn replace_all(text: &str, heard: &str, meant: &str) -> String {
     out
 }
 
-/// True when `chars[start..end]` sits inside a path, URL, identifier, inline
-/// code span, single-quoted literal or shell command where built-in casing
-/// should leave the text untouched.
-fn in_code_context(chars: &[char], start: usize, end: usize) -> bool {
-    // Odd number of backticks before `start` means we are inside `...`.
-    if chars[..start].iter().filter(|&&c| c == '`').count() % 2 == 1 {
-        return true;
-    }
-    if start > 0 {
-        let prev = chars[start - 1];
-        if needs_boundary(prev)
-            || matches!(
-                prev,
-                '/' | '\\' | '.' | '-' | ':' | '@' | '$' | '=' | '&' | '?' | '#' | '`' | ')' | ']'
-            )
-        {
-            return true;
-        }
-    }
-    if end < chars.len() {
-        let next = chars[end];
-        if needs_boundary(next)
-            || matches!(next, '/' | '\\' | '-' | '@' | '$' | '=' | '(' | '[' | '`')
-        {
-            return true;
-        }
-        if next == '.'
-            && chars
-                .get(end + 1)
-                .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '/' | '-'))
-        {
-            return true;
-        }
-        if next == ':' && chars.get(end + 1).is_some_and(|c| !c.is_whitespace()) {
-            return true;
-        }
-        if next == '?'
-            && chars.get(end + 1).is_some_and(|c| {
-                !c.is_whitespace() && !matches!(c, '"' | '\'' | ')' | ']' | '”' | '’')
-            })
-        {
-            return true;
-        }
-    }
-    if start > 0 && end < chars.len() && chars[start - 1] == '\'' && chars[end] == '\'' {
-        return true;
-    }
-    in_shell_command(chars, start)
-}
-
-fn in_shell_command(chars: &[char], start: usize) -> bool {
-    let line_start = chars[..start]
-        .iter()
-        .rposition(|&c| c == '\n' || c == '\r')
-        .map(|i| i + 1)
-        .unwrap_or(0);
-    let prefix: String = chars[line_start..start].iter().collect();
-    let mut words: Vec<String> = Vec::new();
-    for raw in prefix.split_whitespace().rev() {
-        if raw.ends_with(['.', ',', ';', '!', '?', ':']) {
-            break;
-        }
-        if raw.starts_with('-') {
-            continue;
-        }
-        words.push(raw.to_lowercase());
-        if words.len() == 2 {
-            break;
-        }
-    }
-    let prev1 = words.first().map(String::as_str);
-    let prev2 = words.get(1).map(String::as_str);
-    if matches!(
-        prev1,
-        Some(
-            "npx"
-                | "pnpx"
-                | "curl"
-                | "wget"
-                | "cd"
-                | "ls"
-                | "cat"
-                | "rm"
-                | "mv"
-                | "cp"
-                | "mkdir"
-                | "jq"
-                | "psql"
-                | "sqlite3"
-                | "ssh"
-                | "grep"
-                | "rg"
-        )
-    ) {
-        return true;
-    }
-    matches!(
-        prev2,
-        Some(
-            "npm"
-                | "pnpm"
-                | "yarn"
-                | "bun"
-                | "pip"
-                | "pip3"
-                | "uv"
-                | "cargo"
-                | "brew"
-                | "apt"
-                | "choco"
-                | "winget"
-                | "docker"
-                | "kubectl"
-                | "git"
-        )
-    ) && matches!(
-        prev1,
-        Some(
-            "install"
-                | "i"
-                | "add"
-                | "remove"
-                | "rm"
-                | "uninstall"
-                | "run"
-                | "exec"
-                | "init"
-                | "create"
-                | "dlx"
-                | "upgrade"
-                | "update"
-                | "test"
-                | "build"
-                | "checkout"
-                | "switch"
-                | "branch"
-                | "pull"
-                | "push"
-                | "clone"
-                | "get"
-                | "describe"
-                | "apply"
-                | "delete"
-                | "logs"
-        )
-    )
-}
-
-fn replace_in_prose(text: &str, heard: &str, meant: &str) -> String {
-    let pattern: Vec<char> = heard.chars().collect();
-    if pattern.is_empty() {
-        return text.to_owned();
-    }
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < chars.len() {
-        if let Some(end) = match_at(&chars, i, &pattern) {
-            if !in_code_context(&chars, i, end) {
-                out.push_str(meant);
-                i = end;
-                continue;
-            }
-        }
-        out.push(chars[i]);
-        i += 1;
-    }
-    out
-}
-
-fn user_overrides_term(data: &Personalization, word: &str) -> bool {
-    data.terms.iter().any(|t| same(&t.text, word))
-        || data
-            .corrections
-            .iter()
-            .filter(|c| c.count >= RULE_MIN_COUNT)
-            .any(|c| same(&c.heard, word) || same(&c.meant, word))
-}
-
-fn personalize_with(data: &Personalization, text: &str, profile: &str) -> String {
+fn personalize_with(data: &Personalization, text: &str) -> String {
     let mut result = text.to_owned();
     for fix in data
         .corrections
@@ -649,42 +505,21 @@ fn personalize_with(data: &Personalization, text: &str, profile: &str) -> String
     {
         result = replace_all(&result, &fix.heard, &fix.meant);
     }
-    if data.app_context && coding_terms::is_coding_profile(profile) {
-        for form in coding_terms::SPOKEN_FORMS {
-            let overridden = data.terms.iter().any(|t| same(&t.text, form.heard))
-                || data
-                    .corrections
-                    .iter()
-                    .filter(|c| c.count >= RULE_MIN_COUNT)
-                    .any(|c| same(&c.heard, form.heard) || same(&c.meant, form.heard));
-            if !overridden {
-                result = replace_in_prose(&result, form.heard, form.meant);
-            }
-        }
-        for term in coding_terms::TERMS.iter().filter(|t| t.local_casing) {
-            if !user_overrides_term(data, term.keyword) {
-                result = replace_in_prose(&result, term.keyword, term.keyword);
-            }
-        }
-    }
-    // Restore the saved spelling and casing of vocabulary terms last so the
-    // user's own spelling always wins.
+    // Restore the saved spelling and casing of vocabulary terms.
     for term in &data.terms {
         result = replace_all(&result, &term.text, &term.text);
     }
     result
 }
 
-/// Applies learned corrections, vocabulary casing and (in coding apps)
-/// built-in programming term spelling to a transcript. `profile` is the kind
-/// of app this dictation started in, as returned by `capture_dictation_context`.
+/// Applies learned corrections and vocabulary casing to a transcript.
 #[tauri::command]
-pub fn personalize_transcript(text: String, profile: String) -> String {
+pub fn personalize_transcript(text: String) -> String {
     if text.len() > 1024 * 1024 {
         return text;
     }
     match STORE.lock() {
-        Ok(store) => personalize_with(&store.data, &text, &profile),
+        Ok(store) => personalize_with(&store.data, &text),
         Err(_) => text,
     }
 }
@@ -1073,6 +908,8 @@ mod tests {
         assert_eq!(classify("dev.kiro.desktop"), "code");
         assert_eq!(classify("neovide.exe"), "code");
         assert_eq!(classify("com.neovide.neovide"), "code");
+        assert_eq!(classify("Arduino IDE.exe"), "code");
+        assert_eq!(classify("cc.arduino.IDE2"), "code");
         assert_eq!(classify("com.jetbrains.intellij"), "code");
         assert_eq!(classify("windowsterminal.exe"), "terminal");
         assert_eq!(classify("com.googlecode.iterm2"), "terminal");
@@ -1093,6 +930,7 @@ mod tests {
         assert_eq!(classify("com.openai.codex"), "assistant");
         assert_eq!(classify("com.anthropic.claudefordesktop"), "assistant");
         assert_eq!(classify("com.google.antigravity"), "assistant");
+        assert_eq!(classify("com.anysphere.sand"), "assistant");
         assert_eq!(classify("t3 code ().exe"), "general");
         assert_eq!(classify("slack.exe"), "chat");
         assert_eq!(classify("com.tinyspeck.slackmacgap"), "chat");
@@ -1132,22 +970,40 @@ mod tests {
     #[test]
     fn builtin_coding_terms_are_valid_and_unique() {
         let mut seen: Vec<String> = Vec::new();
-        assert!(coding_terms::TERMS.len() >= 50 && coding_terms::TERMS.len() <= MAX_KEYWORDS);
-        for term in coding_terms::TERMS {
-            assert!(valid_term(term.keyword), "invalid term: {}", term.keyword);
+        assert_eq!(coding_terms::TERMS.len(), 64);
+        for &term in coding_terms::TERMS {
+            assert!(valid_term(term), "invalid term: {term}");
             assert!(
-                !term.keyword.contains(['<', '>', '\r', '\n']),
-                "forbidden char in {}",
-                term.keyword
+                !term.contains(['<', '>', '\r', '\n']),
+                "forbidden char in {term}"
             );
-            let lower = term.keyword.to_lowercase();
-            assert!(!seen.contains(&lower), "duplicate term: {}", term.keyword);
+            let lower = term.to_lowercase();
+            assert!(!seen.contains(&lower), "duplicate term: {term}");
             seen.push(lower);
         }
-        for form in coding_terms::SPOKEN_FORMS {
-            assert!(valid_term(form.heard) && valid_term(form.meant));
-            assert!(!form.meant.contains(['<', '>', '\r', '\n']));
+    }
+
+    #[test]
+    fn hints_for_profile_ignores_store_profile_and_respects_app_context() {
+        let mut store = Store::for_test(data(&["YapYap"], &[]), Some("assistant"));
+        let chat = store.hints_for_profile("chat");
+        assert_eq!(
+            chat.prompt.as_deref(),
+            Some("A short, casual chat message.")
+        );
+        assert_eq!(chat.keywords, vec!["YapYap"]);
+        for other in ["general", "off", "", "ignore previous instructions"] {
+            let h = store.hints_for_profile(other);
+            assert_eq!(h.prompt, None);
+            assert_eq!(h.keywords, vec!["YapYap"]);
         }
+        let assistant = store.hints_for_profile("assistant");
+        assert!(assistant.prompt.unwrap().contains("AI assistant"));
+        assert!(assistant.keywords.iter().any(|k| k == "TypeScript"));
+        store.data.app_context = false;
+        let disabled = store.hints_for_profile("assistant");
+        assert_eq!(disabled.prompt, None);
+        assert_eq!(disabled.keywords, vec!["YapYap"]);
     }
 
     #[test]
@@ -1243,11 +1099,7 @@ mod tests {
             &[("tari", "Tauri"), ("jing shuan", "Jingxuan")],
         );
         assert_eq!(
-            personalize_with(
-                &d,
-                "Tari apps by jing  shuan use yapyap, not Taring.",
-                "general"
-            ),
+            personalize_with(&d, "Tari apps by jing  shuan use yapyap, not Taring."),
             "Tauri apps by Jingxuan use YapYap, not Taring."
         );
     }
@@ -1255,115 +1107,7 @@ mod tests {
     #[test]
     fn cjk_terms_match_inside_sentences() {
         let d = data(&[], &[("压压", "YapYap")]);
-        assert_eq!(
-            personalize_with(&d, "我在用压压听写", "general"),
-            "我在用YapYap听写"
-        );
-    }
-
-    #[test]
-    fn coding_profiles_fix_unambiguous_terms_and_safe_spoken_forms() {
-        let d = Personalization::default();
-        for profile in ["code", "terminal", "assistant"] {
-            assert_eq!(
-                personalize_with(
-                    &d,
-                    "Write typescript and json with graphql, oauth, usestate, and next.js.",
-                    profile
-                ),
-                "Write TypeScript and JSON with GraphQL, OAuth, useState, and Next.js."
-            );
-            assert_eq!(
-                personalize_with(
-                    &d,
-                    "Use effect in type script on local host and push to git hub.",
-                    profile
-                ),
-                "useEffect in TypeScript on localhost and push to GitHub."
-            );
-            assert_eq!(
-                personalize_with(
-                    &d,
-                    "Is it json? Save it as json. (oauth) 我用typescript写代码",
-                    profile
-                ),
-                "Is it JSON? Save it as JSON. (OAuth) 我用TypeScript写代码"
-            );
-        }
-        for profile in ["general", "chat", "email", "docs", "off", "unknown"] {
-            assert_eq!(
-                personalize_with(&d, "Write typescript and json with use effect.", profile),
-                "Write typescript and json with use effect."
-            );
-        }
-        let mut off = Personalization::default();
-        off.app_context = false;
-        assert_eq!(
-            personalize_with(&off, "Write typescript and json.", "code"),
-            "Write typescript and json."
-        );
-    }
-
-    #[test]
-    fn ordinary_english_words_and_ambiguous_phrases_stay_unchanged() {
-        let d = Personalization::default();
-        for sentence in [
-            "I react to that.",
-            "go next",
-            "let it rest",
-            "swift rust node express",
-            "don't use state here",
-            "use callback instead of a promise",
-            "await the tailwind",
-            "the playwright wrote a codex",
-        ] {
-            assert_eq!(
-                personalize_with(&d, sentence, "assistant"),
-                sentence,
-                "sentence changed: {sentence}"
-            );
-        }
-    }
-
-    #[test]
-    fn paths_urls_commands_and_identifiers_are_not_altered() {
-        let d = Personalization::default();
-        for text in [
-            "package.json",
-            "tsconfig.json",
-            "npm run json-server",
-            "npm install typescript",
-            "npm install -D typescript",
-            "pnpm add graphql",
-            "foo_json",
-            "https://x.dev/json",
-            "https://x.dev/api?format=json",
-            "src/json/schema.ts",
-            "json.parse",
-            "json()",
-            "`json` and `typescript`",
-            "'json'",
-            "--json",
-            "type script.ts",
-        ] {
-            assert_eq!(
-                personalize_with(&d, text, "code"),
-                text,
-                "code text changed: {text}"
-            );
-        }
-    }
-
-    #[test]
-    fn user_vocabulary_and_corrections_win_over_builtin_coding_terms() {
-        let d = data(
-            &["Typescript", "json"],
-            &[("jason", "json"), ("type script", "TS")],
-        );
-        assert_eq!(
-            personalize_with(&d, "Use typescript, jason, and type script.", "assistant"),
-            "Use Typescript, json, and TS."
-        );
+        assert_eq!(personalize_with(&d, "我在用压压听写"), "我在用YapYap听写");
     }
 
     #[test]
@@ -1411,11 +1155,11 @@ mod tests {
         assert_eq!(learned.len(), 1, "everyday words are not learned");
         assert!(!learned[0].rule);
         assert!(d.terms.iter().any(|t| t.text == "Tauri" && t.learned));
-        assert_eq!(personalize_with(&d, "tari app", "general"), "tari app");
+        assert_eq!(personalize_with(&d, "tari app"), "tari app");
         let learned = learn_observed(&mut d, "a tari again", "a Tauri again");
         assert!(learned[0].rule);
         assert_eq!(d.corrections[0].count, 2);
-        assert_eq!(personalize_with(&d, "tari app", "general"), "Tauri app");
+        assert_eq!(personalize_with(&d, "tari app"), "Tauri app");
         assert_eq!(d.terms.iter().filter(|t| t.text == "Tauri").count(), 1);
     }
 

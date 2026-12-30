@@ -64,9 +64,10 @@ export function DictationPanel() {
           <ul>
             <li>Your voice, to turn it into words.</li>
             <li>Those words, if you have them tidied up.</li>
+            <li>Your vocabulary, as spelling hints for transcription.</li>
             <li>
-              Your vocabulary and the kind of app you're in, plus common
-              programming terms in coding apps.
+              With Match the app I'm in on, the kind of app you're in, plus
+              common programming terms in coding apps.
             </li>
             <li>Never window titles or what's in the text box.</li>
           </ul>

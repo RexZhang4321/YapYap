@@ -79,7 +79,7 @@ Recordings and words exist only in memory. If you quit with something unfinished
   - **Never** is the fastest. If the live words fail, the recording is kept, and **Try again** sends it.
   - **When needed** does it only if the live words fail or look incomplete.
   - **Always** is the most accurate, and a little slower.
-- **Match the app I'm in** — casual in chat, exact in code. OpenAI is told only the kind of app (code editor, terminal, coding assistant, chat, email or document), never its name, its window title or what's in it. In code editors, terminals and coding assistants, YapYap also sends a built-in list of common programming terms after your own vocabulary, and fixes unambiguous spellings on your device.
+- **Match the app I'm in** — casual in chat, exact in code. OpenAI is told only the kind of app (code editor, terminal, coding assistant, chat, email or document), never its name, its window title or what's in it. In code editors, terminals and coding assistants, YapYap also sends a built-in list of common programming terms after your own vocabulary.
 
 **What YapYap sends to OpenAI** sums this up in the app.
 

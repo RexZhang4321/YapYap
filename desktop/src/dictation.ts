@@ -9,10 +9,10 @@ import { Timings } from "./timings.ts";
 
 export interface WordServices {
   live: StreamingSTT;
-  transcribe(wav: Blob): Promise<string>;
+  transcribe(wav: Blob, profile: string): Promise<string>;
   tidy(text: string, profile: string): Promise<string>;
-  /** Applies learned fixes and coding-term spelling. Returns the text unchanged if it can't. */
-  personalize(text: string, profile: string): Promise<string>;
+  /** Applies learned fixes. Returns the text unchanged if it can't. */
+  personalize(text: string): Promise<string>;
   /** The kind of app in front, so tidying can match it. */
   appProfile(): Promise<string>;
 }
@@ -197,13 +197,14 @@ export class Dictation {
   }
 
   private async upload(wav: Blob): Promise<string> {
+    const profile = await this.profile;
     const since = this.clock.now();
     for (;;) {
       try {
         const words: unknown = await within(
           this.clock,
           TRANSCRIPTION_PATIENCE,
-          this.services.transcribe(wav),
+          this.services.transcribe(wav, profile),
           "transcription_timeout",
         );
         if (
@@ -226,8 +227,7 @@ export class Dictation {
   }
 
   private async polish(words: string): Promise<Outcome> {
-    const profile = await this.profile;
-    const said = await this.services.personalize(words, profile);
+    const said = await this.services.personalize(words);
     if (!this.preferences.tidy || !decideCleanup(said).run)
       return { kind: "words", text: said, original: null };
     let tidied = said;
@@ -235,7 +235,7 @@ export class Dictation {
       const result: unknown = await within(
         this.clock,
         TIDY_PATIENCE,
-        this.services.tidy(said, profile),
+        this.services.tidy(said, await this.profile),
         "cleanup_timeout",
       );
       if (usableTidying(result)) tidied = result.trim();

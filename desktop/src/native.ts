@@ -114,13 +114,15 @@ export const native: Native = {
       cancel: (streamId) => invoke("cancel_live_stream", { streamId }),
       prewarm: (enabled) => invoke("prewarm_live_stream", { enabled }),
     },
-    transcribe: async (wav) => invoke("transcribe_recording", await raw(wav)),
+    transcribe: async (wav, profile) =>
+      invoke("transcribe_recording", await raw(wav), {
+        headers: { "x-dictation-profile": profile },
+      }),
     tidy: (text, profile) => invoke("cleanup_transcript", { text, profile }),
-    async personalize(text, profile) {
+    async personalize(text) {
       try {
         const result = await invoke<unknown>("personalize_transcript", {
           text,
-          profile,
         });
         return typeof result === "string" && result.trim() ? result : text;
       } catch {

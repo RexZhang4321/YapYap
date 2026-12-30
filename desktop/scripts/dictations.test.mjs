@@ -700,37 +700,61 @@ test("tidying matches the app in front, and learned words are applied first", as
   w.native.reply("appProfile", "chat");
   w.native.reply("personalize", (text) => text.replace("tari", "Tauri"));
   await w.talk("um open tari");
-  const [personalized] = w.native.calls.filter((item) => item.name === "personalize");
-  assert.deepEqual(personalized.args, ["um open tari", "chat"]);
   const [call] = w.native.calls.filter((item) => item.name === "tidy");
   assert.deepEqual(call.args, ["um open Tauri", "chat"]);
 });
 
-test("overlapping dictations each personalize and tidy with their own app profile", async () => {
+test("overlapping full-recording fallbacks keep each dictation's own app profile", async () => {
   const w = await open();
   const waiting = [];
   w.native.reply("live.finish", (id) => void waiting.push(id));
+  const profiles = ["chat", "assistant"];
+  w.native.reply("appProfile", () => profiles.shift());
+  w.native.reply("transcribe", (_wav, profile) => `from ${profile}`);
+
+  // Start A in chat; before A falls back to WAV, start B in assistant.
+  await w.talk();
+  await w.talk();
+  w.native.streams.get(waiting[0])({
+    streamId: waiting[0],
+    kind: "error",
+    code: "live_disconnected",
+  });
+  w.native.streams.get(waiting[1])({
+    streamId: waiting[1],
+    kind: "error",
+    code: "live_disconnected",
+  });
+  await settle();
+
+  const uploads = w.native.calls
+    .filter((item) => item.name === "transcribe")
+    .map((item) => item.args[1]);
+  assert.deepEqual(uploads, ["chat", "assistant"]);
+  assert.deepEqual(w.native.pasted, ["from chat", "from assistant"]);
+});
+
+test("retrying a kept recording uses its original app profile after dictating elsewhere", async () => {
+  const w = await open({ preferences: { welcomed: true, check: "always" } });
   const profiles = ["assistant", "chat"];
   w.native.reply("appProfile", () => profiles.shift());
+  w.native.fail("transcribe", "transcription_network_failed");
   await w.talk();
+  assert.equal(w.app.dictations.kept.length, 1);
+
+  w.native.reply("transcribe", (_wav, profile) => `recorded in ${profile}`);
   await w.talk();
-  w.native.finishWords(waiting[1], "um check typescript");
-  w.native.finishWords(waiting[0], "um check typescript");
+  await w.app.dictations.retry();
   await settle();
-  const personalized = w.native.calls
-    .filter((item) => item.name === "personalize")
-    .map((item) => item.args);
-  assert.deepEqual(personalized, [
-    ["um check typescript", "chat"],
-    ["um check typescript", "assistant"],
-  ]);
-  const tidied = w.native.calls
-    .filter((item) => item.name === "tidy")
-    .map((item) => item.args);
-  assert.deepEqual(tidied, [
-    ["um check typescript", "chat"],
-    ["um check typescript", "assistant"],
-  ]);
+
+  const uploads = w.native.calls
+    .filter((item) => item.name === "transcribe")
+    .map((item) => item.args[1]);
+  assert.deepEqual(uploads, ["assistant", "chat", "assistant"]);
+  assert.deepEqual(
+    w.app.dictations.entries.map((entry) => entry.text).sort(),
+    ["recorded in assistant", "recorded in chat"],
+  );
 });
 
 test("a busy connection to OpenAI is tried again for a while", async () => {

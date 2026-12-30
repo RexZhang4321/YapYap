@@ -128,8 +128,16 @@ fn worker(state: &LiveState, id: &str) -> Result<Arc<Worker>, String> {
 fn prepare_live_start(
     stream_id: String,
     state: &LiveState,
-    refresh_profile: impl FnOnce(),
-) -> Result<(Arc<Worker>, mpsc::Receiver<Input>, watch::Receiver<bool>), String> {
+    snapshot_hints: impl FnOnce() -> crate::personalization::Hints,
+) -> Result<
+    (
+        Arc<Worker>,
+        mpsc::Receiver<Input>,
+        watch::Receiver<bool>,
+        crate::personalization::Hints,
+    ),
+    String,
+> {
     if !valid_id(&stream_id) {
         return Err("live_stale_stream".into());
     }
@@ -144,8 +152,8 @@ fn prepare_live_start(
         done: Notify::new(),
     });
     state.open(worker.clone())?;
-    refresh_profile();
-    Ok((worker, receiver, cancelled))
+    let hints = snapshot_hints();
+    Ok((worker, receiver, cancelled, hints))
 }
 
 #[tauri::command]
@@ -154,12 +162,14 @@ pub fn start_live_stream(
     events: Channel<LiveEvent>,
     state: tauri::State<'_, LiveState>,
 ) -> Result<(), String> {
-    // Refresh the active app profile synchronously before spawning so the
-    // worker's `configuration()` reflects this dictation's app even if
-    // `capture_dictation_context` has not run yet.
-    let (worker, receiver, mut cancelled) = prepare_live_start(stream_id, &state, || {
-        crate::personalization::refresh_profile();
-    })?;
+    // Capture the active app's profile and hints synchronously before spawning
+    // so this stream stays bound to the app it started in, even if another
+    // dictation starts in a different app before this connection is ready.
+    let (worker, receiver, mut cancelled, hints) = prepare_live_start(
+        stream_id,
+        &state,
+        crate::personalization::refresh_profile_and_hints,
+    )?;
     ACTIVE.fetch_add(1, Ordering::AcqRel);
     tauri::async_runtime::spawn(async move {
         let id = worker.id.clone();
@@ -176,10 +186,10 @@ pub fn start_live_stream(
             result = async {
                 let requested = Instant::now();
                 let (socket, configured) = match take_warm().await {
-                    Some((socket, config)) => (socket, Some(config)),
+                    Some((socket, warm_hints)) => (socket, Some(warm_hints)),
                     None => (OpenAiStreamingSTT.connect().await?, None),
                 };
-                let setup = Setup { warm: configured.is_some(), requested, configured };
+                let setup = Setup { warm: configured.is_some(), requested, hints, configured };
                 stream(socket, receiver, &id, &emit, setup).await
             } => {
                 if let Err(code) = result {
@@ -334,12 +344,27 @@ fn configuration() -> Message {
 }
 
 fn configuration_with(hints: &crate::personalization::Hints) -> Message {
+    configuration_for(hints, None)
+}
+
+/// Builds a `session.update` message for `hints`. When reconfiguring a
+/// pre-warmed socket (`previous` is `Some`), fields that were previously set
+/// and are now empty are explicitly cleared (`""` / `[]`), because OpenAI's
+/// `session.update` keeps existing values for omitted fields.
+fn configuration_for(
+    hints: &crate::personalization::Hints,
+    previous: Option<&crate::personalization::Hints>,
+) -> Message {
     let mut transcription = json!({"model":crate::models::LIVE_STT,"delay":"low"});
     if let Some(prompt) = &hints.prompt {
         transcription["prompt"] = json!(prompt);
+    } else if previous.is_some_and(|prev| prev.prompt.is_some()) {
+        transcription["prompt"] = json!("");
     }
     if !hints.keywords.is_empty() {
         transcription["keywords"] = json!(hints.keywords);
+    } else if previous.is_some_and(|prev| !prev.keywords.is_empty()) {
+        transcription["keywords"] = json!([]);
     }
     Message::Text(
         json!({"type":"session.update","session":{"type":"transcription","audio":{"input":{
@@ -393,9 +418,11 @@ fn provider_event(value: &Value, id: &str) -> Result<Option<LiveEvent>, String> 
 struct Setup {
     warm: bool,
     requested: Instant,
-    /// The session.update a pre-warmed socket was configured with. If the
-    /// configuration has changed since (for example personal hints), it is resent.
-    configured: Option<Message>,
+    /// Snapshot of this dictation's hints captured when the stream started.
+    hints: crate::personalization::Hints,
+    /// The hints a pre-warmed socket was configured with. If different from
+    /// `hints`, a new `session.update` is sent (clearing any removed fields).
+    configured: Option<crate::personalization::Hints>,
 }
 impl Setup {
     fn ready(&self, id: &str) -> LiveEvent {
@@ -410,10 +437,11 @@ impl Setup {
 /// Any other provider event before that is ignored; errors are classified as usual.
 async fn configure<S: AsyncRead + AsyncWrite + Unpin>(
     socket: &mut WebSocketStream<S>,
-) -> Result<Message, String> {
-    let config = configuration();
+) -> Result<crate::personalization::Hints, String> {
+    let hints = crate::personalization::hints();
+    let config = configuration_with(&hints);
     timeout(NETWORK_TIMEOUT, async {
-        socket.send(config.clone()).await.map_err(socket_error)?;
+        socket.send(config).await.map_err(socket_error)?;
         loop {
             match socket
                 .next()
@@ -425,7 +453,7 @@ async fn configure<S: AsyncRead + AsyncWrite + Unpin>(
                     let value: Value = serde_json::from_str(&text)
                         .map_err(|_| "live_response_invalid".to_string())?;
                     if provider_event(&value, "warm")?.is_some_and(|event| event.kind == "ready") {
-                        return Ok(config.clone());
+                        return Ok(hints);
                     }
                 }
                 Message::Close(_) => return Err("live_disconnected".to_string()),
@@ -505,7 +533,7 @@ async fn keep_warm<S: AsyncRead + AsyncWrite + Unpin>(
 
 struct Warm {
     epoch: u64,
-    config: Message,
+    hints: crate::personalization::Hints,
     take: oneshot::Sender<oneshot::Sender<Socket>>,
     alive: Arc<Mutex<SystemTime>>,
 }
@@ -574,7 +602,7 @@ fn warm_available() -> bool {
         .unwrap_or(false)
 }
 
-async fn take_warm() -> Option<(Socket, Message)> {
+async fn take_warm() -> Option<(Socket, crate::personalization::Hints)> {
     let warm = WARM.lock().ok()?.take()?;
     if warm.epoch != EPOCH.load(Ordering::Acquire) {
         return None;
@@ -586,7 +614,7 @@ async fn take_warm() -> Option<(Socket, Message)> {
     let (reply, socket) = oneshot::channel();
     warm.take.send(reply).ok()?;
     let socket = timeout(WARM_HANDOFF, socket).await.ok()?.ok()?;
-    Some((socket, warm.config))
+    Some((socket, warm.hints))
 }
 
 /// Permanent failures stop retrying until the key or preference changes.
@@ -618,11 +646,11 @@ fn prewarm() {
     tauri::async_runtime::spawn(async move {
         let connected = async {
             let mut socket = OpenAiStreamingSTT.connect().await?;
-            let config = configure(&mut socket).await?;
-            Ok::<_, String>((socket, config))
+            let hints = configure(&mut socket).await?;
+            Ok::<_, String>((socket, hints))
         }
         .await;
-        let (socket, config) = match connected {
+        let (socket, hints) = match connected {
             Ok(connected) => connected,
             Err(code) => {
                 WARMING.store(false, Ordering::Release);
@@ -656,7 +684,7 @@ fn prewarm() {
             }
             *slot = Some(Warm {
                 epoch,
-                config,
+                hints,
                 take,
                 alive: alive.clone(),
             });
@@ -697,12 +725,12 @@ async fn stream<S: AsyncRead + AsyncWrite + Unpin>(
     setup: Setup,
 ) -> Result<(), String> {
     // A pre-warmed socket has already been configured and acknowledged, unless
-    // the configuration changed while it waited.
-    let config = configuration();
-    let mut ready = setup.configured.as_ref() == Some(&config);
+    // this dictation's snapshotted hints differ from what it was warmed with.
+    let mut ready = setup.configured.as_ref() == Some(&setup.hints);
     if ready {
         emit(setup.ready(id))?;
     } else {
+        let config = configuration_for(&setup.hints, setup.configured.as_ref());
         timeout(NETWORK_TIMEOUT, socket.send(config))
             .await
             .map_err(|_| "live_timeout".to_string())?
@@ -771,49 +799,103 @@ mod tests {
         assert_eq!(value["session"]["audio"]["input"]["format"]["rate"], 24_000);
         assert!(value["session"]["audio"]["input"]["turn_detection"].is_null());
     }
-    #[test]
-    fn start_refreshes_app_profile_before_worker_reads_configuration() {
+    #[tokio::test]
+    async fn start_snapshots_app_profile_even_if_another_dictation_starts_before_connect() {
         let state = LiveState::default();
         let mut store = crate::personalization::Store::for_test(
             crate::personalization::Personalization::default(),
-            Some("chat"),
-        );
-        // Without the synchronous refresh during start, the worker would read
-        // the previous dictation's ("chat") profile instead of the current app.
-        let stale: Value =
-            serde_json::from_str(configuration_with(&store.hints()).to_text().unwrap()).unwrap();
-        assert_eq!(
-            stale["session"]["audio"]["input"]["transcription"]["prompt"],
-            "A short, casual chat message."
+            Some("code"),
         );
 
-        prepare_live_start("s-current".into(), &state, || {
-            store.refresh_profile(|| Some("t3 code (beta).exe".into()));
-        })
-        .unwrap();
+        // Dictation A starts in Slack (chat), refreshing the store from "code".
+        let (_worker_a, receiver_a, _cancel_a, hints_a) =
+            prepare_live_start("stream-a".into(), &state, || {
+                store.refresh_profile(|| Some("slack.exe".into()));
+                store.hints()
+            })
+            .unwrap();
 
-        let fresh: Value =
-            serde_json::from_str(configuration_with(&store.hints()).to_text().unwrap()).unwrap();
-        let t = &fresh["session"]["audio"]["input"]["transcription"];
-        assert!(t["prompt"].as_str().unwrap().contains("AI assistant"));
-        assert!(t["keywords"]
+        // Before A connects, dictation B starts in T3 Code (assistant).
+        let (_worker_b, receiver_b, _cancel_b, hints_b) =
+            prepare_live_start("stream-b".into(), &state, || {
+                store.refresh_profile(|| Some("t3 code (beta).exe".into()));
+                store.hints()
+            })
+            .unwrap();
+
+        // A connects after B already overwrote the store, yet A still sends chat.
+        let (client_a, mut server_a) = sockets().await;
+        let task_a = tokio::spawn(async move {
+            stream(
+                client_a,
+                receiver_a,
+                "stream-a",
+                &|_| Ok(()),
+                Setup {
+                    warm: false,
+                    requested: Instant::now(),
+                    hints: hints_a,
+                    configured: None,
+                },
+            )
+            .await
+        });
+        let sent_a: Value =
+            serde_json::from_str(server_a.next().await.unwrap().unwrap().to_text().unwrap())
+                .unwrap();
+        let ta = &sent_a["session"]["audio"]["input"]["transcription"];
+        assert_eq!(ta["prompt"], "A short, casual chat message.");
+        assert!(ta.get("keywords").is_none());
+        let _ = server_a.close(None).await;
+        let _ = task_a.await;
+
+        let (client_b, mut server_b) = sockets().await;
+        let task_b = tokio::spawn(async move {
+            stream(
+                client_b,
+                receiver_b,
+                "stream-b",
+                &|_| Ok(()),
+                Setup {
+                    warm: false,
+                    requested: Instant::now(),
+                    hints: hints_b,
+                    configured: None,
+                },
+            )
+            .await
+        });
+        let sent_b: Value =
+            serde_json::from_str(server_b.next().await.unwrap().unwrap().to_text().unwrap())
+                .unwrap();
+        let tb = &sent_b["session"]["audio"]["input"]["transcription"];
+        assert!(tb["prompt"].as_str().unwrap().contains("AI assistant"));
+        assert!(tb["keywords"]
             .as_array()
             .unwrap()
             .iter()
             .any(|k| k == "TypeScript"));
+        let _ = server_b.close(None).await;
+        let _ = task_b.await;
 
         // Invalid stream ids and duplicate ids must not clobber the active profile.
         let mut touched = false;
         assert_eq!(
-            prepare_live_start("bad id!".into(), &state, || touched = true)
-                .err()
-                .as_deref(),
+            prepare_live_start("bad id!".into(), &state, || {
+                touched = true;
+                Default::default()
+            })
+            .err()
+            .as_deref(),
             Some("live_stale_stream")
         );
         assert_eq!(
-            prepare_live_start("s-current".into(), &state, || touched = true)
-                .err()
-                .as_deref(),
+            prepare_live_start("stream-a".into(), &state, || {
+                touched = true;
+                Default::default()
+            })
+            .err()
+            .as_deref(),
             Some("live_busy")
         );
         assert!(!touched);
@@ -856,6 +938,7 @@ mod tests {
         Setup {
             warm: false,
             requested: Instant::now(),
+            hints: crate::personalization::hints(),
             configured: None,
         }
     }
@@ -889,7 +972,8 @@ mod tests {
         let setup = Setup {
             warm: true,
             requested: Instant::now(),
-            configured: Some(configuration()),
+            hints: crate::personalization::hints(),
+            configured: Some(crate::personalization::hints()),
         };
         let task = tokio::spawn(async move {
             stream(
@@ -923,17 +1007,30 @@ mod tests {
     async fn warm_socket_with_outdated_configuration_is_reconfigured_before_audio() {
         let (client, mut server) = sockets().await;
         let (sender, receiver) = mpsc::channel(QUEUE_SIZE);
+        let coding_hints = crate::personalization::Hints {
+            prompt: Some("Dictation into a code editor.".into()),
+            keywords: vec!["TypeScript".into(), "JSON".into()],
+        };
+        let general_hints = crate::personalization::Hints::default();
         let setup = Setup {
             warm: true,
             requested: Instant::now(),
-            configured: Some(Message::Text("old configuration".into())),
+            hints: general_hints.clone(),
+            configured: Some(coding_hints.clone()),
         };
         let task =
             tokio::spawn(
                 async move { stream(client, receiver, "fixture", &|_| Ok(()), setup).await },
             );
         sender.send(Input::Audio(vec![7; 4_800])).await.unwrap();
-        assert_eq!(server.next().await.unwrap().unwrap(), configuration());
+        let sent = server.next().await.unwrap().unwrap();
+        assert_eq!(sent, configuration_for(&general_hints, Some(&coding_hints)));
+        // Omitting prompt/keywords would keep the old values at OpenAI, so
+        // switching from a coding app to a general app must clear them explicitly.
+        let update: Value = serde_json::from_str(sent.to_text().unwrap()).unwrap();
+        let t = &update["session"]["audio"]["input"]["transcription"];
+        assert_eq!(t["prompt"], "");
+        assert_eq!(t["keywords"], json!([]));
         server
             .send(Message::Text(
                 json!({"type":"session.updated"}).to_string().into(),

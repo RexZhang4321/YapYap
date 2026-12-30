@@ -6,12 +6,12 @@ All notable changes to YapYap are recorded here. The format follows [Keep a Chan
 
 ### Added
 
-- Recognises AI coding assistants (T3 Code, ChatGPT, Codex, Claude Desktop, Antigravity) and more code editors and terminals (VSCodium, Kiro, Neovide, Tabby, Hyper) when **Match the app I'm in** is on.
-- Sends a built-in list of common programming terms as spelling hints in code editors, terminals and coding assistants, and restores unambiguous spellings (such as "typescript" to "TypeScript") on your device. Your own vocabulary always comes first.
+- Recognises AI coding assistants (T3 Code, ChatGPT, Codex, Claude Desktop, Antigravity, Grok Bot) and more code editors and terminals (VSCodium, Kiro, Neovide, Arduino IDE, Tabby, Hyper) when **Match the app I'm in** is on.
+- Sends a built-in list of common programming terms as transcription spelling hints in code editors, terminals and coding assistants. Your own vocabulary always comes first.
 
 ### Fixed
 
-- Live transcription could start with the previous dictation's app context instead of the app currently in front.
+- Live transcription and full-recording uploads could pick up the previous or next dictation's app context when switching apps quickly or retrying a kept recording. Each dictation now keeps its own app context.
 
 ## [0.3.0] — 2026-12-26
 
