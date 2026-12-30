@@ -1,0 +1,99 @@
+// Dev-build-only Settings panel: speech model switch and recent timings.
+import { expect, look, open, say, test } from "./help.mjs";
+
+const button = (page, name) => page.getByRole("button", { name, exact: true });
+const stored = (page) =>
+  page.evaluate(() =>
+    JSON.parse(localStorage.getItem("com.jingxuan-zhang.yapyap/preferences")),
+  );
+
+test("Dev tab appears last in dev builds, persists speech model, warns when Tidy up is off, and records recent timings without dictated text", async ({
+  page,
+}) => {
+  await open(page);
+  await button(page, "Settings").click();
+  const tabs = page.locator("nav button");
+  await expect(tabs).toHaveText([
+    "General",
+    "Dictation",
+    "Vocabulary",
+    "Advanced",
+    "Dev",
+  ]);
+
+  await button(page, "Dev").click();
+  const today = page.getByRole("radio", {
+    name: "Today's models",
+    exact: true,
+  });
+  const mini = page.getByRole("radio", {
+    name: "GPT Realtime 2.1 mini",
+    exact: true,
+  });
+  const full = page.getByRole("radio", {
+    name: "GPT Realtime 2.1",
+    exact: true,
+  });
+  await expect(today).toBeChecked();
+  await expect(
+    page.getByText("Nothing yet since YapYap opened."),
+  ).toBeVisible();
+
+  await mini.check();
+  await expect(mini).toBeChecked();
+  expect((await stored(page)).engine).toBe("realtime-mini");
+
+  await page.reload();
+  await button(page, "Settings").click();
+  await button(page, "Dev").click();
+  await expect(mini).toBeChecked();
+
+  // Dictate with GPT Realtime 2.1 mini (self-correction triggers tidying).
+  await button(page, "Back").click();
+  await page.evaluate(() => {
+    fake.realtimeSaid = "Secret phrase, no wait, second secret.";
+    fake.tidied = "Second secret.";
+  });
+  await say(page, "Secret phrase, no wait, second secret.", {
+    tidied: "Second secret.",
+  });
+
+  // Dictate again with realtime failing so it falls back to today's models.
+  await page.evaluate(() => {
+    fake.realtimeError = "live_disconnected";
+    fake.said = "Another private phrase.";
+    fake.tidied = null;
+  });
+  await say(page, "Another private phrase.");
+  await page.evaluate(() => {
+    fake.realtimeError = null;
+    fake.realtimeSaid = null;
+  });
+
+  await button(page, "Settings").click();
+  await button(page, "Advanced").click();
+  await button(page, "Details").click();
+  await expect(page.locator(".rows")).toContainText("Realtime reply");
+
+  await button(page, "Dev").click();
+  const rows = page.locator(".rows li");
+  await expect(rows).toHaveCount(2);
+  await expect(rows.nth(0)).toContainText("Today's models");
+  await expect(rows.nth(0)).toContainText("fell back to today's models");
+  await expect(rows.nth(1)).toContainText("GPT Realtime 2.1 mini");
+  await expect(rows.nth(1)).toContainText("tidied");
+  const panelText = await page.locator("main.panel").innerText();
+  expect(panelText.toLowerCase()).not.toContain("secret");
+  expect(panelText.toLowerCase()).not.toContain("private");
+
+  // Switching Tidy up what I say off shows the explanation on the Dev tab.
+  await button(page, "Dictation").click();
+  await page.getByRole("switch", { name: "Tidy up what I say" }).click();
+  await button(page, "Dev").click();
+  await expect(page.getByText(/Tidy up what I say is off/)).toBeVisible();
+  await full.check();
+  expect((await stored(page)).engine).toBe("realtime");
+
+  // Whole-screen layout, contrast, font, and accessible-name check.
+  expect(await look(page)).toEqual([]);
+});

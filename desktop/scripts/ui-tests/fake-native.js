@@ -21,6 +21,7 @@
   let nextId = 0;
   let capture = null;
   let live = null;
+  const streams = new Map();
 
   /** One second of a quiet 440 Hz tone, so there is something to play. */
   function tone() {
@@ -115,15 +116,39 @@
     },
     download_recording: () => "C:\\Downloads\\YapYap recording.wav",
 
-    start_live_stream({ streamId, events }) {
-      live = { streamId, events };
-      later(() => send({ kind: "ready", warm: true }));
+    start_live_stream({ streamId, events, engine = "today" }) {
+      const entry = { streamId, events, engine };
+      streams.set(streamId, entry);
+      if (engine === "today" || !live) live = entry;
+      later(() => events.onmessage({ streamId, kind: "ready", warm: true }));
     },
-    finish_live_stream() {
+    finish_live_stream({ streamId } = {}) {
+      const entry = (streamId && streams.get(streamId)) || live;
+      if (!entry) return;
       later(() => {
-        send({ kind: "completed", itemId: "words", text: fake.said });
-        send({ kind: "closed" });
+        if (entry.engine !== "today" && fake.realtimeError) {
+          entry.events.onmessage({
+            streamId: entry.streamId,
+            kind: "error",
+            code: fake.realtimeError,
+          });
+          return;
+        }
+        const text =
+          entry.engine !== "today" && fake.realtimeSaid !== null
+            ? fake.realtimeSaid
+            : fake.said;
+        entry.events.onmessage({
+          streamId: entry.streamId,
+          kind: "completed",
+          itemId: entry.engine === "today" ? "words" : "response",
+          text,
+        });
+        entry.events.onmessage({ streamId: entry.streamId, kind: "closed" });
       });
+    },
+    cancel_live_stream({ streamId } = {}) {
+      if (streamId) streams.delete(streamId);
     },
     transcribe_recording: () => fake.recorded,
     cleanup_transcript: ({ text }) => fake.tidied ?? text,
@@ -206,6 +231,8 @@
     taken: [],
     /** What the live connection and the full recording are understood as. */
     said: "Let's meet at ten on Friday.",
+    realtimeSaid: null,
+    realtimeError: null,
     recorded: "Let's meet at ten on Friday.",
     tidied: null,
     vocabulary: {
