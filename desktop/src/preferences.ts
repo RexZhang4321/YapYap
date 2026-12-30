@@ -6,6 +6,8 @@ import { acceptableShortcut } from "./shortcuts.ts";
 export type Talk = "hold" | "tap";
 /** When the whole recording is transcribed, instead of using the live words. */
 export type Check = "never" | "needed" | "always";
+/** Speech model pipeline; non-default values apply in YapYap Dev builds only. */
+export type Engine = "today" | "realtime-mini" | "realtime";
 
 // The only thing the frontend stores. Audio, words and the key never enter it.
 export interface Preferences {
@@ -15,6 +17,7 @@ export interface Preferences {
   showWords: boolean;
   tidy: boolean;
   check: Check;
+  engine: Engine;
   /** The system's name for a microphone. Empty follows the system's default. */
   microphone: string;
   /** The first-run steps are done. */
@@ -34,6 +37,7 @@ export const defaultPreferences: Readonly<Preferences> = Object.freeze({
   showWords: true,
   tidy: true,
   check: "needed",
+  engine: "today",
   microphone: "",
   welcomed: false,
 });
@@ -56,6 +60,7 @@ function earlierCheck(saved: Record<string, unknown>): Check {
 export function readPreferences(
   raw: string | null,
   usedEarlier = false,
+  allowDev = devBuild,
 ): StoredPreferences {
   let saved: Record<string, unknown> = {};
   try {
@@ -71,7 +76,7 @@ export function readPreferences(
   };
   const text = (name: string) =>
     typeof saved[name] === "string" ? (saved[name] as string) : "";
-  const { check, talk } = saved;
+  const { check, engine, talk } = saved;
   return {
     preferences: {
       shortcut: acceptableShortcut(text("shortcut"))
@@ -87,6 +92,10 @@ export function readPreferences(
         check === "never" || check === "needed" || check === "always"
           ? check
           : earlierCheck(saved),
+      engine:
+        allowDev && (engine === "realtime-mini" || engine === "realtime")
+          ? engine
+          : "today",
       microphone: text("microphoneName"),
       welcomed: flag(["welcomed"], false),
     },

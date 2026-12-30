@@ -62,6 +62,7 @@ export function fakeNative(clock) {
     },
     /** What the live connection and the full recording are understood as. */
     said: "Let's meet at ten.",
+    realtimeSaid: undefined,
     recorded: "Let's meet at ten.",
     vocabulary: {
       appContext: true,
@@ -76,6 +77,7 @@ export function fakeNative(clock) {
     unfinished: [],
     shortcuts: new Map(),
     streams: new Map(),
+    streamEngines: new Map(),
     microphone: null,
     listeners: new Map(),
   };
@@ -96,13 +98,17 @@ export function fakeNative(clock) {
     "capture.release"() {
       native.microphone = null;
     },
-    "live.start"(id, receive) {
+    "live.start"(id, receive, _profile, engine = "today") {
       native.streams.set(id, receive);
+      native.streamEngines.set(id, engine);
       setImmediate(() => receive({ streamId: id, kind: "ready", warm: true }));
     },
     "live.append": () => {},
     "live.finish": (id) => native.finishWords(id),
-    "live.cancel": (id) => native.streams.delete(id),
+    "live.cancel"(id) {
+      native.streams.delete(id);
+      native.streamEngines.delete(id);
+    },
     "live.prewarm": () => {},
     transcribe: () => native.recorded,
     tidy: (text) => text,
@@ -194,12 +200,25 @@ export function fakeNative(clock) {
     native.calls.filter((call) => call.name === name).length;
   native.emit = (event, payload) => native.listeners.get(event)?.(payload);
   /** Sends the final words of a live connection. */
-  native.finishWords = (id, text = native.said) =>
-    setImmediate(() => {
+  native.finishWords = (id, text) => {
+    const engine = native.streamEngines.get(id) ?? "today";
+    const resolved =
+      text !== undefined
+        ? text
+        : engine !== "today" && native.realtimeSaid !== undefined
+          ? native.realtimeSaid
+          : native.said;
+    return setImmediate(() => {
       const receive = native.streams.get(id);
-      receive?.({ streamId: id, kind: "completed", itemId: "a", text });
+      receive?.({
+        streamId: id,
+        kind: "completed",
+        itemId: engine === "today" ? "a" : "response",
+        text: resolved,
+      });
       receive?.({ streamId: id, kind: "closed" });
     });
+  };
 
   native.capture = {
     start: command("capture.start"),
@@ -243,6 +262,7 @@ export async function open({
   preferences = { welcomed: true },
   /** Version 0.2 was used for dictating. It stored no settings by itself. */
   earlier = false,
+  dev = false,
   key = "saved",
   system = {},
   prepare = () => {},
@@ -273,7 +293,7 @@ export async function open({
     microphoneName: async () => null,
   };
   prepare(native, browser);
-  const app = new App(native, browser, clock);
+  const app = new App(native, browser, clock, dev);
   const starting = app.start();
   await settle();
 
@@ -318,7 +338,9 @@ export async function open({
     },
     /** Live words arrive. */
     async hears(text) {
-      for (const [id, receive] of [...native.streams].slice(-1))
+      for (const [id, receive] of [...native.streams]
+        .filter(([id]) => (native.streamEngines.get(id) ?? "today") === "today")
+        .slice(-1))
         receive({ streamId: id, kind: "delta", itemId: "a", text });
       await settle();
     },

@@ -19,6 +19,11 @@ const FILLER = /(^|[^\p{L}\p{N}_'`"“”])(uh|um|erm)(?=$|[^\p{L}\p{N}_'`"“�
 // Spoken self-corrections: the speaker retracts what came just before.
 const CORRECTION =
   /(^|[^\p{L}'])(no,? wait|wait,? no|no no|i mean|scratch that|strike that|sorry,|actually,? no|or rather|let me rephrase|correction:?|what i meant)(?=$|[^\p{L}'])/iu;
+// "Actually(,) make that/it" as a spoken correction: require a clause boundary
+// (or a comma after "actually") so mid-clause statements like "We actually
+// make it in Berlin" don't trigger cleanup.
+const ACTUALLY_MAKE =
+  /(?:(?:^|[.,;:!?…—–\-\n])\s*actually,?\s+make\s+(?:that|it)|(?:^|[^\p{L}'])actually,\s+make\s+(?:that|it))(?=$|[^\p{L}'])/iu;
 // Hesitation phrases that carry no content when used as filler.
 const SOFT_FILLER =
   /(^|[^\p{L}'])(you know|like,|kind of like|basically|i guess)(?=$|[^\p{L}'])/giu;
@@ -96,7 +101,8 @@ function longestUnpunctuatedRun(text: string): number {
 export function decideCleanup(transcript: string): CleanupDecision {
   const text = transcript.trim();
   const words = text.match(WORD)?.length ?? 0;
-  if (CORRECTION.test(text)) return { run: true, reason: "self_correction" };
+  if (CORRECTION.test(text) || ACTUALLY_MAKE.test(text))
+    return { run: true, reason: "self_correction" };
   if (FILLER.test(text) || (text.match(SOFT_FILLER)?.length ?? 0) >= 2)
     return { run: true, reason: "fillers" };
   if (hasStutter(text)) return { run: true, reason: "stutter" };

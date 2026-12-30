@@ -3,7 +3,7 @@
 import { decideCleanup } from "./autoDecision.ts";
 import { type Clock, pause, within } from "./clock.ts";
 import { LiveTranscription, type StreamingSTT } from "./liveTranscription.ts";
-import type { Preferences } from "./preferences.ts";
+import type { Engine, Preferences } from "./preferences.ts";
 import type { Recorder, Recording, Take } from "./recorder.ts";
 import { Timings } from "./timings.ts";
 
@@ -43,6 +43,7 @@ const TIDY_PATIENCE = 10_000;
 export const PROFILE_PATIENCE = 250;
 const MAX_WORDS = 1024 * 1024;
 const MAX_TIDIED_BYTES = 64 * 1024;
+const HAS_WORD = /[\p{L}\p{N}]/u;
 const STALE = Symbol("stale");
 
 /** These fail the same way however the audio is sent. */
@@ -77,8 +78,10 @@ export class Dictation {
   heardWhenStopped = "";
   readonly take: Take;
   readonly live: LiveTranscription | null;
+  readonly realtime: LiveTranscription | null;
   recording: Recording | null = null;
   timings: Timings;
+  private readonly effectiveEngine: Engine;
   private readonly profile: Promise<string>;
   private attempt = 0;
   private interrupt: ((outcome: Outcome) => void) | null = null;
@@ -92,11 +95,21 @@ export class Dictation {
   ) {
     this.pressedAt = clock.now();
     this.timings = new Timings(clock.now);
+    this.effectiveEngine =
+      preferences.tidy && preferences.engine !== "today"
+        ? preferences.engine
+        : "today";
     // The microphone goes first: every millisecond it waits is a lost syllable.
     this.take = recorder.record(preferences.microphone, {
       level: reports.level,
-      audio: (pcm16) => this.live?.push(pcm16),
-      gap: (code) => this.live?.fail(code),
+      audio: (pcm16) => {
+        this.live?.push(pcm16);
+        this.realtime?.push(pcm16);
+      },
+      gap: (code) => {
+        this.live?.fail(code);
+        this.realtime?.fail(code);
+      },
       ended: reports.ended,
     });
     this.profile = within(
@@ -105,15 +118,36 @@ export class Dictation {
       services.appProfile(),
       "profile_timeout",
     ).catch(() => "general");
-    this.live =
-      preferences.showWords || preferences.check !== "always"
+    if (this.effectiveEngine === "today") {
+      this.realtime = null;
+      this.live =
+        preferences.showWords || preferences.check !== "always"
+          ? new LiveTranscription(
+              services.live,
+              reports.changed,
+              clock,
+              this.profile,
+              "today",
+            )
+          : null;
+    } else {
+      this.realtime = new LiveTranscription(
+        services.live,
+        () => {},
+        clock,
+        this.profile,
+        this.effectiveEngine,
+      );
+      this.live = preferences.showWords
         ? new LiveTranscription(
             services.live,
             reports.changed,
             clock,
             this.profile,
+            "today",
           )
         : null;
+    }
   }
 
   /** Nothing in it was loud enough to be speech. */
@@ -140,6 +174,7 @@ export class Dictation {
     this.attempt++;
     this.phase = "over";
     this.live?.cancel();
+    this.realtime?.cancel();
     this.take.cancel();
     this.finishInterrupt({ kind: "cancelled" });
   }
@@ -149,6 +184,7 @@ export class Dictation {
     if (this.phase === "over") return;
     const stopping = ++this.attempt;
     this.live?.cancel();
+    this.realtime?.cancel();
     this.recording ??= await this.take.stop();
     if (this.attempt !== stopping) return;
     this.phase = "over";
@@ -179,7 +215,9 @@ export class Dictation {
     const outcome = await Promise.race([
       work(attempt)
         .catch((code: unknown): Outcome | Promise<Outcome> =>
-          code === STALE ? interrupted : { kind: "trouble", code: String(code) },
+          code === STALE
+            ? interrupted
+            : { kind: "trouble", code: String(code) },
         )
         .then((result) => (this.attempt === attempt ? result : interrupted)),
       interrupted,
@@ -192,16 +230,103 @@ export class Dictation {
   }
 
   private async understand(attempt: number): Promise<Outcome> {
-    const { take, live, timings } = this;
+    const { take, live, realtime, timings } = this;
     const { check } = this.preferences;
     const stopped = take.stop().then((recording) => {
       this.recording = recording;
       return recording;
     });
-    let problem: string | null = null;
     await take.handedOver;
     this.check(attempt);
     timings.mark("closing");
+
+    if (realtime) {
+      if (this.silent) {
+        realtime.cancel();
+        live?.cancel();
+        await stopped;
+        this.check(attempt);
+        return { kind: "nothing" };
+      }
+      const liveQuietMs = check === "never" ? QUIET_ONLY_WAY_MS : QUIET_MS;
+      const realtimeQuietMs =
+        !live && check === "never" ? QUIET_ONLY_WAY_MS : QUIET_MS;
+      const livePromise: Promise<
+        { ok: true; words: string } | { ok: false; code: string }
+      > | null = live
+        ? live.finish(liveQuietMs).then(
+            (words) => ({ ok: true as const, words }),
+            (code: unknown) => ({ ok: false as const, code: String(code) }),
+          )
+        : null;
+
+      let confirmedRealtime: string | null = null;
+      let realtimeProblem: string | null = null;
+      try {
+        const reply = await realtime.finish(realtimeQuietMs);
+        this.check(attempt);
+        timings.mark("realtime");
+        const trimmed = reply.trim();
+        if (trimmed && usableTidying(trimmed)) {
+          if (!live || HAS_WORD.test(live.text)) {
+            live?.cancel();
+            timings.engine = this.effectiveEngine;
+            timings.fallback = false;
+            return await this.polish(trimmed, attempt, true);
+          }
+          confirmedRealtime = trimmed;
+        } else if (trimmed) {
+          realtimeProblem =
+            new TextEncoder().encode(trimmed).byteLength > MAX_TIDIED_BYTES
+              ? "live_response_too_large"
+              : "live_response_invalid";
+        }
+      } catch (code) {
+        this.check(attempt);
+        timings.mark("realtime");
+        realtimeProblem = String(code);
+      }
+
+      if (realtimeProblem && isKeyProblem(realtimeProblem)) {
+        live?.cancel();
+        const recording = await stopped;
+        this.check(attempt);
+        if (!recording || this.silent) return { kind: "nothing" };
+        return { kind: "trouble", code: realtimeProblem };
+      }
+
+      timings.engine = this.effectiveEngine;
+      let problem: string | null = realtimeProblem;
+      if (livePromise) {
+        const liveResult = await livePromise;
+        this.check(attempt);
+        timings.mark("live");
+        if (liveResult.ok) {
+          if (confirmedRealtime !== null) {
+            if (HAS_WORD.test(liveResult.words)) {
+              timings.fallback = false;
+              return await this.polish(confirmedRealtime, attempt, true);
+            }
+          } else if (liveResult.words.trim()) {
+            timings.fallback = true;
+            return await this.polish(liveResult.words.trim(), attempt, false);
+          }
+        } else {
+          problem = liveResult.code;
+        }
+      }
+      const recording = await stopped;
+      this.check(attempt);
+      if (!recording || this.silent) return { kind: "nothing" };
+      if (problem && (check === "never" || isKeyProblem(problem)))
+        return { kind: "trouble", code: problem };
+      if (check === "never") return { kind: "nothing" };
+      const outcome = await this.transcribe(recording, attempt);
+      if (outcome.kind === "words") timings.fallback = true;
+      return outcome;
+    }
+
+    let problem: string | null = null;
     if (live && check === "always") live.cancel();
     else if (live) {
       try {
@@ -272,11 +397,19 @@ export class Dictation {
     }
   }
 
-  private async polish(words: string, attempt: number): Promise<Outcome> {
+  private async polish(
+    words: string,
+    attempt: number,
+    fromRealtime = false,
+  ): Promise<Outcome> {
     this.check(attempt);
     const said = await this.services.personalize(words);
     this.check(attempt);
-    if (!this.preferences.tidy || !decideCleanup(said).run)
+    const decision = decideCleanup(said);
+    const needsTidy = fromRealtime
+      ? decision.reason === "self_correction"
+      : decision.run;
+    if (!this.preferences.tidy || !needsTidy)
       return { kind: "words", text: said, original: null };
     const profile = await this.profile;
     this.check(attempt);
@@ -289,7 +422,10 @@ export class Dictation {
         "cleanup_timeout",
       );
       this.check(attempt);
-      if (usableTidying(result)) tidied = result.trim();
+      if (usableTidying(result)) {
+        tidied = result.trim();
+        this.timings.tidied = true;
+      }
     } catch {
       this.check(attempt);
       // The words are fine the way they were said.

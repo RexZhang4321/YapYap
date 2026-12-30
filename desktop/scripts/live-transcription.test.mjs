@@ -3,12 +3,19 @@ import test from "node:test";
 import { LiveTranscription, MAX_LIVE_QUEUE_BYTES } from "../src/liveTranscription.ts";
 import { FakeClock, settle } from "./fakes.mjs";
 
-function setup(overrides = {}, profile = Promise.resolve("general")) {
+function setup(
+  overrides = {},
+  profile = Promise.resolve("general"),
+  engine = "today",
+) {
   const calls = [];
   const clock = new FakeClock();
   let receive;
   const provider = {
-    async start(id, events, kind) { calls.push(["start", id, kind]); receive = events; },
+    async start(id, events, kind, selectedEngine) {
+      calls.push(["start", id, kind, selectedEngine]);
+      receive = events;
+    },
     async append(id, audio) { calls.push(["append", id, audio]); },
     async finish(id) { calls.push(["finish", id]); },
     async cancel(id) { calls.push(["cancel", id]); },
@@ -16,7 +23,14 @@ function setup(overrides = {}, profile = Promise.resolve("general")) {
     ...overrides,
   };
   let changes = 0;
-  const live = new LiveTranscription(provider, () => changes++, clock, profile, () => "one");
+  const live = new LiveTranscription(
+    provider,
+    () => changes++,
+    clock,
+    profile,
+    engine,
+    () => "one",
+  );
   return {
     live, calls, clock,
     changes: () => changes,
@@ -142,6 +156,17 @@ test("silence from the connection counts from the last sign of life", async () =
   assert.equal(s.names().at(-1), "cancel");
 });
 
+test("empty deltas are ignored and cannot extend the quiet timer", async () => {
+  const s = setup();
+  await settle();
+  const finished = assert.rejects(s.live.finish(2500), (code) => code === "live_timeout");
+  await s.clock.advance(2000);
+  s.event({ kind: "delta", itemId: "a", text: "" });
+  await s.clock.advance(600);
+  await finished;
+  assert.equal(s.names().at(-1), "cancel");
+});
+
 test("late or foreign events change nothing", async () => {
   const s = setup();
   await settle();
@@ -210,4 +235,12 @@ test("finishing before the app profile arrives still sends queued audio and retu
   s.event({ kind: "closed" });
   await done;
   assert.equal(words, "Hello.");
+});
+
+test("passes the selected engine through to provider.start", async () => {
+  for (const engine of ["today", "realtime-mini", "realtime"]) {
+    const s = setup({}, Promise.resolve("code"), engine);
+    await settle();
+    assert.deepEqual(s.calls, [["start", "one", "code", engine]]);
+  }
 });

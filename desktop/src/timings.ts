@@ -1,5 +1,8 @@
+import type { Engine } from "./preferences.ts";
+
 // How long each step took after the user stopped talking. Kept in memory only.
-export type Step = "closing" | "live" | "recording" | "tidying" | "pasting";
+export type Step =
+  "closing" | "realtime" | "live" | "recording" | "tidying" | "pasting";
 
 export interface StepTime {
   step: Step;
@@ -10,6 +13,12 @@ export class Timings {
   readonly steps: StepTime[] = [];
   /** From letting go to the paste. Null when nothing was pasted. */
   total: number | null = null;
+  /** Which speech engine was chosen for this dictation. */
+  engine: Engine = "today";
+  /** Whether a realtime choice fell back to today's models. */
+  fallback = false;
+  /** Whether clean-up returned usable text that was used. */
+  tidied = false;
   private readonly from: number;
   private last: number;
   private skipped = 0;

@@ -82,6 +82,7 @@ const PASTE_PATIENCE = 15_000;
 /** Longer recordings without words are worth keeping. */
 const WORTH_KEEPING_S = 5;
 const MAX_ENTRIES = 10;
+const MAX_RECENT = 5;
 /** Unpasted words older than this don't hold up quitting. */
 const UNFINISHED_MS = 10 * 60_000;
 const SELF = "insertion_self_focused";
@@ -98,6 +99,8 @@ export class Dictations {
   notice: Notice | null = null;
   /** The last dictation that was pasted. */
   last: Timings | null = null;
+  /** The newest pasted dictations since YapYap opened (timings only). */
+  recent: Timings[] = [];
   /** When the overlay may stop showing the tick. */
   doneUntil = 0;
   /** Kept recordings that are being tried again. */
@@ -449,6 +452,7 @@ export class Dictations {
 
   discard(dictation: Dictation): void {
     this.kept = this.kept.filter((item) => item.dictation !== dictation);
+    this.remove(dictation);
     dictation.cancel();
     this.around.log("Recording discarded");
     this.around.changed();
@@ -491,15 +495,26 @@ export class Dictations {
   }
 
   private async place(dictation: Dictation, entry: Entry): Promise<void> {
+    if (!this.active.includes(dictation)) return;
     let refusal = (await this.places.get(dictation.id)) ?? null;
+    if (!this.active.includes(dictation)) return;
     // There was no good place when they started. There may be one by now.
-    if (refusal !== null && !this.typedHere(refusal, entry))
+    if (refusal !== null && !this.typedHere(refusal, entry)) {
       refusal = await this.remember(dictation.id, false);
-    if (refusal === null) refusal = await this.paste(entry);
-    if (entry.placed || this.typedHere(refusal, entry)) {
+      if (!this.active.includes(dictation)) return;
+    }
+    if (refusal === null) {
+      if (!this.active.includes(dictation)) return;
+      refusal = await this.paste(entry);
+    }
+    if (
+      entry.placed ||
+      (this.active.includes(dictation) && this.typedHere(refusal, entry))
+    ) {
       dictation.timings.mark("pasting");
       dictation.timings.finish();
       this.last = dictation.timings;
+      this.recent = [dictation.timings, ...this.recent].slice(0, MAX_RECENT);
       this.around.log(
         `Pasted ${Math.round(this.last.total ?? 0)} ms after letting go`,
       );
@@ -563,13 +578,19 @@ export class Dictations {
     this.pastingAgain = true;
     this.around.changed();
     let refusal = await this.remember(id, true);
+    if (!this.entries.includes(entry)) {
+      this.pastingAgain = false;
+      this.around.changed();
+      return;
+    }
     if (refusal === null) refusal = await this.paste(entry);
     else this.typedHere(refusal, entry);
     this.pastingAgain = false;
     if (entry.placed) {
       this.around.log("Pasted after asking again");
       this.done();
-    } else if (refusal) this.refused(entry, refusal);
+    } else if (refusal && this.entries.includes(entry))
+      this.refused(entry, refusal);
     this.around.changed();
   }
 
@@ -632,7 +653,8 @@ export class Dictations {
 
   private logFinish(dictation: Dictation) {
     const seconds = (this.clock.now() - dictation.pressedAt) / 1000;
-    const { connected, warm, firstWords } = dictation.live?.startup ?? {};
+    const { connected, warm, firstWords } =
+      dictation.live?.startup ?? dictation.realtime?.startup ?? {};
     const live = [
       typeof connected === "number" &&
         `connected after ${connected} ms${warm ? ", kept ready" : ""}`,
