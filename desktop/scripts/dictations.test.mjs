@@ -3,7 +3,7 @@ import test from "node:test";
 import { PROFILE_PATIENCE } from "../src/dictation.ts";
 import { DONE_MS, ESCAPE_MS, STALLED_MS, STILL_WORKING_MS } from "../src/dictations.ts";
 import { defaultPreferences } from "../src/preferences.ts";
-import { open, room, settle } from "./fakes.mjs";
+import { open, room, settle, wav } from "./fakes.mjs";
 
 const refused = (message) => ({
   pasteAttempted: false,
@@ -959,6 +959,147 @@ test("stop waiting while stalled then Try again runs one upload and one result",
     w2.app.dictations.entries.map((entry) => entry.text),
     ["um fresh attempt"],
   );
+});
+
+test("stop waiting while capture is closing keeps the recording for every check mode", async () => {
+  for (const check of ["never", "needed", "always"]) {
+    const w = await open({ preferences: { welcomed: true, check } });
+    const closing = w.native.hold("capture.stop");
+    await w.talk();
+    await w.clock.advance(STALLED_MS + 100);
+    w.app.dictations.stopWaiting();
+    await settle();
+    const { receive, frames } = w.native.microphone;
+    closing.answer({ frameCount: frames, sampleRate: 48_000 });
+    receive({ type: "flushed" });
+    await settle();
+
+    assert.deepEqual(
+      w.app.dictations.kept.map((kept) => kept.code),
+      ["stopped"],
+      check,
+    );
+    assert.equal(w.native.count("transcribe"), 0, check);
+
+    await w.app.dictations.retry();
+    await settle();
+    assert.equal(w.native.count("transcribe"), 1, check);
+    assert.equal(w.app.dictations.entries.length, 1, check);
+  }
+});
+
+test("stop waiting while WAV extraction is pending keeps the recording for every check mode", async () => {
+  for (const check of ["never", "needed", "always"]) {
+    const w = await open({ preferences: { welcomed: true, check } });
+    w.native.reply("live.finish", () => {});
+    const extracting = w.native.hold("capture.wav");
+    await w.talk();
+    // Keep the live connection alive past STALLED_MS so stopWaiting cancels it
+    // while WAV extraction is still pending.
+    for (let elapsed = 0; elapsed < STALLED_MS; elapsed += 2000) {
+      await w.clock.advance(2000);
+      if (check !== "always") await w.hears("still coming");
+    }
+    await w.clock.advance(100);
+    w.app.dictations.stopWaiting();
+    await settle();
+    extracting.answer(wav());
+    await settle();
+
+    assert.deepEqual(
+      w.app.dictations.kept.map((kept) => kept.code),
+      ["stopped"],
+      check,
+    );
+    assert.equal(w.native.count("transcribe"), 0, check);
+
+    await w.app.dictations.retry();
+    await settle();
+    assert.equal(w.native.count("transcribe"), 1, check);
+    assert.equal(w.app.dictations.entries.length, 1, check);
+  }
+});
+
+test("Esc after stopWaiting while capture is still closing drops everything", async () => {
+  const w = await open({ preferences: { welcomed: true, check: "always" } });
+  const closing = w.native.hold("capture.stop");
+  await w.talk();
+  await w.clock.advance(1000);
+  w.app.dictations.stopWaiting();
+  await settle();
+  await w.press("Escape");
+  const { receive, frames } = w.native.microphone;
+  closing.answer({ frameCount: frames, sampleRate: 48_000 });
+  receive({ type: "flushed" });
+  await settle();
+
+  assert.deepEqual(w.app.dictations.kept, []);
+  assert.equal(w.native.count("transcribe"), 0);
+  assert.deepEqual(w.app.dictations.entries, []);
+});
+
+test("calling stopWaiting twice while capture is closing keeps one recording", async () => {
+  const w = await open({ preferences: { welcomed: true, check: "always" } });
+  const closing = w.native.hold("capture.stop");
+  await w.talk();
+  await w.clock.advance(STALLED_MS + 100);
+  w.app.dictations.stopWaiting();
+  w.app.dictations.stopWaiting();
+  await settle();
+  const { receive, frames } = w.native.microphone;
+  closing.answer({ frameCount: frames, sampleRate: 48_000 });
+  receive({ type: "flushed" });
+  await settle();
+
+  assert.deepEqual(
+    w.app.dictations.kept.map((kept) => kept.code),
+    ["stopped"],
+  );
+  assert.equal(w.native.count("transcribe"), 0);
+});
+
+test("Esc or stopWaiting during WAV conversion sends no upload, and Try again uploads once", async (t) => {
+  const original = Blob.prototype.arrayBuffer;
+  const escPending = Promise.withResolvers();
+  t.mock.method(Blob.prototype, "arrayBuffer", () => escPending.promise);
+  const w = await open({ preferences: { welcomed: true, check: "always" } });
+  await w.talk();
+  await w.press("Escape");
+  escPending.resolve(wav().buffer);
+  await settle();
+  assert.equal(w.native.count("transcribe"), 0);
+
+  const stopPending = Promise.withResolvers();
+  let hold = true;
+  t.mock.method(Blob.prototype, "arrayBuffer", function () {
+    return hold ? stopPending.promise : original.call(this);
+  });
+  const w2 = await open({ preferences: { welcomed: true, check: "always" } });
+  await w2.talk();
+  await w2.clock.advance(STALLED_MS + 100);
+  w2.app.dictations.stopWaiting();
+  await settle();
+  hold = false;
+  stopPending.resolve(wav().buffer);
+  await settle();
+  assert.equal(w2.native.count("transcribe"), 0);
+  assert.deepEqual(
+    w2.app.dictations.kept.map((kept) => kept.code),
+    ["stopped"],
+  );
+
+  await w2.app.dictations.retry();
+  await settle();
+  assert.equal(w2.native.count("transcribe"), 1);
+  assert.equal(w2.app.dictations.entries.length, 1);
+});
+
+test("a normal full-recording dictation passes the full WAV bytes to transcribe", async () => {
+  const w = await open({ preferences: { welcomed: true, check: "always" } });
+  await w.talk();
+  const [call] = w.native.calls.filter((item) => item.name === "transcribe");
+  assert.ok(call.args[0] instanceof Uint8Array);
+  assert.deepEqual(call.args[0], wav());
 });
 
 test("a busy connection to OpenAI is tried again for a while", async () => {
