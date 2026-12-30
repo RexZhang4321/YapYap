@@ -80,7 +80,7 @@ export function Dev() {
         hint={
           recent.length === 0
             ? "Nothing yet since YapYap opened."
-            : "Newest five since YapYap opened."
+            : "The newest five that were pasted right away."
         }
         below={
           recent.length > 0 && (

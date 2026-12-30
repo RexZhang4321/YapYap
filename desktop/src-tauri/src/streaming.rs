@@ -35,6 +35,9 @@ const WARM_REFRESH: Duration = Duration::from_secs(10 * 60);
 const WARM_PING: Duration = Duration::from_secs(10);
 /// Wall-clock age after which a warm socket is not trusted (sleep, network change).
 const WARM_STALE: Duration = Duration::from_secs(25);
+/// A warm socket must stay up this long (or serve a dictation) before
+/// clearing earlier failure back-off.
+const WARM_HEALTHY: Duration = Duration::from_secs(60);
 const WARM_HANDOFF: Duration = Duration::from_millis(250);
 const WARM_RETRY_MAX: Duration = Duration::from_secs(10 * 60);
 
@@ -232,7 +235,7 @@ pub fn start_live_stream(
         let id = worker.id.clone();
         let emit = |event: LiveEvent| {
             if event.kind == "ready" {
-                slot(kind).reset_retry();
+                slot(kind).note_dictation_ready();
             }
             events
                 .send(event)
@@ -591,29 +594,49 @@ fn parse_realtime_event(value: &Value) -> Result<RealtimeServerEvent, String> {
                     _ => "live_response_invalid".into(),
                 });
             }
+            let output = match response.get("output") {
+                None | Some(Value::Null) => return Ok(RealtimeServerEvent::ResponseDone(None)),
+                Some(Value::Array(items)) if items.is_empty() => {
+                    return Ok(RealtimeServerEvent::ResponseDone(None));
+                }
+                Some(Value::Array(items)) => items,
+                Some(_) => return Err("live_response_invalid".into()),
+            };
             let mut extracted = String::new();
             let mut found_text = false;
-            if let Some(items) = response.get("output").and_then(|v| v.as_array()) {
-                for item in items {
-                    if item.get("type").and_then(|v| v.as_str()) == Some("message")
-                        && item.get("role").and_then(|v| v.as_str()) == Some("assistant")
-                    {
-                        if let Some(parts) = item.get("content").and_then(|v| v.as_array()) {
-                            for part in parts {
-                                if part.get("type").and_then(|v| v.as_str()) == Some("output_text")
-                                {
-                                    if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
-                                        found_text = true;
-                                        extracted.push_str(text);
-                                    }
-                                }
+            for item in output {
+                if item.get("type").and_then(|v| v.as_str()) == Some("message")
+                    && item.get("role").and_then(|v| v.as_str()) == Some("assistant")
+                {
+                    if let Some(item_status) = item.get("status").filter(|v| !v.is_null()) {
+                        match item_status.as_str() {
+                            Some("completed") => {}
+                            Some("incomplete" | "cancelled") => {
+                                return Err("live_incomplete".into());
                             }
+                            _ => return Err("live_response_invalid".into()),
+                        }
+                    }
+                    let parts = item
+                        .get("content")
+                        .and_then(|v| v.as_array())
+                        .ok_or("live_response_invalid")?;
+                    for part in parts {
+                        if part.get("type").and_then(|v| v.as_str()) == Some("output_text") {
+                            let text = part
+                                .get("text")
+                                .and_then(|v| v.as_str())
+                                .ok_or("live_response_invalid")?;
+                            found_text = true;
+                            extracted.push_str(text);
                         }
                     }
                 }
             }
-            let text = found_text.then_some(extracted);
-            Ok(RealtimeServerEvent::ResponseDone(text))
+            if !found_text {
+                return Err("live_response_invalid".into());
+            }
+            Ok(RealtimeServerEvent::ResponseDone(Some(extracted)))
         }
         Some("error") => Err(classify_api_error(
             value["error"]["code"].as_str().unwrap_or(""),
@@ -723,9 +746,11 @@ async fn configure<S: AsyncRead + AsyncWrite + Unpin>(
 enum Kept {
     /// Handed to a dictation.
     Taken,
-    /// Old enough to replace before the provider expires it.
+    /// Planned refresh: age limit reached. Reconnect at once.
     Refresh,
-    /// Closed, failed, or no longer wanted.
+    /// Unexpected close, ping failure, or socket error. Counts as a failure.
+    Failed,
+    /// No longer wanted.
     Dropped,
 }
 
@@ -768,16 +793,16 @@ async fn keep_warm<S: AsyncRead + AsyncWrite + Unpin>(
                 Some(Ok(Message::Ping(_))) => {
                     mark_alive();
                     if !matches!(timeout(NETWORK_TIMEOUT, socket.flush()).await, Ok(Ok(()))) {
-                        return Kept::Refresh;
+                        return Kept::Failed;
                     }
                 }
                 Some(Ok(Message::Text(_))) => mark_alive(),
-                // Provider closed or the network failed: reconnect later.
-                _ => return Kept::Refresh,
+                // Provider closed or the network failed: back off before retrying.
+                _ => return Kept::Failed,
             },
             _ = ping.tick() => {
                 if !matches!(timeout(NETWORK_TIMEOUT, socket.send(Message::Ping(Default::default()))).await, Ok(Ok(()))) {
-                    return Kept::Refresh;
+                    return Kept::Failed;
                 }
             }
         }
@@ -785,7 +810,7 @@ async fn keep_warm<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 struct Warm<S = Socket> {
-    epoch: u64,
+    generation: u64,
     context: crate::personalization::StreamContext,
     take: oneshot::Sender<oneshot::Sender<S>>,
     alive: Arc<Mutex<SystemTime>>,
@@ -823,13 +848,98 @@ impl RetryState {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum AfterWarm {
+    ReconnectNow,
+    RetryAfter(Duration),
+    Stop,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SlotControl {
+    generation: u64,
+    warming_gen: Option<u64>,
+    retry: RetryState,
+}
+
+impl SlotControl {
+    fn try_begin_warm(&mut self, now: Instant) -> Option<u64> {
+        if self.warming_gen == Some(self.generation) || !self.retry.can_try(now) {
+            return None;
+        }
+        self.warming_gen = Some(self.generation);
+        Some(self.generation)
+    }
+
+    fn finish_connect_err(
+        &mut self,
+        generation: u64,
+        code: &str,
+        now: Instant,
+    ) -> Option<Duration> {
+        if self.warming_gen == Some(generation) {
+            self.warming_gen = None;
+        }
+        if generation != self.generation {
+            return None;
+        }
+        self.retry.record_failure(code, now)
+    }
+
+    fn accept_connected(&mut self, generation: u64, wanted: bool) -> bool {
+        if self.warming_gen == Some(generation) {
+            self.warming_gen = None;
+        }
+        generation == self.generation && wanted
+    }
+
+    fn finish_kept(
+        &mut self,
+        generation: u64,
+        kept: Kept,
+        uptime: Duration,
+        now: Instant,
+    ) -> AfterWarm {
+        if generation != self.generation {
+            return AfterWarm::Stop;
+        }
+        match kept {
+            Kept::Refresh => {
+                if uptime >= WARM_HEALTHY {
+                    self.retry.reset();
+                }
+                AfterWarm::ReconnectNow
+            }
+            Kept::Failed => {
+                if uptime >= WARM_HEALTHY {
+                    self.retry.reset();
+                }
+                match self.retry.record_failure("live_disconnected", now) {
+                    Some(delay) => AfterWarm::RetryAfter(delay),
+                    None => AfterWarm::Stop,
+                }
+            }
+            Kept::Taken | Kept::Dropped => AfterWarm::Stop,
+        }
+    }
+
+    fn bump_generation(&mut self) {
+        self.generation = self.generation.saturating_add(1);
+        self.warming_gen = None;
+        self.retry.reset();
+    }
+
+    fn note_dictation_ready(&mut self) {
+        self.retry.reset();
+    }
+}
+
 /// One pre-warmed slot per `StreamKind`. No audio is ever sent on an idle
 /// socket until a dictation takes it.
 struct WarmSlot<S = Socket> {
     warm: Mutex<Option<Warm<S>>>,
     wanted: AtomicBool,
-    warming: AtomicBool,
-    retry: Mutex<RetryState>,
+    control: Mutex<SlotControl>,
 }
 
 impl<S> WarmSlot<S> {
@@ -837,32 +947,55 @@ impl<S> WarmSlot<S> {
         Self {
             warm: Mutex::new(None),
             wanted: AtomicBool::new(false),
-            warming: AtomicBool::new(false),
-            retry: Mutex::new(RetryState {
-                failures: 0,
-                not_before: None,
-                stopped: false,
+            control: Mutex::new(SlotControl {
+                generation: 0,
+                warming_gen: None,
+                retry: RetryState {
+                    failures: 0,
+                    not_before: None,
+                    stopped: false,
+                },
             }),
         }
     }
 
-    fn can_prewarm(&self, now: Instant) -> bool {
-        self.retry
-            .lock()
-            .ok()
-            .is_some_and(|retry| retry.can_try(now))
+    fn generation(&self) -> u64 {
+        self.control.lock().map(|c| c.generation).unwrap_or(0)
     }
 
-    fn record_failure(&self, code: &str, now: Instant) -> Option<Duration> {
-        self.retry
-            .lock()
-            .ok()
-            .and_then(|mut retry| retry.record_failure(code, now))
+    fn try_begin_warm(&self, now: Instant) -> Option<u64> {
+        self.control.lock().ok()?.try_begin_warm(now)
     }
 
-    fn reset_retry(&self) {
-        if let Ok(mut retry) = self.retry.lock() {
-            retry.reset();
+    fn finish_connect_err(&self, generation: u64, code: &str, now: Instant) -> Option<Duration> {
+        self.control
+            .lock()
+            .ok()
+            .and_then(|mut c| c.finish_connect_err(generation, code, now))
+    }
+
+    fn finish_kept(
+        &self,
+        generation: u64,
+        kept: Kept,
+        uptime: Duration,
+        now: Instant,
+    ) -> AfterWarm {
+        self.control
+            .lock()
+            .map(|mut c| c.finish_kept(generation, kept, uptime, now))
+            .unwrap_or(AfterWarm::Stop)
+    }
+
+    fn bump_generation(&self) {
+        if let Ok(mut control) = self.control.lock() {
+            control.bump_generation();
+        }
+    }
+
+    fn note_dictation_ready(&self) {
+        if let Ok(mut control) = self.control.lock() {
+            control.note_dictation_ready();
         }
     }
 
@@ -881,9 +1014,10 @@ impl<S> WarmSlot<S> {
             .unwrap_or(false)
     }
 
-    async fn take(&self, current_epoch: u64) -> Option<(S, crate::personalization::StreamContext)> {
+    async fn take(&self) -> Option<(S, crate::personalization::StreamContext)> {
+        let current_gen = self.generation();
         let warm = self.warm.lock().ok()?.take()?;
-        if warm.epoch != current_epoch {
+        if warm.generation != current_gen {
             return None;
         }
         let alive = *warm.alive.lock().ok()?;
@@ -898,8 +1032,6 @@ impl<S> WarmSlot<S> {
 }
 
 static SLOTS: [WarmSlot; 3] = [WarmSlot::new(), WarmSlot::new(), WarmSlot::new()];
-/// Bumped when the key changes, so sockets opened with an old key are discarded.
-static EPOCH: AtomicU64 = AtomicU64::new(0);
 /// The user has used the keyboard or mouse recently (see `watch_user_activity`).
 static USER_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Streams in progress; the next connections are opened only after they end.
@@ -955,7 +1087,7 @@ fn discard_all_warm() {
 }
 
 async fn take_warm(kind: StreamKind) -> Option<(Socket, crate::personalization::StreamContext)> {
-    slot(kind).take(EPOCH.load(Ordering::Acquire)).await
+    slot(kind).take().await
 }
 
 /// Permanent failures stop retrying until the key or preference changes.
@@ -987,12 +1119,12 @@ fn prewarm_kind(kind: StreamKind) {
         || !USER_ACTIVE.load(Ordering::Acquire)
         || ACTIVE.load(Ordering::Acquire) > 0
         || entry.available()
-        || !entry.can_prewarm(Instant::now())
-        || entry.warming.swap(true, Ordering::AcqRel)
     {
         return;
     }
-    let epoch = EPOCH.load(Ordering::Acquire);
+    let Some(generation) = entry.try_begin_warm(Instant::now()) else {
+        return;
+    };
     tauri::async_runtime::spawn(async move {
         let entry = slot(kind);
         let connected = async {
@@ -1001,52 +1133,58 @@ fn prewarm_kind(kind: StreamKind) {
             Ok::<_, String>((socket, context))
         }
         .await;
-        let (socket, context) = match connected {
+        let (mut socket, context) = match connected {
             Ok(connected) => connected,
             Err(code) => {
-                if EPOCH.load(Ordering::Acquire) != epoch {
-                    // The key changed while connecting; start over with the new one.
-                    entry.warming.store(false, Ordering::Release);
-                    prewarm_kind(kind);
-                } else {
-                    // Record back-off or permanent stop BEFORE releasing `warming`,
-                    // so the 1 s activity poll cannot start another attempt early.
-                    let delay = entry.record_failure(&code, Instant::now());
-                    entry.warming.store(false, Ordering::Release);
-                    if let Some(delay) = delay {
-                        tokio::time::sleep(delay).await;
-                        if EPOCH.load(Ordering::Acquire) == epoch {
-                            prewarm_kind(kind);
-                        }
+                if let Some(delay) = entry.finish_connect_err(generation, &code, Instant::now()) {
+                    tokio::time::sleep(delay).await;
+                    if entry.generation() == generation {
+                        prewarm_kind(kind);
                     }
                 }
                 return;
             }
         };
-        entry.reset_retry();
         let (take, requests) = oneshot::channel();
         let alive = Arc::new(Mutex::new(SystemTime::now()));
-        {
-            let Ok(mut warm) = entry.warm.lock() else {
-                entry.warming.store(false, Ordering::Release);
+        let accepted = {
+            let (Ok(mut control), Ok(mut warm)) = (entry.control.lock(), entry.warm.lock()) else {
+                let _ = timeout(Duration::from_millis(500), socket.close(None)).await;
                 return;
             };
-            if EPOCH.load(Ordering::Acquire) != epoch || !entry.wanted.load(Ordering::Acquire) {
-                entry.warming.store(false, Ordering::Release);
-                drop(warm);
-                prewarm_kind(kind);
-                return;
+            if control.accept_connected(generation, entry.wanted.load(Ordering::Acquire)) {
+                *warm = Some(Warm {
+                    generation,
+                    context,
+                    take,
+                    alive: alive.clone(),
+                });
+                true
+            } else {
+                false
             }
-            *warm = Some(Warm {
-                epoch,
-                context,
-                take,
-                alive: alive.clone(),
-            });
-            entry.warming.store(false, Ordering::Release);
+        };
+        if !accepted {
+            let _ = timeout(Duration::from_millis(500), socket.close(None)).await;
+            return;
         }
-        if keep_warm(socket, requests, alive, WARM_REFRESH, WARM_PING).await == Kept::Refresh {
-            prewarm_kind(kind);
+        let started = Instant::now();
+        let kept = keep_warm(socket, requests, alive, WARM_REFRESH, WARM_PING).await;
+        let now = Instant::now();
+        match entry.finish_kept(
+            generation,
+            kept,
+            now.saturating_duration_since(started),
+            now,
+        ) {
+            AfterWarm::ReconnectNow => prewarm_kind(kind),
+            AfterWarm::RetryAfter(delay) => {
+                tokio::time::sleep(delay).await;
+                if entry.generation() == generation {
+                    prewarm_kind(kind);
+                }
+            }
+            AfterWarm::Stop => {}
         }
     });
 }
@@ -1061,11 +1199,10 @@ fn apply_wanted<S>(slots: &[WarmSlot<S>; 3], engines: &[String]) -> Result<[bool
         let want = wanted[kind.index()];
         let entry = &slots[kind.index()];
         let prev = entry.wanted.swap(want, Ordering::AcqRel);
-        if want {
-            if !prev {
-                entry.reset_retry();
-            }
-        } else {
+        if want != prev {
+            entry.bump_generation();
+        }
+        if !want {
             entry.discard();
         }
     }
@@ -1089,10 +1226,9 @@ pub fn prewarm_live_stream(engines: Vec<String>) -> Result<(), String> {
 /// Called after the saved key changes: sockets authenticated with the old key
 /// are closed, and new ones are opened for each kind still wanted.
 pub(crate) fn key_changed() {
-    EPOCH.fetch_add(1, Ordering::AcqRel);
     for kind in StreamKind::ALL {
         let entry = slot(kind);
-        entry.reset_retry();
+        entry.bump_generation();
         entry.discard();
         prewarm_kind(kind);
     }
@@ -1594,7 +1730,7 @@ mod tests {
             Duration::from_secs(60),
         ));
         server.close(None).await.unwrap();
-        assert_eq!(keeper.await.unwrap(), Kept::Refresh);
+        assert_eq!(keeper.await.unwrap(), Kept::Failed);
         let (client, _server) = sockets().await;
         let (take, requests) = oneshot::channel();
         drop(take);
@@ -1676,15 +1812,102 @@ mod tests {
         // Becoming wanted again resets a stopped/backed-off slot; staying wanted keeps it.
         let slots: [WarmSlot<()>; 3] = [WarmSlot::new(), WarmSlot::new(), WarmSlot::new()];
         apply_wanted(&slots, &["today".into()]).unwrap();
-        slots[StreamKind::Live.index()].record_failure("live_model_unavailable", t0);
-        assert!(!slots[StreamKind::Live.index()].can_prewarm(t0 + Duration::from_secs(3600)));
+        let g1 = slots[StreamKind::Live.index()].try_begin_warm(t0).unwrap();
+        assert_eq!(
+            slots[StreamKind::Live.index()].finish_connect_err(g1, "live_model_unavailable", t0),
+            None
+        );
+        assert!(slots[StreamKind::Live.index()]
+            .try_begin_warm(t0 + Duration::from_secs(3600))
+            .is_none());
         // Still wanted: stays stopped.
         apply_wanted(&slots, &["today".into()]).unwrap();
-        assert!(!slots[StreamKind::Live.index()].can_prewarm(t0 + Duration::from_secs(3600)));
+        assert!(slots[StreamKind::Live.index()]
+            .try_begin_warm(t0 + Duration::from_secs(3600))
+            .is_none());
         // Turned off then wanted again: resets retry state.
         apply_wanted(&slots, &[]).unwrap();
         apply_wanted(&slots, &["today".into()]).unwrap();
-        assert!(slots[StreamKind::Live.index()].can_prewarm(t0));
+        assert!(slots[StreamKind::Live.index()].try_begin_warm(t0).is_some());
+    }
+
+    #[test]
+    fn background_socket_refresh_vs_unexpected_close_and_generation_isolation() {
+        let t0 = Instant::now();
+        let mut control = SlotControl::default();
+
+        // 2a. Immediate close after configuring (uptime < WARM_HEALTHY) backs off
+        // and does NOT reset the failure streak across repeated quick drops.
+        let g = control.try_begin_warm(t0).unwrap();
+        assert!(control.accept_connected(g, true));
+        assert_eq!(
+            control.finish_kept(g, Kept::Failed, Duration::from_secs(1), t0),
+            AfterWarm::RetryAfter(Duration::from_secs(15))
+        );
+        assert!(control
+            .try_begin_warm(t0 + Duration::from_secs(14))
+            .is_none());
+        let t1 = t0 + Duration::from_secs(15);
+        assert_eq!(control.try_begin_warm(t1), Some(g));
+        assert!(control.accept_connected(g, true));
+        assert_eq!(
+            control.finish_kept(g, Kept::Failed, Duration::from_secs(2), t1),
+            AfterWarm::RetryAfter(Duration::from_secs(30))
+        );
+
+        // Planned refresh after staying healthy resets failures and reconnects at once.
+        let t2 = t1 + Duration::from_secs(30);
+        assert_eq!(control.try_begin_warm(t2), Some(g));
+        assert!(control.accept_connected(g, true));
+        assert_eq!(
+            control.finish_kept(g, Kept::Refresh, WARM_HEALTHY, t2 + WARM_HEALTHY),
+            AfterWarm::ReconnectNow
+        );
+        assert_eq!(control.retry.failures, 0);
+
+        // Unexpected close after staying healthy resets prior streak, then backs off from 15 s.
+        let t3 = t2 + WARM_HEALTHY;
+        assert_eq!(control.try_begin_warm(t3), Some(g));
+        assert!(control.accept_connected(g, true));
+        assert_eq!(
+            control.finish_kept(g, Kept::Failed, WARM_HEALTHY, t3 + WARM_HEALTHY),
+            AfterWarm::RetryAfter(Duration::from_secs(15))
+        );
+
+        // Dictation reaching ready clears back-off/stopped state.
+        control.note_dictation_ready();
+        assert_eq!(control.retry.failures, 0);
+        assert!(control.retry.can_try(t3));
+
+        // 2b. Switching mini -> full -> mini while the first mini connect is still opening:
+        // stale generation's late permanent failure or late socket cannot touch the new slot.
+        let slots: [WarmSlot<()>; 3] = [WarmSlot::new(), WarmSlot::new(), WarmSlot::new()];
+        let mini = &slots[StreamKind::RealtimeMini.index()];
+        apply_wanted(&slots, &["realtime-mini".into()]).unwrap();
+        let gen1 = mini.try_begin_warm(t0).unwrap();
+
+        // Switch mini -> full -> mini while gen1 is still in flight.
+        apply_wanted(&slots, &["realtime".into()]).unwrap();
+        apply_wanted(&slots, &["realtime-mini".into()]).unwrap();
+        let gen3 = mini.try_begin_warm(t0).unwrap();
+        assert!(gen3 > gen1);
+
+        // Late permanent failure from gen1 must NOT stop mini or clear gen3's warming state.
+        assert_eq!(mini.finish_connect_err(gen1, "live_unauthorized", t0), None);
+        assert!(!mini.control.lock().unwrap().retry.stopped);
+        assert_eq!(mini.control.lock().unwrap().warming_gen, Some(gen3));
+        // Late socket from gen1 must be rejected so caller closes it.
+        assert!(!mini.control.lock().unwrap().accept_connected(gen1, true));
+        // Late keep_warm end from gen1 must be ignored.
+        assert_eq!(
+            mini.finish_kept(gen1, Kept::Failed, Duration::from_secs(1), t0),
+            AfterWarm::Stop
+        );
+        assert_eq!(mini.control.lock().unwrap().retry.failures, 0);
+
+        // Key change bumps generation and invalidates gen3 too.
+        mini.bump_generation();
+        assert!(!mini.control.lock().unwrap().accept_connected(gen3, true));
     }
 
     async fn sockets() -> (
@@ -1982,6 +2205,88 @@ mod tests {
                 expected
             );
         }
+
+        // Assistant message with its own status=incomplete inside a completed response is rejected.
+        assert_eq!(
+            parse_realtime_event(&json!({
+                "type": "response.done",
+                "response": {
+                    "status": "completed",
+                    "output": [
+                        {
+                            "type": "message",
+                            "role": "assistant",
+                            "status": "completed",
+                            "content": [{"type": "output_text", "text": "Part one."}]
+                        },
+                        {
+                            "type": "message",
+                            "role": "assistant",
+                            "status": "incomplete",
+                            "content": [{"type": "output_text", "text": "Cut off"}]
+                        }
+                    ]
+                }
+            }))
+            .unwrap_err(),
+            "live_incomplete"
+        );
+
+        // Malformed output_text part (missing or non-string text) is rejected rather than skipped.
+        assert_eq!(
+            parse_realtime_event(&json!({
+                "type": "response.done",
+                "response": {
+                    "status": "completed",
+                    "output": [{
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [
+                            {"type": "output_text", "text": "Part one."},
+                            {"type": "output_text", "text": 42}
+                        ]
+                    }]
+                }
+            }))
+            .unwrap_err(),
+            "live_response_invalid"
+        );
+
+        // Non-empty output without any output_text (e.g. refusal) fails rather than falling back
+        // to output_text.done; missing or empty output returns ResponseDone(None).
+        assert_eq!(
+            parse_realtime_event(&json!({
+                "type": "response.done",
+                "response": {
+                    "status": "completed",
+                    "output": [{
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "refusal", "refusal": "cannot comply"}]
+                    }]
+                }
+            }))
+            .unwrap_err(),
+            "live_response_invalid"
+        );
+        assert_eq!(
+            parse_realtime_event(&json!({
+                "type": "response.done",
+                "response": { "status": "completed", "output": [] }
+            }))
+            .unwrap(),
+            RealtimeServerEvent::ResponseDone(None)
+        );
+        assert_eq!(
+            parse_realtime_event(&json!({
+                "type": "response.done",
+                "response": { "status": "completed" }
+            }))
+            .unwrap(),
+            RealtimeServerEvent::ResponseDone(None)
+        );
         assert_eq!(
             parse_realtime_event(&json!({
                 "type": "response.done",
@@ -2389,7 +2694,7 @@ mod tests {
     async fn warm_slots_are_independent_per_kind_and_switching_drops_only_old_kind() {
         type MockSocket = WebSocketStream<tokio::io::DuplexStream>;
         let slots: [WarmSlot<MockSocket>; 3] = [WarmSlot::new(), WarmSlot::new(), WarmSlot::new()];
-        let put = |kind: StreamKind, epoch: u64, socket: MockSocket| {
+        let put = |kind: StreamKind, generation: u64, socket: MockSocket| {
             let (take, requests) = oneshot::channel();
             let alive = Arc::new(Mutex::new(SystemTime::now()));
             let keeper = tokio::spawn(keep_warm(
@@ -2400,7 +2705,7 @@ mod tests {
                 Duration::from_secs(60),
             ));
             *slots[kind.index()].warm.lock().unwrap() = Some(Warm {
-                epoch,
+                generation,
                 context: crate::personalization::StreamContext::default(),
                 take,
                 alive,
@@ -2417,10 +2722,13 @@ mod tests {
             .wanted
             .load(Ordering::Acquire));
 
+        apply_wanted(&slots, &["today".into(), "realtime-mini".into()]).unwrap();
+        let live_gen = slots[StreamKind::Live.index()].generation();
+        let mini_gen = slots[StreamKind::RealtimeMini.index()].generation();
         let (live_client, _live_server) = sockets().await;
         let (mini_client, _mini_server) = sockets().await;
-        let live_keeper = put(StreamKind::Live, 1, live_client);
-        let mini_keeper = put(StreamKind::RealtimeMini, 1, mini_client);
+        let live_keeper = put(StreamKind::Live, live_gen, live_client);
+        let mini_keeper = put(StreamKind::RealtimeMini, mini_gen, mini_client);
 
         // Switching from realtime-mini to realtime (with showWords on) keeps Live warm and drops mini.
         let wanted = apply_wanted(&slots, &["today".into(), "realtime".into()]).unwrap();
@@ -2429,14 +2737,16 @@ mod tests {
         assert!(!slots[StreamKind::RealtimeMini.index()].available());
         assert!(slots[StreamKind::Live.index()].available());
 
-        // Epoch mismatch (key change) rejects the warm socket.
-        assert!(slots[StreamKind::Live.index()].take(2).await.is_none());
+        // Generation bump (key change) rejects the warm socket.
+        slots[StreamKind::Live.index()].bump_generation();
+        assert!(slots[StreamKind::Live.index()].take().await.is_none());
         assert_eq!(live_keeper.await.unwrap(), Kept::Dropped);
 
-        // Matching epoch hands off the socket for its own kind.
+        // Matching generation hands off the socket for its own kind.
+        let rt_gen = slots[StreamKind::Realtime.index()].generation();
         let (rt_client, _rt_server) = sockets().await;
-        let rt_keeper = put(StreamKind::Realtime, 2, rt_client);
-        assert!(slots[StreamKind::Realtime.index()].take(2).await.is_some());
+        let rt_keeper = put(StreamKind::Realtime, rt_gen, rt_client);
+        assert!(slots[StreamKind::Realtime.index()].take().await.is_some());
         assert_eq!(rt_keeper.await.unwrap(), Kept::Taken);
     }
 

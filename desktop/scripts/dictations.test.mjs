@@ -2032,9 +2032,15 @@ test("Esc or discard while target lookup is pending never pastes or types afterw
   await w4.talk("Old unpasted words.");
   const pendingAgain = w4.native.hold("rememberPlace");
   await w4.tap();
-  // Evict the old entry by pushing 10 newer dictations.
+  // Evict the old entry with 10 short recordings (~400 ms each = 4 s < 5 s lookup timeout)
+  // so rememberPlace in pasteAgain is still pending when the entry is evicted.
   w4.native.reply("rememberPlace", () => {});
-  for (let i = 0; i < 10; i++) await w4.talk(`Newer ${i}.`);
+  for (let i = 0; i < 10; i++) await w4.talk(`Newer ${i}.`, { seconds: 0.4 });
+  assert.equal(
+    w4.app.dictations.pastingAgain,
+    true,
+    "rememberPlace in pasteAgain is still pending when entry is evicted",
+  );
   const pastedBefore = w4.native.pasted.length;
   pendingAgain.answer();
   await settle();
