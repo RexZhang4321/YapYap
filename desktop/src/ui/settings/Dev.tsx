@@ -30,7 +30,7 @@ const modelName: Record<Engine, string> = {
 export function Dev() {
   const app = useApp();
   const groupId = useId();
-  const { engine, tidy } = app.preferences;
+  const { engine, showWords, tidy } = app.preferences;
   const { recent } = app.dictations;
   return (
     <>
@@ -66,11 +66,19 @@ export function Dev() {
                 );
               })}
             </div>
-            {!tidy && (
+            {!tidy ? (
               <p className="problem" role="status">
                 Tidy up what I say is off, so today's models are used until it
                 is on.
               </p>
+            ) : (
+              engine !== "today" &&
+              !showWords && (
+                <p className="problem" role="status">
+                  Show words while I talk is off, so noise without speech can
+                  turn into made-up text.
+                </p>
+              )
             )}
           </>
         }

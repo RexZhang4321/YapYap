@@ -96,12 +96,28 @@ test("Dev tab appears last in dev builds, persists speech model, warns when Tidy
   expect(panelText.toLowerCase()).not.toContain("secret");
   expect(panelText.toLowerCase()).not.toContain("private");
 
-  // Switching Tidy up what I say off shows the explanation on the Dev tab.
+  // Switching Show words while I talk off with a realtime model shows the noise note.
+  await button(page, "Dictation").click();
+  await page.getByRole("switch", { name: "Show words while I talk" }).click();
+  await button(page, "Dev").click();
+  await expect(
+    page.getByText(
+      "Show words while I talk is off, so noise without speech can turn into made-up text.",
+    ),
+  ).toBeVisible();
+
+  // Switching Today's models hides the live-words-off note.
+  await today.check();
+  await expect(page.getByText(/noise without speech/)).toHaveCount(0);
+  await full.check();
+  await expect(page.getByText(/noise without speech/)).toBeVisible();
+
+  // Switching Tidy up what I say off as well shows only the tidying note.
   await button(page, "Dictation").click();
   await page.getByRole("switch", { name: "Tidy up what I say" }).click();
   await button(page, "Dev").click();
   await expect(page.getByText(/Tidy up what I say is off/)).toBeVisible();
-  await full.check();
+  await expect(page.getByText(/noise without speech/)).toHaveCount(0);
   expect((await stored(page)).engine).toBe("realtime");
 
   // Whole-screen layout, contrast, font, and accessible-name check.

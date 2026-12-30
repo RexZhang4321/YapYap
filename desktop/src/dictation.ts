@@ -43,6 +43,7 @@ const TIDY_PATIENCE = 10_000;
 export const PROFILE_PATIENCE = 250;
 const MAX_WORDS = 1024 * 1024;
 const MAX_TIDIED_BYTES = 64 * 1024;
+const HAS_WORD = /[\p{L}\p{N}]/u;
 const STALE = Symbol("stale");
 
 /** These fail the same way however the audio is sent. */
@@ -259,6 +260,7 @@ export class Dictation {
           )
         : null;
 
+      let confirmedRealtime: string | null = null;
       let realtimeProblem: string | null = null;
       try {
         const reply = await realtime.finish(realtimeQuietMs);
@@ -266,12 +268,14 @@ export class Dictation {
         timings.mark("realtime");
         const trimmed = reply.trim();
         if (trimmed && usableTidying(trimmed)) {
-          live?.cancel();
-          timings.engine = this.effectiveEngine;
-          timings.fallback = false;
-          return await this.polish(trimmed, attempt, true);
-        }
-        if (trimmed) {
+          if (!live || HAS_WORD.test(live.text)) {
+            live?.cancel();
+            timings.engine = this.effectiveEngine;
+            timings.fallback = false;
+            return await this.polish(trimmed, attempt, true);
+          }
+          confirmedRealtime = trimmed;
+        } else if (trimmed) {
           realtimeProblem =
             new TextEncoder().encode(trimmed).byteLength > MAX_TIDIED_BYTES
               ? "live_response_too_large"
@@ -292,15 +296,21 @@ export class Dictation {
       }
 
       timings.engine = this.effectiveEngine;
-      timings.fallback = true;
       let problem: string | null = realtimeProblem;
       if (livePromise) {
         const liveResult = await livePromise;
         this.check(attempt);
         timings.mark("live");
         if (liveResult.ok) {
-          if (liveResult.words.trim())
+          if (confirmedRealtime !== null) {
+            if (HAS_WORD.test(liveResult.words)) {
+              timings.fallback = false;
+              return await this.polish(confirmedRealtime, attempt, true);
+            }
+          } else if (liveResult.words.trim()) {
+            timings.fallback = true;
             return await this.polish(liveResult.words.trim(), attempt, false);
+          }
         } else {
           problem = liveResult.code;
         }
@@ -311,7 +321,9 @@ export class Dictation {
       if (problem && (check === "never" || isKeyProblem(problem)))
         return { kind: "trouble", code: problem };
       if (check === "never") return { kind: "nothing" };
-      return this.transcribe(recording, attempt);
+      const outcome = await this.transcribe(recording, attempt);
+      if (outcome.kind === "words") timings.fallback = true;
+      return outcome;
     }
 
     let problem: string | null = null;
