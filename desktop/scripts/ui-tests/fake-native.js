@@ -154,6 +154,8 @@
     cleanup_transcript: ({ text }) => fake.tidied ?? text,
     personalize_transcript: ({ text }) => text,
     capture_dictation_context: () => "general",
+    forget_screen_words: () => {},
+    last_screen_words: () => structuredClone(fake.screenWords),
 
     insert_dictation_text({ text }) {
       fake.pasted.push(text);
@@ -170,6 +172,7 @@
     get_personalization: () => structuredClone(fake.vocabulary),
     save_personalization({ data }) {
       fake.vocabulary = structuredClone(data);
+      if (!data.screenWords) fake.screenWords = null;
       return structuredClone(data);
     },
     forget_learned({ heard, meant }) {
@@ -237,10 +240,12 @@
     tidied: null,
     vocabulary: {
       appContext: true,
+      screenWords: true,
       learnCorrections: true,
       terms: [],
       corrections: [],
     },
+    screenWords: null,
 
     /** Everything the page asked for, without the key. */
     calls: [],

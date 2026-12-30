@@ -18,6 +18,7 @@ export interface StreamingSTT {
     receive: (event: LiveEvent) => void,
     profile: string,
     engine: Engine,
+    sessionId?: string,
   ): Promise<void>;
   append(id: string, audio: Uint8Array): Promise<void>;
   finish(id: string): Promise<void>;
@@ -74,6 +75,7 @@ export class LiveTranscription {
     profile: Promise<string> = Promise.resolve("general"),
     readonly engine: Engine = "today",
     newId: () => string = () => crypto.randomUUID(),
+    private readonly sessionId?: string,
   ) {
     this.id = newId();
     this.began = clock.now();
@@ -87,6 +89,7 @@ export class LiveTranscription {
           (event) => this.receive(event),
           kind,
           this.engine,
+          this.sessionId,
         );
       })
       .catch((code: unknown) => this.fail(String(code)));

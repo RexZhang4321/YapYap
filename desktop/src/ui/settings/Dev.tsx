@@ -32,6 +32,7 @@ export function Dev() {
   const groupId = useId();
   const { engine, showWords, tidy } = app.preferences;
   const { recent } = app.dictations;
+  const screenWords = app.lastScreenWords;
   return (
     <>
       <Option
@@ -109,6 +110,33 @@ export function Dev() {
                 );
               })}
             </ul>
+          )
+        }
+      />
+      <Option
+        name="Words on your screen"
+        hint={
+          !screenWords
+            ? "No screen read yet since YapYap opened."
+            : `${screenWords.words.length} ${screenWords.words.length === 1 ? "word" : "words"} · ${screenWords.charsRead.toLocaleString()} chars read · ${screenWords.tookMs} ms`
+        }
+        below={
+          screenWords && (
+            <>
+              {screenWords.reason && (
+                <p className="hint">{screenWords.reason}</p>
+              )}
+              {screenWords.words.length > 0 && (
+                <ul
+                  className="chips plain"
+                  aria-label="Words picked from the screen"
+                >
+                  {screenWords.words.map((word) => (
+                    <li key={word}>{word}</li>
+                  ))}
+                </ul>
+              )}
+            </>
           )
         }
       />

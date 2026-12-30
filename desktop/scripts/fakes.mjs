@@ -66,10 +66,12 @@ export function fakeNative(clock) {
     recorded: "Let's meet at ten.",
     vocabulary: {
       appContext: true,
+      screenWords: true,
       learnCorrections: true,
       terms: [],
       corrections: [],
     },
+    screenWordsReport: null,
     calls: [],
     pasted: [],
     copied: [],
@@ -114,6 +116,7 @@ export function fakeNative(clock) {
     tidy: (text) => text,
     personalize: (text) => text,
     appProfile: () => "general",
+    forgetScreenWords: () => {},
     rememberPlace: () => {},
     forgetPlace: () => {},
     paste(_id, text) {
@@ -155,6 +158,7 @@ export function fakeNative(clock) {
       return data;
     },
     forgetLearned: () => native.vocabulary,
+    lastScreenWords: () => structuredClone(native.screenWordsReport),
     claimOverlay: () => ({ epoch: 1, revision: 0 }),
     updateOverlay: (snapshot) => void native.overlays.push(snapshot),
     register(shortcut, handler) {
@@ -241,6 +245,7 @@ export function fakeNative(clock) {
     "tidy",
     "personalize",
     "appProfile",
+    "forgetScreenWords",
     "rememberPlace",
     "forgetPlace",
     "paste",

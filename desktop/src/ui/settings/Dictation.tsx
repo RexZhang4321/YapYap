@@ -42,14 +42,27 @@ export function DictationPanel() {
         onChange={(value) => app.setPreferences({ check: value })}
       />
       {app.vocabulary && (
-        <Switch
-          name="Match the app I'm in"
-          hint="Casual in chat, exact in code, with programming terms in coding apps."
-          on={app.vocabulary.appContext}
-          onChange={(on) =>
-            void app.changeVocabulary((data) => ({ ...data, appContext: on }))
-          }
-        />
+        <>
+          <Switch
+            name="Match the app I'm in"
+            hint="Casual in chat, exact in code, with programming terms in coding apps."
+            on={app.vocabulary.appContext}
+            onChange={(on) =>
+              void app.changeVocabulary((data) => ({ ...data, appContext: on }))
+            }
+          />
+          <Switch
+            name="Use words on my screen"
+            hint="Helps with names and code. Only the unusual words are sent to OpenAI."
+            on={app.vocabulary.screenWords}
+            onChange={(on) =>
+              void app.changeVocabulary((data) => ({
+                ...data,
+                screenWords: on,
+              }))
+            }
+          />
+        </>
       )}
       <div className="sends">
         <button
@@ -69,7 +82,16 @@ export function DictationPanel() {
               With Match the app I'm in on, the kind of app you're in, plus
               common programming terms in coding apps.
             </li>
-            <li>Never window titles or what's in the text box.</li>
+            <li>
+              With Use words on my screen on, YapYap reads visible text in the
+              front window on your device when you start talking and sends only
+              up to 40 unusual words (such as names, identifiers and file names)
+              as spelling hints—never surrounding sentences, app names, window
+              titles, password fields, private apps or anything that looks like
+              a secret. Some Chromium or Electron apps keep accessibility
+              enabled until restarted, which may use a little more memory. Turn
+              it off here at any time.
+            </li>
           </ul>
         )}
       </div>

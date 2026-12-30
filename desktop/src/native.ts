@@ -35,6 +35,12 @@ export interface Microphones {
   default: string | null;
   names: string[];
 }
+export interface ScreenWordsReport {
+  words: string[];
+  charsRead: number;
+  tookMs: number;
+  reason: string | null;
+}
 export type Page = "openai-keys" | "openai-billing";
 
 export interface Native {
@@ -58,6 +64,8 @@ export interface Native {
   vocabulary(): Promise<Personalization>;
   saveVocabulary(data: Personalization): Promise<Personalization>;
   forgetLearned(heard: string, meant: string): Promise<Personalization>;
+  /** Dev-build diagnostics for the last dictation's screen read; null in normal builds. */
+  lastScreenWords(): Promise<ScreenWordsReport | null>;
   claimOverlay(): Promise<OverlaySnapshot>;
   updateOverlay(snapshot: OverlaySnapshot): Promise<void>;
   register(
@@ -101,12 +109,13 @@ export const native: Native = {
   },
   dictation: {
     live: {
-      start: (streamId, receive, profile, engine) =>
+      start: (streamId, receive, profile, engine, sessionId) =>
         invoke("start_live_stream", {
           streamId,
           events: new Channel<LiveEvent>(receive),
           profile,
           engine,
+          sessionId: sessionId ?? null,
         }),
       append: (streamId, audio) =>
         invoke("append_live_audio", audio, {
@@ -116,9 +125,14 @@ export const native: Native = {
       cancel: (streamId) => invoke("cancel_live_stream", { streamId }),
       prewarm: (engines) => invoke("prewarm_live_stream", { engines }),
     },
-    transcribe: (wav, profile) =>
+    transcribe: (wav, profile, sessionId) =>
       invoke("transcribe_recording", wav, {
-        headers: { "x-dictation-profile": profile },
+        headers: sessionId
+          ? {
+              "x-dictation-profile": profile,
+              "x-dictation-session": sessionId,
+            }
+          : { "x-dictation-profile": profile },
       }),
     tidy: (text, profile) => invoke("cleanup_transcript", { text, profile }),
     async personalize(text) {
@@ -131,7 +145,10 @@ export const native: Native = {
         return text;
       }
     },
-    appProfile: () => invoke("capture_dictation_context"),
+    appProfile: (sessionId) =>
+      invoke("capture_dictation_context", { sessionId: sessionId ?? null }),
+    forgetScreenWords: (sessionId) =>
+      invoke("forget_screen_words", { sessionId }),
     rememberPlace: (sessionId, again) =>
       invoke("capture_dictation_target", { sessionId, again }),
     forgetPlace: (sessionId) =>
@@ -156,6 +173,7 @@ export const native: Native = {
   vocabulary: () => invoke("get_personalization"),
   saveVocabulary: (data) => invoke("save_personalization", { data }),
   forgetLearned: (heard, meant) => invoke("forget_learned", { heard, meant }),
+  lastScreenWords: () => invoke("last_screen_words"),
   claimOverlay: () => invoke("claim_overlay"),
   updateOverlay: (snapshot) => invoke("update_overlay", { snapshot }),
   register: (shortcut, handler) =>

@@ -17,6 +17,7 @@ test("a name that can't be used is explained instead of dropped", () => {
 test("adding a name again changes how it's written, not how often it was used", () => {
   const data = {
     appContext: true,
+    screenWords: true,
     learnCorrections: true,
     terms: [{ text: "yapyap", learned: true, uses: 2 }, { text: "Rust", learned: false, uses: 1 }],
     corrections: [],
