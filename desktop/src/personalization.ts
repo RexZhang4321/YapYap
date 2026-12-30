@@ -1,6 +1,7 @@
 // Local personalization: vocabulary, learned fixes, app context and on-screen
 // word hints. Vocabulary and fixes are stored by native code in the app's data
-// folder; on-screen words stay in native memory only for that dictation. Only
+// folder; on-screen words stay in native memory only for that dictation (YapYap
+// Dev also keeps the last list for its Dev tab). Only
 // keyword hints and a one-line app profile are sent with OpenAI requests—never
 // surrounding sentences, app names or window titles.
 

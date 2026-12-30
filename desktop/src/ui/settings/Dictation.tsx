@@ -83,14 +83,9 @@ export function DictationPanel() {
               common programming terms in coding apps.
             </li>
             <li>
-              With Use words on my screen on, YapYap reads visible text in the
-              front window on your device when you start talking and sends only
-              up to 40 unusual words (such as names, identifiers and file names)
-              as spelling hints—never surrounding sentences, app names, window
-              titles, password fields, private apps or anything that looks like
-              a secret. Some Chromium or Electron apps keep accessibility
-              enabled until restarted, which may use a little more memory. Turn
-              it off here at any time.
+              With Use words on my screen on, up to 40 unusual words from the
+              window you're in, like names and file names. The rest of the text
+              stays on your device.
             </li>
           </ul>
         )}
