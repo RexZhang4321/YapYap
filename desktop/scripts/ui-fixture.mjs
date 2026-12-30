@@ -52,10 +52,14 @@ export function createFixtureServer(port, platform) {
 }
 
 /** The windows as they ship, under the app's own content policy. */
-export async function serveBuilt(port, platform) {
-  const outDir = resolve(root, `node_modules/.ui-tests-${platform}`);
+export async function serveBuilt(port, platform, mode) {
+  const outDir = resolve(
+    root,
+    `node_modules/.ui-tests-${platform}${mode ? `-${mode}` : ""}`,
+  );
   await build({
     ...options(platform),
+    ...(mode ? { mode } : {}),
     build: {
       outDir,
       emptyOutDir: true,

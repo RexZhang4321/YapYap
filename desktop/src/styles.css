@@ -685,9 +685,43 @@ nav button[aria-current="page"] {
   display: block;
 }
 .option > .key-form,
+.option > .radios,
+.option > .problem,
 .option > .rows,
 .option > .trouble {
   flex: 1 1 100%;
+}
+.radios {
+  display: grid;
+  gap: 6px;
+}
+.radio {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr);
+  align-items: start;
+  gap: 0 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--hair);
+  border-radius: var(--round);
+  cursor: pointer;
+}
+.radio:hover {
+  background: var(--mist);
+}
+.radio:has(input:checked) {
+  background: var(--mist);
+  border-color: var(--field-line);
+}
+.radio input {
+  width: 16px;
+  height: 16px;
+  margin: 3px 0 0;
+  accent-color: var(--act);
+  cursor: pointer;
+}
+.radio b {
+  font-size: var(--small);
+  line-height: 20px;
 }
 .good {
   display: inline-flex;
@@ -1015,6 +1049,7 @@ nav button[aria-current="page"] {
 @media (forced-colors: active) {
   .switch,
   .choices button[aria-pressed="true"],
+  .radio:has(input:checked),
   nav button[aria-current="page"],
   .button.main {
     border: 1px solid ButtonText;

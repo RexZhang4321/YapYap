@@ -8,6 +8,7 @@ import { useApp } from "../useApp.ts";
 
 const steps: Record<Step, string> = {
   closing: "Closing the recording",
+  realtime: "Realtime reply",
   live: "Last live words",
   recording: "Checking the recording",
   tidying: "Tidying up",

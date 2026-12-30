@@ -349,4 +349,5 @@ test("the menus open Settings", async ({ page }) => {
   await page.evaluate(() => fake.emit("open-settings", null));
   await expect(page.getByRole("heading", { name: "Settings" })).toBeVisible();
   await expect(button(page, "General")).toHaveAttribute("aria-current", "page");
+  await expect(button(page, "Dev")).toHaveCount(0);
 });

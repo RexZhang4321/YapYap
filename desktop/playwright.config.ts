@@ -12,7 +12,20 @@ export default defineConfig({
     viewport: { width: 600, height: 640 },
   },
   projects: [
-    { name: "windows", use: { baseURL: "http://127.0.0.1:1424" } },
-    { name: "macos", use: { baseURL: "http://127.0.0.1:1425" } },
+    {
+      name: "windows",
+      testIgnore: /dev\.spec\.mjs/,
+      use: { baseURL: "http://127.0.0.1:1424" },
+    },
+    {
+      name: "macos",
+      testIgnore: /dev\.spec\.mjs/,
+      use: { baseURL: "http://127.0.0.1:1425" },
+    },
+    {
+      name: "dev",
+      testMatch: /dev\.spec\.mjs/,
+      use: { baseURL: "http://127.0.0.1:1426" },
+    },
   ],
 });

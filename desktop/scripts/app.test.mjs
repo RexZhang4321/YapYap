@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import * as platform from "#platform";
+import { settingsPanels } from "../src/app.ts";
 import { homeView } from "../src/homeView.ts";
 import { defaultPreferences } from "../src/preferences.ts";
 import { open, settle, speech } from "./fakes.mjs";
@@ -213,15 +214,51 @@ test("a connection is kept ready only while it's of use", async () => {
       .filter((call) => call.name === "live.prewarm")
       .map((call) => call.args[0]);
   const w = await open();
-  assert.deepEqual(asked(w), [true]);
+  assert.deepEqual(asked(w), [["today"]]);
   await w.app.removeKey();
-  assert.deepEqual(asked(w), [true, false]);
+  assert.deepEqual(asked(w), [["today"], []]);
   const full = await open({
     preferences: { welcomed: true, check: "always", showWords: false },
   });
-  assert.deepEqual(asked(full), [false]);
+  assert.deepEqual(asked(full), [[]]);
   full.app.setPreferences({ showWords: true });
-  assert.deepEqual(asked(full), [false, true]);
+  assert.deepEqual(asked(full), [[], ["today"]]);
+});
+
+test("switching the Dev speech model prewarms only the needed kinds and is ignored outside dev builds", async () => {
+  assert.deepEqual(settingsPanels(false), ["general", "dictation", "vocabulary", "advanced"]);
+  assert.deepEqual(settingsPanels(true), ["general", "dictation", "vocabulary", "advanced", "dev"]);
+
+  const asked = (w) =>
+    w.native.calls
+      .filter((call) => call.name === "live.prewarm")
+      .map((call) => call.args[0]);
+
+  const dev = await open({ dev: true });
+  assert.deepEqual(asked(dev), [["today"]]);
+  dev.app.setPreferences({ engine: "realtime-mini" });
+  assert.deepEqual(asked(dev).at(-1), ["today", "realtime-mini"]);
+  dev.app.setPreferences({ engine: "realtime" });
+  assert.deepEqual(asked(dev).at(-1), ["today", "realtime"]);
+  dev.app.setPreferences({ showWords: false });
+  assert.deepEqual(asked(dev).at(-1), ["realtime"]);
+  dev.app.setPreferences({ tidy: false });
+  assert.deepEqual(asked(dev).at(-1), ["today"]);
+  dev.app.setPreferences({ tidy: true });
+  assert.deepEqual(asked(dev).at(-1), ["realtime"]);
+  await dev.app.removeKey();
+  assert.deepEqual(asked(dev).at(-1), []);
+
+  const prod = await open({
+    dev: false,
+    preferences: { welcomed: true, engine: "realtime" },
+  });
+  assert.equal(prod.app.preferences.engine, "today");
+  assert.deepEqual(asked(prod), [["today"]]);
+  prod.app.setPreferences({ engine: "realtime-mini" });
+  assert.equal(prod.app.preferences.engine, "today");
+  prod.app.go("dev");
+  assert.equal(prod.app.screen, "home");
 });
 
 test("a shortcut another app has is reported, and the old one keeps working", async () => {
