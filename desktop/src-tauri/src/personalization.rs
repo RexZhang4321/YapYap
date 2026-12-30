@@ -137,7 +137,7 @@ fn persist(store: &Store) -> Result<(), String> {
 }
 
 // Keyword rules from the transcription API: one line, no angle brackets.
-fn valid_term(text: &str) -> bool {
+pub(crate) fn valid_term(text: &str) -> bool {
     let count = text.chars().count();
     count > 0
         && count <= MAX_TERM_CHARS
@@ -539,7 +539,7 @@ pub struct Learned {
 }
 
 // Short everyday words are too ambiguous for an automatic replace rule.
-const COMMON: &[&str] = &[
+pub(crate) const COMMON: &[&str] = &[
     "a", "an", "the", "and", "or", "but", "if", "of", "to", "in", "on", "at", "by", "for", "with",
     "from", "as", "is", "are", "was", "were", "be", "been", "it", "its", "it's", "this", "that",
     "these", "those", "there", "their", "they're", "then", "than", "i", "you", "your", "you're",
@@ -727,7 +727,7 @@ pub fn sounds_alike(heard: &str, meant: &str) -> bool {
     1.0 - distance / a.len().max(b.len()) as f32 >= 0.7
 }
 
-fn is_common(text: &str) -> bool {
+pub(crate) fn is_common(text: &str) -> bool {
     text.split_whitespace().count() == 1
         && (COMMON.contains(&text.to_lowercase().as_str()) || text.chars().count() < 3)
 }
