@@ -839,6 +839,10 @@ const SECRET_PHRASES: &[(&str, &str)] = &[
     ("verification", "code"),
 ];
 
+/// How far a line that is only a label reaches, enough for a table that arrives
+/// one cell per line.
+const LINES_UNDER_BARE_LABEL: usize = 12;
+
 /// The same where words aren't spaced.
 const UNSPACED_SECRET_WORDS: &[&str] = &["密码", "密碼", "パスワード", "비밀번호"];
 
@@ -1039,6 +1043,22 @@ fn blank_range(bytes: &mut [u8], start: usize, end: usize) {
     }
 }
 
+/// Whether a line that names a secret holds nothing else: a form label, a
+/// heading, a table's header cell. What it names may stand well below it.
+fn is_bare_label(line: &str) -> bool {
+    let words = line
+        .split_whitespace()
+        .filter(|word| word.contains(char::is_alphanumeric));
+    let has_value = line
+        .split_once([':', '=', '：'])
+        .is_some_and(|(_, value)| value.contains(char::is_alphanumeric));
+    // A PEM marker is no label: the PEM rule already covers its block.
+    let pem = ["-----BEGIN ", "-----END "]
+        .iter()
+        .any(|mark| line.contains(mark));
+    words.count() <= 4 && !has_value && !pem
+}
+
 /// A copy of `text` with everything that may be secret blanked. Every detector
 /// reads the original, so none hides part of a secret from another.
 fn mask_secrets(text: &str) -> String {
@@ -1052,7 +1072,8 @@ fn mask_secrets(text: &str) -> String {
         .map(|line| (offset_in(text, line), line, names_a_secret(line)))
         .collect();
     let mut in_pem = false;
-    let mut after_label = false;
+    // How many more lines with letters or digits an earlier label hides.
+    let mut hidden = 0usize;
     for &(at, line, labelled) in &lines {
         let range = at..at + line.len();
         scrub_home_paths(line, &mut mask[range.clone()]);
@@ -1060,12 +1081,19 @@ fn mask_secrets(text: &str) -> String {
         in_pem |= line.contains("-----BEGIN ");
         // A line of mere separators doesn't count as the line after a label.
         let content = line.chars().any(char::is_alphanumeric);
-        if in_pem || labelled || (after_label && content) {
+        if in_pem || labelled || (hidden > 0 && content) {
             blank_range(&mut mask, range.start, range.end);
         }
         in_pem &= !line.contains("-----END ");
         if content {
-            after_label = labelled;
+            hidden = hidden.saturating_sub(1);
+        }
+        if labelled {
+            hidden = hidden.max(if is_bare_label(line) {
+                LINES_UNDER_BARE_LABEL
+            } else {
+                1
+            });
         }
     }
     // A label in a table hides the whole table.
@@ -2503,7 +2531,11 @@ mod tests {
             C:\\Users\\JingxuanZhang\\Documents\\screen_words.rs\n\
             Actual safe identifier: YapYapEngine\n";
 
-        let words = pick_words(text, &[], 100);
+        // `secret is …` is short enough to be a label, so the safe words
+        // after it start beyond its reach.
+        let filler = "then\n".repeat(LINES_UNDER_BARE_LABEL);
+        let text = text.replace("Nothing more.", &format!("{filler}Nothing more."));
+        let words = pick_words(&text, &[], 100);
         // Safe items that SHOULD survive:
         assert!(words.iter().any(|w| w == "YapYapEngine"), "{words:?}");
         assert!(words.iter().any(|w| w == "docs.anthropic.com"), "{words:?}");
@@ -2678,9 +2710,11 @@ mod tests {
                     format!("{variable}={value}"),
                     format!("| {label} | {value} |"),
                     format!("| name | {label} |\n|---|---|\n| first | {value} |"),
+                    format!("Name\n{label}\nNotes\nalice\n{value}\nfirst\nbob\n{value}\nsecond"),
+                    format!("{label}\n(click to show)\n\n{value}"),
                 ] {
                     checked += 1;
-                    let words = pick_words(&format!("{layout}\nthen\nSafeSymbolOne"), &[], 50);
+                    let words = pick_words(&far_below(&layout), &[], 50);
                     if words != ["SafeSymbolOne"] {
                         failures.push(format!("{layout:?} -> {words:?}"));
                     }
@@ -2689,6 +2723,35 @@ mod tests {
         }
         println!("{checked} combinations, {} failed", failures.len());
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// `text`, then a word beyond the reach of any label in it.
+    fn far_below(text: &str) -> String {
+        let filler = "then\n".repeat(LINES_UNDER_BARE_LABEL);
+        format!("{text}\n{filler}SafeSymbolOne")
+    }
+
+    #[test]
+    fn a_label_alone_on_its_line_reaches_further_than_one_with_a_value() {
+        let eleven = "then\n\n".repeat(LINES_UNDER_BARE_LABEL - 1);
+        for label in [
+            "Password",
+            "API key:",
+            "**DB_PASS**",
+            "Secret key (staging)",
+        ] {
+            let text = format!("{label}\n{eleven}HiddenSymbol\nSafeSymbolOne");
+            assert_eq!(pick_words(&text, &[], 40), ["SafeSymbolOne"], "{label}");
+        }
+        // With a value, or in a sentence, only the next line goes too.
+        for line in [
+            "Password: hunter",
+            "DB_PASS=hunter",
+            "we never log the password",
+        ] {
+            let text = format!("{line}\nHiddenSymbol\nSafeSymbolOne");
+            assert_eq!(pick_words(&text, &[], 40), ["SafeSymbolOne"], "{line}");
+        }
     }
 
     #[test]
@@ -2710,7 +2773,7 @@ mod tests {
             "PW: MarigoldHarbor",
             "AccessTokens\nMarigoldHarbor",
         ] {
-            let words = pick_words(&format!("{text}\nthen\nSafeSymbolOne"), &[], 50);
+            let words = pick_words(&far_below(text), &[], 50);
             assert_eq!(words, ["SafeSymbolOne"], "{text:?}");
         }
     }
@@ -2841,7 +2904,7 @@ mod tests {
             let text = [
                 "Please look at this and tell me.",
                 "Ich sehe den Arzt wegen der Befunde.",
-                "Password",
+                "Password: below",
                 "MarigoldHarbor",
                 "then SafeSymbolOne",
             ]
@@ -3263,10 +3326,7 @@ See also Node.js, tokio-tungstenite, and reqwest.\n",
         ];
 
         for (label, input, forbidden) in cases {
-            let text = format!(
-                "{}\nthen\nSafeSymbolOne",
-                input.replace("SafeSymbolOne", "")
-            );
+            let text = far_below(&input.replace("SafeSymbolOne", ""));
             let picked = pick_words(&text, &[], 50);
             assert!(
                 picked.iter().any(|w| w == "SafeSymbolOne"),
