@@ -1,6 +1,6 @@
-# HAN-69 Step 1 — On-Device Screen Words Verification
+# HAN-69 — Screen Words Verification
 
-Measures on-device visible screen reading (`platform/screen_text*.rs`) and word picking (`screen_words.rs`) before Step 2 wires anything into dictation hints or settings. Nothing is sent over the network, and no real screen text, picked words, or window titles are logged or stored.
+Sections 1–5 measure on-device reading (`platform/screen_text*.rs`) and word picking (`screen_words.rs`); they send nothing over the network, and no real screen text, picked words or window titles are logged or stored. Sections 2 and 3 were measured before the last reader changes and have not been repeated. The [real API check](#real-api-check-2026-12-30) at the end sends made-up sentences to OpenAI.
 
 ## 1. Method
 
@@ -16,15 +16,15 @@ Measures on-device visible screen reading (`platform/screen_text*.rs`) and word 
 ### 1.2 Screen Reader (`desktop/src-tauri/src/platform/screen_text*.rs`)
 - **Shared invariants & tree walker (`screen_text.rs`):**
   - Single-flight atomic gate (`IN_FLIGHT`) ensures at most one read runs at a time (`ReadMethod::SkippedBusy` if busy).
-  - Runs on a dedicated OS thread awaited via `tokio::sync::oneshot` + `tokio::time::timeout` so it never blocks the caller or main thread; returns whatever partial text was already accumulated if the deadline expires.
+  - Runs on a dedicated OS thread awaited via `tokio::sync::oneshot` + `tokio::time::timeout` so it never blocks the caller or main thread; the worker stops walking after 400 ms, checks that the same window is still in front and only then hands over partial text; the caller waits about 600 ms in total and gets nothing from a stuck worker.
   - Refuses unknown apps (`SkippedUnknownApp`), YapYap itself, desktop/shell windows (`SkippedShell`), apps on `correction_watch::private_app` (`SkippedPrivateApp`), missing permission (`NoPermission`), and password/secure fields (`SkippedPassword` when focused; fail-closed `NodeKind::SecureOrUnknown` during walks whenever `IsPassword` or `AXRole`/`AXSubrole` fails or times out).
   - **Content-only policy:** Starts from the focused element's enclosing document or content area (`Document` or content `Pane` on Windows; `AXWebArea`, `AXScrollArea`, or `AXTextArea` on macOS) and prunes window titles, title bars, tab strips, toolbars, menu bars, status bars, bookmarks, address bars, and caption buttons (`NodeKind::Chrome`). If only chrome is visible, returns nothing (`ReadMethod::Empty`).
   - **Race-free identity & foreground verification:** Captures window/PID/app-id from one OS handle (`HWND` on Windows, one `NSRunningApplication` on macOS) and verifies at the end of a foreground read that the same window/PID is still in front (`ReadMethod::FocusChanged` drops the text if focus moved).
-  - **Bounded wake budget & caps:** Waking gets at most its own share of `options.timeout` (`wake_deadline`, always reserving time for the walk). Hitting the element cap, child cap, char cap, or deadline always sets `truncated = true`. Without a visible range, text areas are capped to roughly the last screenful (`60` lines, at most `4,000` chars).
+  - **Bounded wake budget & caps:** Waking gets at most its own share of `options.timeout` (`wake_deadline`, always reserving time for the walk). Hitting the element cap, child cap, char cap, or deadline always sets `truncated = true`. Without a visible range, a text box is read only if its whole text is at most 4,000 characters; otherwise it is skipped.
   - Custom `Debug` impl on `ScreenText` prints only `text_chars` so screen text never appears in logs or panic messages.
 - **Windows (`screen_text_windows.rs`):** UI Automation (`CUIAutomation8` / `IUIAutomation2`) with `SetConnectionTimeout` and `SetTransactionTimeout` clamped to `100..=350 ms`. Skips `Progman`, `WorkerW`, `Shell_TrayWnd`, `Shell_SecondaryTrayWnd`, and Explorer shell frames. For awake Chromium/Electron windows, starts directly at the `Document` (`RootWebArea`) element; when asleep with `wake: false`, returns nothing without touching waking properties.
 - **macOS (`screen_text_macos.rs`):** Accessibility API in the style of `insertion_macos.rs`, checking `app_control_macos::allowed_somewhere()` / `allowed_in(pid)` without prompting. Every obtained `AXUIElement` is wrapped in `AxElement` which always sets `AXUIElementSetMessagingTimeout` (`<= 0.3 s`). Requires `AXRole == "AXWindow"` for window walks, skips the Dock and Finder's desktop, caps child copying before retaining and falls back to `AXChildren` when `AXVisibleChildren` is empty, checks `AXNumberOfCharacters` before `AXValue` so huge scrollback is never copied, and reuses `insertion_macos::{is_chromium_pid, chromium_app_awake_or_wake}` so waking applies only to Chromium/Electron apps and wakes at most once.
-- **macOS measurement status:** `screen_text_macos.rs` has been type-checked on `aarch64-apple-darwin` (`--lib` and `--lib --tests`, zero errors and zero new warnings), and compiled on a Mac at `0c685fb`, **but on the Mac no real window content has been read yet because the screen was locked** during Mac measurements.
+- **macOS measurement status:** `screen_text_macos.rs` has been type-checked on `aarch64-apple-darwin` (`--lib` and `--lib --tests`, zero errors and zero new warnings), and compiled on a Mac at `0c685fb`, **and no real window content had been measured** because the screen was locked. A later Mac run found that the window title was read (AppKit exposes it as an `AXStaticText` child of `AXWindow`). The reader now skips `AXTitleUIElement`, the window's direct static-text children and any text equal to `AXTitle`; this is tested on the shared fake tree only.
 
 ---
 
@@ -79,36 +79,86 @@ Fresh `chrome.exe` (`159.0.8154.113`) launched with a temporary profile and synt
 
 ---
 
-## 4. Synthetic Yield Fixtures — Before & After Tightening (`limit = 30`)
+## 4. Synthetic Yield Fixtures
 
-Verified via `cargo test --lib --locked screen_words::tests::print_synthetic_fixture_yield -- --ignored --nocapture` and `ordinary_ui_text_yields_no_words`:
+Printed by `cargo test --lib --locked screen_words::tests::print_synthetic_fixture_yield -- --ignored --nocapture`. The stricter secret filter returns the same words as the first wired version (`a238fad`):
 
-| Fixture | Before (Round 1) | After (Round 2) |
+| Fixture | `a238fad` | Now |
 | :--- | :--- | :--- |
-| **Code file** | **13:** `liveTranscription.ts`, `API`, `IUIAutomationTextPattern`, `readVisibleRanges`, `String`, `Option`, `uia_timeout_ms`, `max_chars`, `ScreenTextCollector`, `valid_term`, `pattern`, `COMMON`, `u32` | **9:** `liveTranscription.ts`, `API`, `IUIAutomationTextPattern`, `readVisibleRanges`, `uia_timeout_ms`, `max_chars`, `ScreenTextCollector`, `valid_term`, `COMMON` |
-| **Chat** | **9:** `liveTranscription.ts`, `Priya`, `WebSocket`, `Cargo.toml`, `HAN-69`, `Playwright`, `YapYap`, `Ghostty`, `Tauri` | **9:** `liveTranscription.ts`, `Priya`, `WebSocket`, `Cargo.toml`, `HAN-69`, `Playwright`, `YapYap`, `Ghostty`, `Tauri` |
-| **Terminal** | **8:** `screen-words`, `HEAD`, `PS`, `screen_words`, `kubectl`, `linear_time_on_200k_characters`, `tests`, `locked` | **6:** `screen-words`, `HEAD`, `PS`, `screen_words`, `kubectl`, `linear_time_on_200k_characters` |
-| **Email** | **9:** `postgres.sql`, `Supabase`, `docs.supabase.com`, `PostgreSQL`, `Marcus`, `DevOps`, `FastAPI`, `Vance`, `Kowalski` | **8:** `postgres.sql`, `Supabase`, `docs.supabase.com`, `PostgreSQL`, `DevOps`, `FastAPI`, `Marcus`, `Kowalski` |
-| **Web page** | **15:** `Node.js`, `tokio-tungstenite`, `macOS`, `TypeScript`, `tauri.conf.json`, `Windows`, `reqwest`, `Vitest`, `Vite`, `CSP`, `WebviewWindowBuilder`, `docs.tauri.app`, `Policy`, `Security`, `Content` | **11:** `Node.js`, `tokio-tungstenite`, `macOS`, `TypeScript`, `tauri.conf.json`, `reqwest`, `Vitest`, `Vite`, `CSP`, `WebviewWindowBuilder`, `docs.tauri.app` |
-| **Ordinary UI text** (6 suites: menus, browser chrome, settings, file manager, headings/buttons) | Not tested | **0** across all 6 suites (`ordinary_ui_text_yields_no_words`) |
+| **Code file** | **9:** `liveTranscription.ts`, `API`, `IUIAutomationTextPattern`, `readVisibleRanges`, `uia_timeout_ms`, `max_chars`, `ScreenTextCollector`, `valid_term`, `COMMON` | the same 9 |
+| **Chat** | **9:** `liveTranscription.ts`, `Priya`, `WebSocket`, `Cargo.toml`, `HAN-69`, `Playwright`, `YapYap`, `Ghostty`, `Tauri` | the same 9 |
+| **Terminal** | **6:** `screen-words`, `HEAD`, `PS`, `screen_words`, `kubectl`, `linear_time_on_200k_characters` | the same 6 |
+| **Email** | **8:** `postgres.sql`, `Supabase`, `docs.supabase.com`, `PostgreSQL`, `DevOps`, `FastAPI`, `Marcus`, `Kowalski` | the same 8 |
+| **Web page** | **11:** `Node.js`, `tokio-tungstenite`, `macOS`, `TypeScript`, `tauri.conf.json`, `reqwest`, `Vitest`, `Vite`, `CSP`, `WebviewWindowBuilder`, `docs.tauri.app` | the same 11 |
+
+Six suites of ordinary UI text (menus, browser chrome, settings, file manager, headings and buttons) yield no words (`ordinary_ui_text_yields_no_words`).
 
 Secrets/PII excluded in all runs: `sk-disposable-*`, emails (`soren@example.com`, `nadia.kowalski@acme.io`, `marcus@acme.io`), phone `+1-415-555-0199`, OS username `alice`, git SHA `083f890`, query params (`?token=secret123`, `?ref=nav`), password value `TempPassValue99`.
 
 ---
 
-## 5. Recommendations for Step 2
+## 5. Which apps are worth reading
 
-### Which Apps Look Worthwhile vs. Not
-- **Worthwhile:**
-  - Native editors and terminals (`notepad.exe`, `WindowsTerminal.exe`, macOS Terminal/Ghostty/iTerm2/Xcode/Notes/TextEdit): expose visible content directly with zero wake cost.
-  - Chromium / Electron coding, assistant, and browser apps (`Code.exe`, `Cursor.exe`, `T3 Code`, `Claude.exe`, `ChatGPT.exe`, `chrome.exe`, `msedge.exe`) **only with explicit opt-in `wake: true`**: once woken, reading the `Document` directly takes ~4–25 ms and skips all browser chrome; without waking, they return nothing.
-- **Not worthwhile (skipped automatically):**
-  - Desktop & shell surfaces (`explorer.exe` `Progman`/`WorkerW`/`Shell_TrayWnd`, macOS Dock and Finder desktop).
-  - Password managers & credential vaults (`correction_watch::private_app`).
+- **Worthwhile:** native editors and terminals expose their content with no wake. Chromium and Electron coding, assistant and browser apps expose nothing until woken; once woken, reading the document takes a few to tens of milliseconds.
+- **Skipped:** desktop and shell surfaces, password managers and other private apps, and every YapYap build.
 
-### Suggested Default Limits
-- `max_chars`: `20_000` (with fallback without visible range capped to last `60` lines / `4,000` chars)
-- `timeout`: `250 ms` steady-state (matching `capture_dictation_context`'s 250 ms budget), or `400 ms` on first cold wake (with waking bounded to leave walk reserve)
-- `max_elements`: `1_000`–`2_000`
-- Screen-word hint budget in Step 2: `30`–`40` words appended after user vocabulary inside the 100-keyword cap
-- `wake`: `false` by default unless explicitly opted in
+Current limits: 20,000 characters; a 400 ms walk budget and about 600 ms of waiting by the caller; 40 words; 64 held dictations.
+
+Not yet measured: a real Mac window, and real Windows editors and terminals (none was open in §2).
+
+## Real API check (2026-12-30)
+
+### Method
+
+- 11 made-up sentences: 8 with target words (names, file names, identifiers) and 3 controls that sound like them ("cargo", "prism", "tip top"). One synthetic voice (`gpt-4o-mini-tts`, `marin`), 24 kHz audio, sent at real speed after the session was ready.
+- Hint lists of 40 words: the sentence's target words (for controls, the sound-alike words) among made-up and technical distractors.
+- Words spelled as intended are counted per target word. A wrong insertion is a hint word in the transcript that was not spoken. WER is the word error rate against the intended spelling. "Wait" is from finishing the audio to the completed transcript; for `gpt-transcribe` it is the upload request.
+- Keys and provider messages were never written out. The test code is on branch `factory/screen-words-probe`.
+
+### Part A: what a mid-session `session.update` does (one sentence, 6.6 s)
+
+| Model | Update | Outcome | Acknowledged in | Target words | First word kept | Wait |
+| :--- | :--- | :--- | ---: | :---: | :---: | ---: |
+| `gpt-live-transcribe` | none | — | — | 0/3 | yes | 525 ms |
+| `gpt-live-transcribe` | 0.5 s into the audio | accepted | 66 ms | 2/3 | **no** | 486 ms |
+| `gpt-live-transcribe` | right before commit | accepted | 77 ms | 0/3 | **empty transcript** | 514 ms |
+| `gpt-live-transcribe` | invalid value | rejected, our `event_id` in `error.event_id` | 74 ms | 0/3 | yes | 734 ms |
+| `gpt-realtime-2.1-mini` | 0.5 s into the audio | accepted | 80 ms | 3/3 | yes | 370 ms |
+| `gpt-realtime-2.1-mini` | right before commit | accepted | 86 ms | 3/3 | yes | 572 ms |
+| `gpt-realtime-2.1-mini` | invalid value | rejected, same field | 66 ms | 0/3 | yes | 364 ms |
+| `gpt-realtime-2.1` | 0.5 s into the audio | accepted | 65 ms | 3/3 | yes | 527 ms |
+| `gpt-realtime-2.1` | right before commit | accepted | 102 ms | 3/3 | yes | 817 ms |
+| `gpt-realtime-2.1` | invalid value | rejected, same field | 66 ms | 2/3 | yes | 554 ms |
+
+After a rejected update the dictation went on and completed on all three models.
+
+### Part B: how much the words help
+
+| Model | Hints | Runs | Target words | First word kept | Wrong insertions | WER, targets | WER, controls | Median wait |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `gpt-live-transcribe` | none | 22 | 11/48 | 22/22 | 0 | 0.372 | 0.000 | 688 ms |
+| `gpt-live-transcribe` | first configuration | 22 | 34/48 | 22/22 | 4 | 0.168 | 0.079 | 674 ms |
+| `gpt-live-transcribe` | update at 0.4 s | 22 | 35/48 | **2/22** | 2 | 0.241 | 0.197 | 523 ms |
+| `gpt-realtime-2.1-mini` | none | 22 | 15/48 | 22/22 | 0 | 0.275 | 0.000 | 413 ms |
+| `gpt-realtime-2.1-mini` | first configuration | 22 | 43/48 | 22/22 | 0 | 0.043 | 0.000 | 428 ms |
+| `gpt-realtime-2.1-mini` | update at 0.4 s | 22 | 43/48 | 22/22 | 0 | 0.048 | 0.026 | 435 ms |
+| `gpt-realtime-2.1` | none | 11 | 13/24 | 11/11 | 0 | 0.175 | 0.000 | 574 ms |
+| `gpt-realtime-2.1` | first configuration | 11 | 24/24 | 11/11 | 0 | 0.000 | 0.000 | 619 ms |
+| `gpt-realtime-2.1` | update at 0.4 s | 11 | 24/24 | 11/11 | 0 | 0.000 | 0.000 | 645 ms |
+| `gpt-transcribe` | none | 22 | 17/48 | 22/22 | 0 | 0.367 | 0.000 | 479 ms |
+| `gpt-transcribe` | with the upload | 22 | 40/48 | 22/22 | 1 | 0.078 | 0.014 | 490 ms |
+
+Accepted updates were acknowledged in 65 to 107 ms.
+
+### Cost
+
+About $0.40 by estimate (from published prices and audio length), 232 requests in total for both parts and the preparation, none failed.
+
+### Findings
+
+- **The live model loses audio received before a `session.update`.** An update 0.4 s into the audio lost the first word in 20 of 22 runs; an update right before commit left the transcript empty. The realtime models lost nothing. This is why the app updates the live model only before the first audio (see [`DECISIONS.md`](../DECISIONS.md)).
+- **Hints can put a wrong word into sound-alike sentences.** On the control sentences the live model wrote "Prisma" for "prism" and "Tiptap" for "tip top"; `gpt-transcribe` wrote "Prisma" for "prism" once. The realtime models did not in these runs.
+
+### Limits
+
+One synthetic voice, 11 sentences, clean audio, one network and one day. The app's own sequence (hold the audio, update, then send it) was not run against the real API; it is tested with fakes.
