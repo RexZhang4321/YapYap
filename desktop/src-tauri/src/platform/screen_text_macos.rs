@@ -20,10 +20,10 @@
 //! - Reuses `insertion_macos` Chromium detection and wake-at-most-once logic,
 //!   bounded to its own share of the read budget.
 use super::{
-    claim_process_wake, content_above, cut_to, label_fits, may_ask_windows, out_of_view,
-    role_and_subrole, same_window, visible_length, visible_or_short, FocusedRead, Level, NodeInfo,
-    NodeKind, ProcessKey, ReadMethod, ReadOptions, Rect, ScreenTextSource, Visible, AX_NO_VALUE,
-    AX_UNSUPPORTED, MAX_WHOLE_TEXT_FALLBACK_CHARS,
+    claim_process_wake, content_above, cut_to, label_fits, main_window_will_do, may_ask_windows,
+    out_of_view, role_and_subrole, same_window, visible_length, visible_or_short, FocusedRead,
+    Level, NodeInfo, NodeKind, ProcessKey, ReadMethod, ReadOptions, Rect, ScreenTextSource,
+    Visible, AX_NO_VALUE, AX_UNSUPPORTED, MAX_WHOLE_TEXT_FALLBACK_CHARS,
 };
 use crate::platform::{app_control_macos as app_control, insertion_macos};
 use core_foundation::{
@@ -703,8 +703,10 @@ impl NativeSource {
 
     fn verified_window(&self) -> Option<AxElement> {
         let app = self.app.as_ref()?;
-        let window = child_element(app, "AXFocusedWindow", self.timeout_secs)
-            .or_else(|| child_element(app, "AXMainWindow", self.timeout_secs))?;
+        let window = child_element(app, "AXFocusedWindow", self.timeout_secs).or_else(|| {
+            main_window_will_do(self.app_id.as_deref())
+                .then(|| child_element(app, "AXMainWindow", self.timeout_secs))?
+        })?;
         let (role, subrole) = safe_role_and_subrole(&window)?;
         if role != "AXWindow" || subrole.as_deref() == Some("AXDesktop") {
             return None;
@@ -801,7 +803,7 @@ impl ScreenTextSource for NativeSource {
     fn is_shell_or_desktop(&self) -> bool {
         match self.app_id.as_deref() {
             Some("com.apple.dock") => true,
-            // Finder's desktop has no ordinary AXWindow (or has AXDesktop subrole).
+            // On its desktop Finder has no focused window.
             Some("com.apple.finder") => self.initial_window.is_none(),
             _ => false,
         }

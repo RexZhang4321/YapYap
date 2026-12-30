@@ -130,6 +130,13 @@ pub(crate) fn may_ask_windows(app_id: Option<&str>) -> bool {
     app_id.is_some_and(|id| !is_yapyap_app(id) && !crate::correction_watch::private_app(id))
 }
 
+/// Whether an app without a focused window may have its main one read. Not
+/// Finder: it keeps a main window while the desktop has focus.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn main_window_will_do(app_id: Option<&str>) -> bool {
+    app_id != Some("com.apple.finder")
+}
+
 /// The answers for "this element has no such attribute".
 #[cfg(any(target_os = "macos", test))]
 pub(crate) const AX_UNSUPPORTED: i32 = -25205;
@@ -1690,6 +1697,12 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[test]
+    fn finders_main_window_is_not_read_without_focus() {
+        assert!(!main_window_will_do(Some("com.apple.finder")));
+        assert!(main_window_will_do(Some("com.apple.textedit")));
     }
 
     #[test]
