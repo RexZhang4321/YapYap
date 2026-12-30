@@ -18,7 +18,7 @@ Sections 1–5 measure on-device reading (`platform/screen_text*.rs`) and word p
   - Single-flight atomic gate (`IN_FLIGHT`) ensures at most one read runs at a time (`ReadMethod::SkippedBusy` if busy).
   - Runs on a dedicated OS thread awaited via `tokio::sync::oneshot` + `tokio::time::timeout` so it never blocks the caller or main thread; the worker stops walking after 400 ms, checks that the same window is still in front and only then hands over partial text; the caller waits about 600 ms in total and gets nothing from a stuck worker.
   - Refuses unknown apps (`SkippedUnknownApp`), YapYap itself, desktop/shell windows (`SkippedShell`), apps on `correction_watch::private_app` (`SkippedPrivateApp`), missing permission (`NoPermission`), and password/secure fields (`SkippedPassword` when focused; fail-closed `NodeKind::SecureOrUnknown` during walks whenever `IsPassword` or `AXRole`/`AXSubrole` fails or times out).
-  - **Content-only policy:** Starts from the focused element's enclosing document or content area (`Document` or content `Pane` on Windows; `AXWebArea`, `AXScrollArea`, or `AXTextArea` on macOS) and prunes window titles, title bars, tab strips, toolbars, menu bars, status bars, bookmarks, address bars, and caption buttons (`NodeKind::Chrome`). If only chrome is visible, returns nothing (`ReadMethod::Empty`).
+  - **Content-only policy:** Starts from the focused element's enclosing document or content area (`Document` or content `Pane` on Windows; `AXWebArea`, `AXScrollArea`, or `AXTextArea` on macOS) and prunes window titles, title bars, tab strips, toolbars, menu bars, status bars, bookmarks, address bars, and caption buttons (`NodeKind::Chrome`). If only chrome is visible, returns nothing (`ReadMethod::Empty`). A focused element under chrome, or one whose parents can't all be looked up to the window or document, is not read on its own; the window walk is used instead.
   - **Race-free identity & foreground verification:** Captures window/PID/app-id from one OS handle (`HWND` on Windows, one `NSRunningApplication` on macOS) and verifies at the end of a foreground read that the same window/PID is still in front (`ReadMethod::FocusChanged` drops the text if focus moved).
   - **Bounded wake budget & caps:** Waking gets at most its own share of `options.timeout` (`wake_deadline`, always reserving time for the walk). Hitting the element cap, child cap, char cap, or deadline always sets `truncated = true`. Without a visible range, a text box is read only if its whole text is at most 4,000 characters; otherwise it is skipped.
   - Custom `Debug` impl on `ScreenText` prints only `text_chars` so screen text never appears in logs or panic messages.
@@ -29,6 +29,8 @@ Sections 1–5 measure on-device reading (`platform/screen_text*.rs`) and word p
 ---
 
 ## 2. Live Open-Window Measurements on Windows (`wake: false`, 5 reads/window)
+
+**These numbers predate the reader changes made after review** (`980a7e8` and later): the toolbar walk, the front-window check before partial text, the rule for text boxes without a visible range, and bounded text requests. They have not been measured again.
 
 Measured on Windows 11 with host idle (`50,300+ s`). Apps not listed below (`Code.exe`, `Cursor.exe`, `WindowsTerminal.exe`, `msedge.exe`, `notepad.exe`) had no open top-level windows on this PC at measurement time and were not opened.
 
@@ -51,6 +53,8 @@ Measured on Windows 11 with host idle (`50,300+ s`). Apps not listed below (`Cod
 ---
 
 ## 3. Chromium / Electron Wake Investigation & Measurements
+
+The source findings in §3.1 still apply. **The timings and counts in §3.2 predate the reader changes made after review** (`980a7e8` and later) and have not been measured again.
 
 ### 3.1 What Wakes Chromium on Windows (from Chromium `main` Source)
 Verified directly in Chromium's source (`content/browser/renderer_host/legacy_render_widget_host_win.cc`, `ui/accessibility/platform/ax_platform.cc`, `ui/accessibility/platform/ax_platform_node_win.cc`, `content/browser/accessibility/browser_accessibility_state_impl.cc`):
