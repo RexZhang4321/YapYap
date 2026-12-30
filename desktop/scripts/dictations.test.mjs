@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { PROFILE_PATIENCE } from "../src/dictation.ts";
 import { DONE_MS, ESCAPE_MS, STALLED_MS, STILL_WORKING_MS } from "../src/dictations.ts";
+import { homeView } from "../src/homeView.ts";
 import { defaultPreferences } from "../src/preferences.ts";
 import { open, room, settle, wav } from "./fakes.mjs";
 
@@ -658,6 +659,252 @@ test("a recording discarded while it is tried again stays gone", async () => {
   assert.deepEqual(w.app.dictations.kept, []);
   assert.equal(w.native.unfinished.at(-1), false);
   assert.equal(w.app.events[0].text, "Recording discarded");
+});
+
+test("a recording discarded before its turn in a retry is never uploaded", async () => {
+  const w = await open({ preferences: { welcomed: true, check: "always" } });
+  w.native.fail("transcribe", "transcription_network_failed");
+  await w.talk();
+  await w.talk();
+  const before = w.native.count("transcribe");
+  const first = Promise.withResolvers();
+  let uploads = 0;
+  w.native.reply("transcribe", () => {
+    uploads += 1;
+    return uploads === 1 ? first.promise : "Second.";
+  });
+  const retrying = w.app.dictations.retry();
+  await settle();
+  w.app.dictations.discard(w.app.dictations.kept[1].dictation);
+  first.resolve("First.");
+  await retrying;
+  assert.equal(w.native.count("transcribe"), before + 1);
+  assert.equal(w.native.count("personalize"), 1);
+  assert.deepEqual(w.app.dictations.kept, []);
+  assert.equal(w.app.dictations.retrying, false);
+  assert.deepEqual(
+    w.app.dictations.entries.map((entry) => entry.text),
+    ["First."],
+  );
+  assert.deepEqual([...w.native.shortcuts.keys()], [main]);
+});
+
+test("discarding the recording being tried skips its late result and finishes the next one", async () => {
+  const w = await open({ preferences: { welcomed: true, check: "always" } });
+  w.native.fail("transcribe", "transcription_network_failed");
+  await w.talk();
+  await w.talk();
+  const before = w.native.count("transcribe");
+  const first = Promise.withResolvers();
+  let uploads = 0;
+  w.native.reply("transcribe", () => {
+    uploads += 1;
+    return uploads === 1 ? first.promise : "Second.";
+  });
+  const retrying = w.app.dictations.retry();
+  await settle();
+  w.app.dictations.discard(w.app.dictations.kept[0].dictation);
+  await retrying;
+  first.resolve("um unwanted");
+  await settle();
+  assert.equal(w.native.count("transcribe"), before + 2);
+  assert.equal(w.native.count("personalize"), 1);
+  assert.equal(w.native.count("tidy"), 0);
+  assert.deepEqual(w.app.dictations.kept, []);
+  assert.equal(w.app.dictations.retrying, false);
+  assert.deepEqual(
+    w.app.dictations.entries.map((entry) => entry.text),
+    ["Second."],
+  );
+  assert.deepEqual([...w.native.shortcuts.keys()], [main]);
+});
+
+test("Esc during the first upload of a retry stops the whole retry and keeps both recordings", async () => {
+  const w = await open({ preferences: { welcomed: true, check: "always" } });
+  w.native.fail("transcribe", "transcription_network_failed");
+  await w.talk();
+  await w.talk();
+  const before = w.native.count("transcribe");
+  const first = w.native.hold("transcribe");
+  const retrying = w.app.dictations.retry();
+  await settle();
+  assert.ok(w.native.shortcuts.has("Escape"));
+  await w.press("Escape");
+  assert.equal(w.app.dictations.retrying, false);
+  await retrying;
+  first.answer("um too late");
+  await settle();
+  assert.equal(w.native.count("transcribe"), before + 1);
+  assert.equal(w.native.count("personalize"), 0);
+  assert.equal(w.native.count("tidy"), 0);
+  assert.equal(w.app.dictations.kept.length, 2);
+  assert.deepEqual(
+    w.app.dictations.kept.map((kept) => kept.code),
+    ["stopped", "stopped"],
+  );
+  assert.equal(homeView(w.app).say, "You stopped waiting.");
+  assert.deepEqual(homeView(w.app).actions, ["again"]);
+  assert.deepEqual(w.app.dictations.entries, []);
+  assert.deepEqual([...w.native.shortcuts.keys()], [main]);
+
+  // Try again works cleanly afterward with one upload each.
+  const answers = ["First.", "Second."];
+  w.native.reply("transcribe", () => answers.shift());
+  await w.app.dictations.retry();
+  await settle();
+  assert.equal(w.native.count("transcribe"), before + 3);
+  assert.deepEqual(w.app.dictations.kept, []);
+  assert.equal(w.app.dictations.retrying, false);
+  assert.deepEqual(
+    w.app.dictations.entries.map((entry) => entry.text).sort(),
+    ["First.", "Second."],
+  );
+  assert.deepEqual([...w.native.shortcuts.keys()], [main]);
+});
+
+test("Esc while a retry upload is waiting for its busy retry sends no second upload", async () => {
+  const w = await open({ preferences: { welcomed: true, check: "always" } });
+  w.native.fail("transcribe", "transcription_network_failed");
+  await w.talk();
+  const before = w.native.count("transcribe");
+  w.native.fail("transcribe", "transcription_busy");
+  const retrying = w.app.dictations.retry();
+  await settle();
+  assert.equal(w.native.count("transcribe"), before + 1);
+  await w.clock.advance(200);
+  await w.press("Escape");
+  assert.equal(w.app.dictations.retrying, false);
+  await retrying;
+  await w.clock.advance(5000);
+  assert.equal(w.native.count("transcribe"), before + 1);
+  assert.equal(w.native.count("personalize"), 0);
+  assert.equal(w.native.count("tidy"), 0);
+  assert.deepEqual(
+    w.app.dictations.kept.map((kept) => kept.code),
+    ["stopped"],
+  );
+  assert.deepEqual([...w.native.shortcuts.keys()], [main]);
+});
+
+test("a slow retry offers Stop waiting after STALLED_MS, with the same result as Esc", async () => {
+  const w = await open({ preferences: { welcomed: true, check: "always" } });
+  w.native.fail("transcribe", "transcription_network_failed");
+  await w.talk();
+  await w.talk();
+  const before = w.native.count("transcribe");
+  const slow = w.native.hold("transcribe");
+  const retrying = w.app.dictations.retry();
+  await settle();
+  await w.clock.advance(ESCAPE_MS + 5);
+  assert.ok(!w.native.shortcuts.has("Escape"), "Esc belongs to other apps again");
+  assert.equal(w.app.dictations.stalled, false);
+  await w.clock.advance(STALLED_MS - ESCAPE_MS - 105);
+  assert.equal(w.app.dictations.stalled, false);
+  await w.clock.advance(200);
+  assert.equal(w.app.dictations.stalled, true);
+  w.app.dictations.stopWaiting();
+  await retrying;
+  slow.answer("um too late");
+  await settle();
+  assert.equal(w.native.count("transcribe"), before + 1);
+  assert.equal(w.native.count("personalize"), 0);
+  assert.equal(w.native.count("tidy"), 0);
+  assert.equal(w.app.dictations.retrying, false);
+  assert.equal(w.app.dictations.stalled, false);
+  assert.deepEqual(
+    w.app.dictations.kept.map((kept) => kept.code),
+    ["stopped", "stopped"],
+  );
+  assert.equal(homeView(w.app).say, "You stopped waiting.");
+  assert.deepEqual(homeView(w.app).actions, ["again"]);
+  assert.deepEqual(w.app.dictations.entries, []);
+
+  const answers = ["First.", "Second."];
+  w.native.reply("transcribe", () => answers.shift());
+  await w.app.dictations.retry();
+  await settle();
+  assert.equal(w.native.count("transcribe"), before + 3);
+  assert.deepEqual(w.app.dictations.kept, []);
+});
+
+test("Esc cancels a concurrent new dictation before stopping a running retry", async () => {
+  // While a new dictation is recording, Esc cancels only the recording.
+  const w = await open({ preferences: { welcomed: true, check: "always" } });
+  w.native.fail("transcribe", "transcription_network_failed");
+  await w.talk();
+  const slow = w.native.hold("transcribe");
+  const retrying = w.app.dictations.retry();
+  await settle();
+  await w.press();
+  await w.speak(0.5);
+  await w.press(heldEsc);
+  await w.release();
+  assert.equal(w.app.dictations.recording, null);
+  assert.equal(w.app.dictations.active.length, 0);
+  assert.equal(w.app.dictations.retrying, true);
+  slow.answer("Kept words.");
+  await retrying;
+  assert.deepEqual(w.app.dictations.kept, []);
+  assert.deepEqual(
+    w.app.dictations.entries.map((entry) => entry.text),
+    ["Kept words."],
+  );
+  assert.deepEqual([...w.native.shortcuts.keys()], [main]);
+
+  // While a new dictation is processing, the first Esc cancels it and a second stops the retry.
+  const w2 = await open({ preferences: { welcomed: true, check: "needed" } });
+  w2.native.fail("live.finish", "live_disconnected");
+  w2.native.fail("transcribe", "transcription_network_failed");
+  await w2.talk();
+  w2.native.reply("live.finish", () => {});
+  const retryUpload = w2.native.hold("transcribe");
+  const retrying2 = w2.app.dictations.retry();
+  await settle();
+  await w2.press();
+  await w2.speak(0.5);
+  await w2.release();
+  assert.equal(w2.app.dictations.active.length, 1);
+  assert.equal(w2.app.dictations.retrying, true);
+  await w2.press("Escape");
+  assert.equal(w2.app.dictations.active.length, 0);
+  assert.equal(w2.app.dictations.retrying, true);
+  assert.ok(w2.native.shortcuts.has("Escape"));
+  await w2.press("Escape");
+  assert.equal(w2.app.dictations.retrying, false);
+  await retrying2;
+  retryUpload.answer("um too late");
+  await settle();
+  assert.deepEqual(
+    w2.app.dictations.kept.map((kept) => kept.code),
+    ["stopped"],
+  );
+  assert.deepEqual([...w2.native.shortcuts.keys()], [main]);
+});
+
+test("Esc is registered during a retry and released once the retry ends", async () => {
+  const w = await open({ preferences: { welcomed: true, check: "always" } });
+  w.native.fail("transcribe", "transcription_network_failed");
+  await w.talk();
+  assert.deepEqual([...w.native.shortcuts.keys()], [main]);
+
+  const slow = w.native.hold("transcribe");
+  const retrying = w.app.dictations.retry();
+  await settle();
+  assert.deepEqual([...w.native.shortcuts.keys()], [main, "Escape", heldEsc]);
+  slow.answer("Finished.");
+  await retrying;
+  assert.deepEqual([...w.native.shortcuts.keys()], [main]);
+
+  // Also released when a retry fails.
+  w.native.fail("transcribe", "transcription_network_failed");
+  await w.talk();
+  const failing = w.native.hold("transcribe");
+  const retryingFail = w.app.dictations.retry();
+  await settle();
+  assert.deepEqual([...w.native.shortcuts.keys()], [main, "Escape", heldEsc]);
+  failing.fail("transcription_network_failed");
+  await retryingFail;
+  assert.deepEqual([...w.native.shortcuts.keys()], [main]);
 });
 
 test("after a while the window offers to stop waiting, which keeps the recording", async () => {
