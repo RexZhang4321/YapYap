@@ -622,14 +622,15 @@ fn parse_realtime_event(value: &Value) -> Result<RealtimeServerEvent, String> {
                         .and_then(|v| v.as_array())
                         .ok_or("live_response_invalid")?;
                     for part in parts {
-                        if part.get("type").and_then(|v| v.as_str()) == Some("output_text") {
-                            let text = part
-                                .get("text")
-                                .and_then(|v| v.as_str())
-                                .ok_or("live_response_invalid")?;
-                            found_text = true;
-                            extracted.push_str(text);
+                        if part.get("type").and_then(|v| v.as_str()) != Some("output_text") {
+                            return Err("live_response_invalid".into());
                         }
+                        let text = part
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .ok_or("live_response_invalid")?;
+                        found_text = true;
+                        extracted.push_str(text);
                     }
                 }
             }
@@ -858,16 +859,19 @@ enum AfterWarm {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct SlotControl {
     generation: u64,
-    warming_gen: Option<u64>,
+    /// Generation of the background task currently owning this slot (while
+    /// connecting or keeping a warm socket alive), cleared only once its final
+    /// retry/back-off state has been recorded.
+    owner_gen: Option<u64>,
     retry: RetryState,
 }
 
 impl SlotControl {
     fn try_begin_warm(&mut self, now: Instant) -> Option<u64> {
-        if self.warming_gen == Some(self.generation) || !self.retry.can_try(now) {
+        if self.owner_gen == Some(self.generation) || !self.retry.can_try(now) {
             return None;
         }
-        self.warming_gen = Some(self.generation);
+        self.owner_gen = Some(self.generation);
         Some(self.generation)
     }
 
@@ -877,8 +881,8 @@ impl SlotControl {
         code: &str,
         now: Instant,
     ) -> Option<Duration> {
-        if self.warming_gen == Some(generation) {
-            self.warming_gen = None;
+        if self.owner_gen == Some(generation) {
+            self.owner_gen = None;
         }
         if generation != self.generation {
             return None;
@@ -887,10 +891,16 @@ impl SlotControl {
     }
 
     fn accept_connected(&mut self, generation: u64, wanted: bool) -> bool {
-        if self.warming_gen == Some(generation) {
-            self.warming_gen = None;
+        if generation == self.generation && wanted {
+            // Keep the slot owned while `keep_warm` runs so a 1 s activity poll
+            // cannot start another attempt between the socket ending and
+            // `finish_kept` recording any back-off.
+            return true;
         }
-        generation == self.generation && wanted
+        if self.owner_gen == Some(generation) {
+            self.owner_gen = None;
+        }
+        false
     }
 
     fn finish_kept(
@@ -900,6 +910,10 @@ impl SlotControl {
         uptime: Duration,
         now: Instant,
     ) -> AfterWarm {
+        // Record failure/reset and release ownership in one critical section.
+        if self.owner_gen == Some(generation) {
+            self.owner_gen = None;
+        }
         if generation != self.generation {
             return AfterWarm::Stop;
         }
@@ -919,13 +933,19 @@ impl SlotControl {
                     None => AfterWarm::Stop,
                 }
             }
-            Kept::Taken | Kept::Dropped => AfterWarm::Stop,
+            Kept::Dropped => {
+                if uptime >= WARM_HEALTHY {
+                    self.retry.reset();
+                }
+                AfterWarm::Stop
+            }
+            Kept::Taken => AfterWarm::Stop,
         }
     }
 
     fn bump_generation(&mut self) {
         self.generation = self.generation.saturating_add(1);
-        self.warming_gen = None;
+        self.owner_gen = None;
         self.retry.reset();
     }
 
@@ -949,7 +969,7 @@ impl<S> WarmSlot<S> {
             wanted: AtomicBool::new(false),
             control: Mutex::new(SlotControl {
                 generation: 0,
-                warming_gen: None,
+                owner_gen: None,
                 retry: RetryState {
                     failures: 0,
                     not_before: None,
@@ -1840,10 +1860,16 @@ mod tests {
         // and does NOT reset the failure streak across repeated quick drops.
         let g = control.try_begin_warm(t0).unwrap();
         assert!(control.accept_connected(g, true));
+        // While the warm socket is held (and even after its receiver drops before
+        // `finish_kept` runs), the slot remains owned so a 1 s poll cannot start
+        // another attempt ahead of the recorded back-off.
+        assert!(control.try_begin_warm(t0).is_none());
         assert_eq!(
             control.finish_kept(g, Kept::Failed, Duration::from_secs(1), t0),
             AfterWarm::RetryAfter(Duration::from_secs(15))
         );
+        // Immediately after `finish_kept` releases ownership, the back-off is already active.
+        assert!(control.try_begin_warm(t0).is_none());
         assert!(control
             .try_begin_warm(t0 + Duration::from_secs(14))
             .is_none());
@@ -1855,18 +1881,46 @@ mod tests {
             AfterWarm::RetryAfter(Duration::from_secs(30))
         );
 
+        // Idle drop (`Kept::Dropped`) before WARM_HEALTHY preserves the failure count;
+        // once it has stayed up at least WARM_HEALTHY, idle close resets failures just
+        // like a planned refresh.
+        let t1b = t1 + Duration::from_secs(30);
+        assert_eq!(control.try_begin_warm(t1b), Some(g));
+        assert!(control.accept_connected(g, true));
+        assert_eq!(
+            control.finish_kept(g, Kept::Dropped, Duration::from_secs(10), t1b),
+            AfterWarm::Stop
+        );
+        assert_eq!(control.retry.failures, 2);
+
+        assert_eq!(control.try_begin_warm(t1b), Some(g));
+        assert!(control.accept_connected(g, true));
+        assert_eq!(
+            control.finish_kept(g, Kept::Dropped, WARM_HEALTHY, t1b + WARM_HEALTHY),
+            AfterWarm::Stop
+        );
+        assert_eq!(control.retry.failures, 0);
+
         // Planned refresh after staying healthy resets failures and reconnects at once.
-        let t2 = t1 + Duration::from_secs(30);
+        let t2 = t1b + WARM_HEALTHY;
         assert_eq!(control.try_begin_warm(t2), Some(g));
         assert!(control.accept_connected(g, true));
         assert_eq!(
-            control.finish_kept(g, Kept::Refresh, WARM_HEALTHY, t2 + WARM_HEALTHY),
+            control.finish_kept(g, Kept::Failed, Duration::from_secs(1), t2),
+            AfterWarm::RetryAfter(Duration::from_secs(15))
+        );
+        assert_eq!(control.retry.failures, 1);
+        let t2b = t2 + Duration::from_secs(15);
+        assert_eq!(control.try_begin_warm(t2b), Some(g));
+        assert!(control.accept_connected(g, true));
+        assert_eq!(
+            control.finish_kept(g, Kept::Refresh, WARM_HEALTHY, t2b + WARM_HEALTHY),
             AfterWarm::ReconnectNow
         );
         assert_eq!(control.retry.failures, 0);
 
         // Unexpected close after staying healthy resets prior streak, then backs off from 15 s.
-        let t3 = t2 + WARM_HEALTHY;
+        let t3 = t2b + WARM_HEALTHY;
         assert_eq!(control.try_begin_warm(t3), Some(g));
         assert!(control.accept_connected(g, true));
         assert_eq!(
@@ -1878,6 +1932,44 @@ mod tests {
         control.note_dictation_ready();
         assert_eq!(control.retry.failures, 0);
         assert!(control.retry.can_try(t3));
+
+        // Ordering check on WarmSlot: dropping the warm receiver (`available()` becomes
+        // false) before `finish_kept` runs still blocks a poll from starting a new attempt.
+        let poll_slot: WarmSlot<()> = WarmSlot::new();
+        poll_slot.wanted.store(true, Ordering::Release);
+        let pg = poll_slot.try_begin_warm(t0).unwrap();
+        let (take, requests) = oneshot::channel();
+        {
+            let mut ctrl = poll_slot.control.lock().unwrap();
+            let mut warm = poll_slot.warm.lock().unwrap();
+            assert!(ctrl.accept_connected(pg, true));
+            *warm = Some(Warm {
+                generation: pg,
+                context: crate::personalization::StreamContext::default(),
+                take,
+                alive: Arc::new(Mutex::new(SystemTime::now())),
+            });
+        }
+        assert!(poll_slot.available());
+        // Simulate `keep_warm` returning `Kept::Failed` and dropping `requests` before
+        // `finish_kept` acquires the control lock.
+        drop(requests);
+        assert!(!poll_slot.available());
+        assert!(poll_slot.try_begin_warm(t0).is_none());
+        // Now `finish_kept` records the failure and releases ownership atomically; a poll
+        // right afterward is blocked by back-off until `t0 + 15 s`.
+        assert_eq!(
+            poll_slot.finish_kept(pg, Kept::Failed, Duration::from_secs(1), t0),
+            AfterWarm::RetryAfter(Duration::from_secs(15))
+        );
+        assert!(poll_slot.try_begin_warm(t0).is_none());
+        assert!(poll_slot
+            .try_begin_warm(t0 + Duration::from_secs(14))
+            .is_none());
+        assert_eq!(
+            poll_slot.try_begin_warm(t0 + Duration::from_secs(15)),
+            Some(pg)
+        );
 
         // 2b. Switching mini -> full -> mini while the first mini connect is still opening:
         // stale generation's late permanent failure or late socket cannot touch the new slot.
@@ -1892,10 +1984,10 @@ mod tests {
         let gen3 = mini.try_begin_warm(t0).unwrap();
         assert!(gen3 > gen1);
 
-        // Late permanent failure from gen1 must NOT stop mini or clear gen3's warming state.
+        // Late permanent failure from gen1 must NOT stop mini or clear gen3's ownership.
         assert_eq!(mini.finish_connect_err(gen1, "live_unauthorized", t0), None);
         assert!(!mini.control.lock().unwrap().retry.stopped);
-        assert_eq!(mini.control.lock().unwrap().warming_gen, Some(gen3));
+        assert_eq!(mini.control.lock().unwrap().owner_gen, Some(gen3));
         // Late socket from gen1 must be rejected so caller closes it.
         assert!(!mini.control.lock().unwrap().accept_connected(gen1, true));
         // Late keep_warm end from gen1 must be ignored.
@@ -1904,6 +1996,7 @@ mod tests {
             AfterWarm::Stop
         );
         assert_eq!(mini.control.lock().unwrap().retry.failures, 0);
+        assert_eq!(mini.control.lock().unwrap().owner_gen, Some(gen3));
 
         // Key change bumps generation and invalidates gen3 too.
         mini.bump_generation();
@@ -2251,6 +2344,55 @@ mod tests {
             }))
             .unwrap_err(),
             "live_response_invalid"
+        );
+
+        // Assistant message with valid output_text followed by a null part, a part
+        // without a type, or a refusal part must reject the whole reply.
+        for bad_part in [
+            json!(null),
+            json!({"text": "missing type"}),
+            json!({"type": "refusal", "refusal": "cannot comply"}),
+        ] {
+            assert_eq!(
+                parse_realtime_event(&json!({
+                    "type": "response.done",
+                    "response": {
+                        "status": "completed",
+                        "output": [{
+                            "type": "message",
+                            "role": "assistant",
+                            "status": "completed",
+                            "content": [
+                                {"type": "output_text", "text": "Part one."},
+                                bad_part
+                            ]
+                        }]
+                    }
+                }))
+                .unwrap_err(),
+                "live_response_invalid"
+            );
+        }
+
+        // Separate non-message output items (such as a reasoning item) stay allowed.
+        assert_eq!(
+            parse_realtime_event(&json!({
+                "type": "response.done",
+                "response": {
+                    "status": "completed",
+                    "output": [
+                        {"type": "reasoning", "id": "rs_1", "summary": []},
+                        {
+                            "type": "message",
+                            "role": "assistant",
+                            "status": "completed",
+                            "content": [{"type": "output_text", "text": "Book the flight for May."}]
+                        }
+                    ]
+                }
+            }))
+            .unwrap(),
+            RealtimeServerEvent::ResponseDone(Some("Book the flight for May.".into()))
         );
 
         // Non-empty output without any output_text (e.g. refusal) fails rather than falling back
