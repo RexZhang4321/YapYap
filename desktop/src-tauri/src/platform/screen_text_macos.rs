@@ -1,26 +1,38 @@
 //! macOS visible screen-text reader using the Accessibility API.
 //!
 //! Written in the style of `insertion_macos.rs` and `field_reader.rs`:
-//! - Checks Accessibility permission via `app_control_macos` without ever
-//!   prompting the user.
-//! - Sets `AXUIElementSetMessagingTimeout` so a slow app cannot hang YapYap.
-//! - Never reads `AXSecureTextField` (neither focused nor during window walks).
-//! - Prefers `AXVisibleCharacterRange` + `AXStringForRange` on the focused
-//!   element; clamps to the tail of `AXNumberOfCharacters` / `AXValue` so
-//!   terminals such as Ghostty never return their whole scrollback.
-//! - Leaves Chromium/Electron accessibility asleep unless `options.wake` is true.
-use super::{truncate_tail, FocusedRead, ReadOptions, ScreenTextSource, TextCollector};
-use crate::platform::app_control_macos as app_control;
+//! - Checks Accessibility permission via `app_control_macos` without prompting.
+//! - Takes PID and bundle identifier from one `NSRunningApplication` snapshot,
+//!   and checks at the end of a foreground read that the same PID is still in
+//!   front.
+//! - Wraps every obtained `AXUIElement` through `AxElement::from_raw`, setting
+//!   `AXUIElementSetMessagingTimeout` on every element (app, window, focused,
+//!   ancestors, and children) so a suspended app cannot stall YapYap.
+//! - Fail-closed on security: failed or timed-out `AXRole`/`AXSubrole` queries
+//!   count as secure and skip the element; `AXSecureTextField` is never read.
+//! - Skips the Dock and Finder's desktop, requires `AXRole == "AXWindow"` for
+//!   window walks, starts from the focused element's `AXWebArea`, `AXScrollArea`,
+//!   or `AXTextArea` when available, and prunes toolbars, tab groups, menus,
+//!   address/search bars, bookmarks, and caption buttons.
+//! - Without a visible range, reads only about the last screenful (60 lines,
+//!   <= 4,000 chars) and checks `AXNumberOfCharacters` first so huge terminal
+//!   scrollback (`AXValue`) is never copied.
+//! - Reuses `insertion_macos` Chromium detection and wake-at-most-once logic,
+//!   bounded to its own share of the read budget.
+use super::{
+    truncate_last_screenful, FocusedRead, NodeInfo, NodeKind, ReadOptions, ScreenTextSource,
+    FALLBACK_MAX_CHARS, FALLBACK_MAX_LINES,
+};
+use crate::platform::{app_control_macos as app_control, insertion_macos};
 use core_foundation::{
     array::CFArray,
-    base::{CFEqual, CFGetTypeID, CFRange, CFRelease, CFRetain, CFType, CFTypeRef, TCFType},
-    boolean::CFBoolean,
+    base::{CFGetTypeID, CFRange, CFRelease, CFRetain, CFType, CFTypeRef, TCFType},
     number::CFNumber,
     string::{CFString, CFStringGetCharacters, CFStringRef},
 };
 use objc2::{class, msg_send, rc::autoreleasepool, runtime::AnyObject};
 use std::{
-    ffi::c_void,
+    ffi::{c_char, c_void, CStr},
     ptr,
     time::{Duration, Instant},
 };
@@ -28,8 +40,8 @@ use std::{
 const AX_RANGE: u32 = 4; // kAXValueCFRangeType
 const AX_UNSUPPORTED: i32 = -25205;
 const AX_NO_VALUE: i32 = -25212;
-const MAX_WALK_DEPTH: usize = 32;
 const MAX_AX_TIMEOUT_SECS: f32 = 0.3;
+const MAX_ANCESTOR_HOPS: usize = 16;
 const WAKE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 #[repr(C)]
@@ -55,7 +67,6 @@ extern "C" {
         parameter: CFTypeRef,
         value: *mut CFTypeRef,
     ) -> i32;
-    fn AXUIElementSetAttributeValue(element: CFTypeRef, name: CFTypeRef, value: CFTypeRef) -> i32;
     fn AXValueGetTypeID() -> usize;
     fn AXValueGetValue(value: CFTypeRef, kind: u32, output: *mut c_void) -> u8;
     fn AXValueCreate(kind: u32, input: *const c_void) -> CFTypeRef;
@@ -79,6 +90,38 @@ impl Drop for OwnedCf {
     }
 }
 
+/// An owned `AXUIElement` whose messaging timeout is always set on creation.
+/// Every AX call takes `&AxElement` so no element can be queried without a
+/// bounded messaging timeout.
+pub(crate) struct AxElement(OwnedCf);
+impl AxElement {
+    /// Takes ownership of a `+1` retained `CFTypeRef`, verifies it is an
+    /// `AXUIElement`, and sets its messaging timeout. Releases on mismatch.
+    unsafe fn from_owned(owned: OwnedCf, timeout_secs: f32) -> Option<Self> {
+        if CFGetTypeID(owned.raw()) != AXUIElementGetTypeID() {
+            return None;
+        }
+        AXUIElementSetMessagingTimeout(owned.raw(), timeout_secs);
+        Some(Self(owned))
+    }
+
+    /// Retains a borrowed `CFTypeRef`, verifies it is an `AXUIElement`, and
+    /// sets its messaging timeout.
+    unsafe fn from_borrowed(raw: CFTypeRef, timeout_secs: f32) -> Option<Self> {
+        if raw.is_null() || CFGetTypeID(raw) != AXUIElementGetTypeID() {
+            return None;
+        }
+        CFRetain(raw);
+        let owned = OwnedCf::new(raw)?;
+        AXUIElementSetMessagingTimeout(owned.raw(), timeout_secs);
+        Some(Self(owned))
+    }
+
+    fn raw(&self) -> CFTypeRef {
+        self.0.raw()
+    }
+}
+
 fn answer(status: i32, value: CFTypeRef) -> Result<OwnedCf, i32> {
     if status != 0 {
         if !value.is_null() {
@@ -91,7 +134,7 @@ fn answer(status: i32, value: CFTypeRef) -> Result<OwnedCf, i32> {
     unsafe { OwnedCf::new(value) }.ok_or(AX_NO_VALUE)
 }
 
-fn copy_attribute(element: &OwnedCf, name: &str) -> Result<OwnedCf, i32> {
+fn copy_attribute(element: &AxElement, name: &str) -> Result<OwnedCf, i32> {
     let name = CFString::new(name);
     let mut value = ptr::null();
     let status =
@@ -99,10 +142,9 @@ fn copy_attribute(element: &OwnedCf, name: &str) -> Result<OwnedCf, i32> {
     answer(status, value)
 }
 
-fn child_element(owner: &OwnedCf, name: &str) -> Option<OwnedCf> {
-    copy_attribute(owner, name)
-        .ok()
-        .filter(|value| unsafe { CFGetTypeID(value.raw()) == AXUIElementGetTypeID() })
+fn child_element(owner: &AxElement, name: &str, timeout_secs: f32) -> Option<AxElement> {
+    let owned = copy_attribute(owner, name).ok()?;
+    unsafe { AxElement::from_owned(owned, timeout_secs) }
 }
 
 /// Read as UTF-16 so half a surrogate pair never panics (same as `insertion_macos.rs`).
@@ -123,11 +165,11 @@ fn cf_string(value: &OwnedCf) -> Option<String> {
     }
 }
 
-fn text_attribute(element: &OwnedCf, name: &str) -> Option<String> {
+fn text_attribute(element: &AxElement, name: &str) -> Option<String> {
     cf_string(&copy_attribute(element, name).ok()?)
 }
 
-fn range_attribute(element: &OwnedCf, name: &str) -> Option<Range> {
+fn range_attribute(element: &AxElement, name: &str) -> Option<Range> {
     let value = copy_attribute(element, name).ok()?;
     let mut range = Range::default();
     let ok = unsafe {
@@ -137,13 +179,13 @@ fn range_attribute(element: &OwnedCf, name: &str) -> Option<Range> {
     (ok && range.location >= 0 && range.length >= 0).then_some(range)
 }
 
-fn number_attribute(element: &OwnedCf, name: &str) -> Option<isize> {
+fn number_attribute(element: &AxElement, name: &str) -> Option<isize> {
     let value = copy_attribute(element, name).ok()?;
     let cf = unsafe { CFType::wrap_under_get_rule(value.raw()) };
     cf.downcast::<CFNumber>()?.to_i64().map(|v| v as isize)
 }
 
-fn string_for_range(element: &OwnedCf, range: Range) -> Option<String> {
+fn string_for_range(element: &AxElement, range: Range) -> Option<String> {
     if range.length <= 0 {
         return None;
     }
@@ -161,60 +203,141 @@ fn string_for_range(element: &OwnedCf, range: Range) -> Option<String> {
     cf_string(&answer(status, value).ok()?)
 }
 
-fn is_secure_field(element: &OwnedCf) -> bool {
-    ["AXRole", "AXSubrole"]
-        .iter()
-        .any(|attr| text_attribute(element, attr).is_some_and(|role| role == "AXSecureTextField"))
+/// Fail-closed role/subrole lookup: returns `None` if `AXRole` fails/times out,
+/// if `AXSubrole` fails with an unexpected error (e.g., timeout), or if either
+/// reports `AXSecureTextField`.
+fn safe_role_and_subrole(element: &AxElement) -> Option<(String, Option<String>)> {
+    let role_val = copy_attribute(element, "AXRole").ok()?;
+    let role = cf_string(&role_val)?;
+    if role == "AXSecureTextField" {
+        return None;
+    }
+    let subrole = match copy_attribute(element, "AXSubrole") {
+        Ok(val) => {
+            let sub = cf_string(&val)?;
+            if sub == "AXSecureTextField" {
+                return None;
+            }
+            Some(sub)
+        }
+        // Elements without a subrole legitimately answer unsupported/no-value.
+        Err(AX_UNSUPPORTED) | Err(AX_NO_VALUE) => None,
+        // Any other error (timeout, IPC failure) fails closed as secure/unknown.
+        Err(_) => return None,
+    };
+    Some((role, subrole))
 }
 
-fn element_children(element: &OwnedCf) -> Vec<OwnedCf> {
-    let array_val = copy_attribute(element, "AXVisibleChildren")
-        .or_else(|_| copy_attribute(element, "AXChildren"));
-    let Ok(array_val) = array_val else {
-        return Vec::new();
-    };
-    let cf = unsafe { CFType::wrap_under_get_rule(array_val.raw()) };
-    // Only the untyped array can be downcast; each item's type is checked below.
-    let Some(array) = cf.downcast::<CFArray>() else {
-        return Vec::new();
-    };
-    let ax_type_id = unsafe { AXUIElementGetTypeID() };
-    let mut out = Vec::with_capacity(array.len() as usize);
-    for item in array.iter() {
-        let raw: CFTypeRef = *item;
-        if unsafe { CFGetTypeID(raw) == ax_type_id } {
-            unsafe {
-                CFRetain(raw);
-            }
-            if let Some(owned) = unsafe { OwnedCf::new(raw) } {
-                out.push(owned);
+fn is_chrome_role(role: &str, subrole: Option<&str>, identifier: Option<&str>) -> bool {
+    if matches!(
+        role,
+        "AXToolbar"
+            | "AXTabGroup"
+            | "AXMenuBar"
+            | "AXMenu"
+            | "AXMenuItem"
+            | "AXMenuButton"
+            | "AXStatusItem"
+            | "AXScrollBar"
+            | "AXRuler"
+            | "AXGrowArea"
+            | "AXImage"
+            | "AXProgressIndicator"
+            | "AXBusyIndicator"
+            | "AXButton"
+            | "AXPopUpButton"
+            | "AXDisclosureTriangle"
+            | "AXSplitter"
+    ) {
+        return true;
+    }
+    if subrole.is_some_and(|s| {
+        matches!(
+            s,
+            "AXCloseButton"
+                | "AXMinimizeButton"
+                | "AXZoomButton"
+                | "AXFullScreenButton"
+                | "AXToolbarButton"
+                | "AXTabButton"
+                | "AXSearchField"
+                | "AXDesktop"
+        )
+    }) {
+        return true;
+    }
+    if role != "AXWebArea" {
+        if let Some(id) = identifier {
+            let lower = id.to_ascii_lowercase();
+            if [
+                "toolbar",
+                "tabbar",
+                "tabstrip",
+                "bookmark",
+                "address",
+                "locationbar",
+                "statusbar",
+                "titlebar",
+                "omnibox",
+            ]
+            .iter()
+            .any(|needle| lower.contains(needle))
+            {
+                return true;
             }
         }
     }
-    out
+    false
 }
 
-fn set_true(element: &OwnedCf, name: &str) -> i32 {
-    let name = CFString::new(name);
-    unsafe {
-        AXUIElementSetAttributeValue(
-            element.raw(),
-            name.as_CFTypeRef(),
-            CFBoolean::true_value().as_CFTypeRef(),
-        )
+/// Copies at most `max_children` child elements (setting messaging timeouts on
+/// each), falling back to `AXChildren` when `AXVisibleChildren` fails OR is
+/// empty. Returns `(children, hit_cap)`.
+fn element_children(
+    element: &AxElement,
+    max_children: usize,
+    timeout_secs: f32,
+) -> (Vec<AxElement>, bool) {
+    if max_children == 0 {
+        return (Vec::new(), false);
     }
+    let fetch_array = |attr: &str| -> Option<OwnedCf> {
+        let val = copy_attribute(element, attr).ok()?;
+        let cf = unsafe { CFType::wrap_under_get_rule(val.raw()) };
+        let array = cf.downcast::<CFArray>()?;
+        (array.len() > 0).then_some(val)
+    };
+    let Some(array_val) = fetch_array("AXVisibleChildren").or_else(|| fetch_array("AXChildren"))
+    else {
+        return (Vec::new(), false);
+    };
+    let cf = unsafe { CFType::wrap_under_get_rule(array_val.raw()) };
+    let Some(array) = cf.downcast::<CFArray>() else {
+        return (Vec::new(), false);
+    };
+    let total = array.len().max(0) as usize;
+    let take = total.min(max_children);
+    let capped = total > max_children;
+    let mut out = Vec::with_capacity(take);
+    for item in array.iter().take(take) {
+        let raw: CFTypeRef = *item;
+        if let Some(child) = unsafe { AxElement::from_borrowed(raw, timeout_secs) } {
+            out.push(child);
+        }
+    }
+    (out, capped)
 }
 
-fn is_true(element: &OwnedCf, name: &str) -> bool {
-    copy_attribute(element, name).is_ok_and(|value| unsafe {
-        CFEqual(value.raw(), CFBoolean::true_value().as_CFTypeRef()) != 0
-    })
-}
-
-/// Reads visible text from a text area/field, clamping to the visible range or
-/// the last `max_chars` characters so terminals like Ghostty never return their
-/// entire scrollback history.
-fn read_visible_or_tail_text(element: &OwnedCf, max_chars: usize) -> Option<(String, bool)> {
+/// Reads visible text from a text area/field.
+/// - Prefers `AXVisibleCharacterRange` + `AXStringForRange`.
+/// - Without a visible range, checks `AXNumberOfCharacters` first so huge
+///   scrollback (`AXValue`) is never copied, and keeps only about the last
+///   screenful (60 lines, <= 4,000 chars).
+fn read_text_area(
+    element: &AxElement,
+    max_chars: usize,
+    allow_value_fallback: bool,
+) -> Option<(String, bool)> {
     if max_chars == 0 {
         return None;
     }
@@ -233,28 +356,74 @@ fn read_visible_or_tail_text(element: &OwnedCf, max_chars: usize) -> Option<(Str
         }
     }
 
-    // Fallback: ask for the tail range via `AXNumberOfCharacters` + `AXStringForRange`
-    // before touching full `AXValue`, avoiding transferring huge scrollback buffers.
+    let fallback_cap = max_chars.min(FALLBACK_MAX_CHARS);
     if let Some(total) = number_attribute(element, "AXNumberOfCharacters") {
-        if total > 0 {
-            let truncated = total > cap;
-            let len = total.min(cap);
-            let loc = total.saturating_sub(len);
-            if let Some(text) = string_for_range(
-                element,
-                Range {
-                    location: loc,
-                    length: len,
-                },
-            ) {
-                if !text.trim().is_empty() {
-                    return Some((text, truncated));
-                }
+        if total <= 0 {
+            return None;
+        }
+        let ask = fallback_cap as isize;
+        let len = total.min(ask);
+        let loc = total.saturating_sub(len);
+        if let Some(text) = string_for_range(
+            element,
+            Range {
+                location: loc,
+                length: len,
+            },
+        ) {
+            if !text.trim().is_empty() {
+                let (clamped, cut) =
+                    truncate_last_screenful(text.trim(), FALLBACK_MAX_LINES, fallback_cap);
+                return Some((clamped, total > len || cut));
             }
+        }
+        // Length is known: do NOT copy a huge `AXValue` when it exceeds our
+        // last-screenful cap (e.g. a terminal's entire scrollback buffer).
+        if !allow_value_fallback || total > FALLBACK_MAX_CHARS as isize {
+            return None;
         }
     }
 
-    None
+    if !allow_value_fallback {
+        return None;
+    }
+    let value = text_attribute(element, "AXValue")?;
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(truncate_last_screenful(
+        trimmed,
+        FALLBACK_MAX_LINES,
+        fallback_cap,
+    ))
+}
+
+/// Captures BOTH PID and lowercased bundle identifier from a single
+/// `NSRunningApplication` snapshot so they can never disagree across an app
+/// switch.
+fn frontmost_app_identity() -> Option<(i32, String)> {
+    autoreleasepool(|_| unsafe {
+        let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let application: *mut AnyObject = msg_send![workspace, frontmostApplication];
+        if application.is_null() {
+            return None;
+        }
+        let pid: i32 = msg_send![application, processIdentifier];
+        if pid <= 0 || pid == std::process::id() as i32 {
+            return None;
+        }
+        let bundle: *mut AnyObject = msg_send![application, bundleIdentifier];
+        if bundle.is_null() {
+            return None;
+        }
+        let utf8: *const c_char = msg_send![bundle, UTF8String];
+        if utf8.is_null() {
+            return None;
+        }
+        let id = CStr::from_ptr(utf8).to_string_lossy().to_lowercase();
+        (!id.is_empty()).then_some((pid, id))
+    })
 }
 
 fn frontmost_pid() -> Option<i32> {
@@ -273,29 +442,32 @@ pub(crate) struct NativeSource {
     pid: i32,
     app_id: Option<String>,
     permission: bool,
-    app: Option<OwnedCf>,
+    verify_frontmost: bool,
+    timeout_secs: f32,
+    app: Option<AxElement>,
 }
 
 impl NativeSource {
     #[allow(dead_code)] // Step 1 (HAN-69): called by `read_visible_text` in Step 2.
     pub(crate) fn new(options: &ReadOptions) -> Option<Self> {
-        let pid = frontmost_pid()?;
-        let app_id = crate::platform::app_identity::frontmost_app_id();
-        Self::for_pid(pid, app_id, options)
+        let (pid, app_id) = frontmost_app_identity()?;
+        Self::for_pid(pid, Some(app_id), true, options)
     }
 
-    fn for_pid(pid: i32, app_id: Option<String>, options: &ReadOptions) -> Option<Self> {
+    fn for_pid(
+        pid: i32,
+        app_id: Option<String>,
+        verify_frontmost: bool,
+        options: &ReadOptions,
+    ) -> Option<Self> {
         let permission = app_control::allowed_somewhere() && app_control::allowed_in(pid);
+        let timeout_secs = options
+            .timeout
+            .as_secs_f32()
+            .clamp(0.05, MAX_AX_TIMEOUT_SECS);
         let app = if permission {
-            let elem = unsafe { OwnedCf::new(AXUIElementCreateApplication(pid))? };
-            let secs = options
-                .timeout
-                .as_secs_f32()
-                .clamp(0.05, MAX_AX_TIMEOUT_SECS);
-            unsafe {
-                AXUIElementSetMessagingTimeout(elem.raw(), secs);
-            }
-            Some(elem)
+            let owned = unsafe { OwnedCf::new(AXUIElementCreateApplication(pid))? };
+            unsafe { AxElement::from_owned(owned, timeout_secs) }
         } else {
             None
         };
@@ -303,46 +475,113 @@ impl NativeSource {
             pid,
             app_id,
             permission,
+            verify_frontmost,
+            timeout_secs,
             app,
         })
     }
 
-    fn maybe_wake(&self, deadline: Instant) {
-        let Some(app) = self.app.as_ref() else {
-            return;
-        };
-        if !matches!(copy_attribute(app, "AXFocusedUIElement"), Err(AX_NO_VALUE)) {
-            return;
+    fn verified_window(&self) -> Option<AxElement> {
+        let app = self.app.as_ref()?;
+        let window = child_element(app, "AXFocusedWindow", self.timeout_secs)
+            .or_else(|| child_element(app, "AXMainWindow", self.timeout_secs))?;
+        let (role, subrole) = safe_role_and_subrole(&window)?;
+        if role != "AXWindow" || subrole.as_deref() == Some("AXDesktop") {
+            return None;
         }
-        // Same wake strategy as `insertion_macos.rs`: Electron honors
-        // `AXManualAccessibility`; Chromium browsers need `AXEnhancedUserInterface`,
-        // which stays on for that process.
-        if set_true(app, "AXManualAccessibility") == AX_UNSUPPORTED
-            && !is_true(app, "AXEnhancedUserInterface")
-        {
-            set_true(app, "AXEnhancedUserInterface");
-        }
-        while Instant::now() < deadline {
-            if !matches!(copy_attribute(app, "AXFocusedUIElement"), Err(AX_NO_VALUE)) {
-                return;
+        Some(window)
+    }
+
+    /// Climbs from `AXFocusedUIElement` to its enclosing `AXWebArea`,
+    /// `AXScrollArea`, or `AXTextArea`. Returns `None` if focus is secure,
+    /// unknown, or inside window chrome (toolbar/tab bar/address bar).
+    fn focused_content_container(&self, deadline: Instant) -> Option<AxElement> {
+        let app = self.app.as_ref()?;
+        let focused = child_element(app, "AXFocusedUIElement", self.timeout_secs)?;
+        let mut best: Option<AxElement> = None;
+        let mut current = focused;
+        for _ in 0..MAX_ANCESTOR_HOPS {
+            if Instant::now() >= deadline {
+                return None;
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return;
+            let (role, subrole) = safe_role_and_subrole(&current)?;
+            let ident = text_attribute(&current, "AXIdentifier");
+            if is_chrome_role(&role, subrole.as_deref(), ident.as_deref()) {
+                return None;
             }
-            std::thread::sleep(WAKE_POLL_INTERVAL.min(remaining));
+            if role == "AXWindow" {
+                break;
+            }
+            if role == "AXWebArea" {
+                return Some(current);
+            }
+            if best.is_none() && matches!(role.as_str(), "AXScrollArea" | "AXTextArea") {
+                best = Some(current);
+                let Some(parent) =
+                    child_element(best.as_ref().unwrap(), "AXParent", self.timeout_secs)
+                else {
+                    break;
+                };
+                current = parent;
+                continue;
+            }
+            let Some(parent) = child_element(&current, "AXParent", self.timeout_secs) else {
+                break;
+            };
+            current = parent;
         }
+        best
     }
 }
 
 impl ScreenTextSource for NativeSource {
+    type Node = AxElement;
+
     fn has_permission(&self) -> bool {
-        let _ = self.pid;
         self.permission
     }
 
     fn app_id(&self) -> Option<String> {
         self.app_id.clone()
+    }
+
+    fn is_shell_or_desktop(&self) -> bool {
+        match self.app_id.as_deref() {
+            Some("com.apple.dock") => true,
+            // Finder's desktop has no ordinary AXWindow (or has AXDesktop subrole).
+            Some("com.apple.finder") => self.verified_window().is_none(),
+            _ => false,
+        }
+    }
+
+    fn still_frontmost(&self) -> bool {
+        !self.verify_frontmost || frontmost_pid() == Some(self.pid)
+    }
+
+    fn prepare_for_walk(&mut self, options: &ReadOptions, wake_deadline: Instant) {
+        if !options.wake || Instant::now() >= wake_deadline {
+            return;
+        }
+        if !insertion_macos::is_chromium_pid(self.pid) {
+            return;
+        }
+        let Some(app) = self.app.as_ref() else {
+            return;
+        };
+        // Wake at most once (re-sending Chrome's flag restarts its tree build),
+        // then poll within `wake_deadline` leaving budget for the walk.
+        let mut sent_wake = false;
+        loop {
+            if insertion_macos::chromium_app_awake_or_wake(app.raw(), !sent_wake) {
+                return;
+            }
+            sent_wake = true;
+            let remaining = wake_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return;
+            }
+            std::thread::sleep(WAKE_POLL_INTERVAL.min(remaining));
+        }
     }
 
     fn read_focused(&mut self, max_chars: usize, deadline: Instant) -> FocusedRead {
@@ -352,110 +591,84 @@ impl ScreenTextSource for NativeSource {
         let Some(app) = self.app.as_ref() else {
             return FocusedRead::Unavailable;
         };
-        let Some(focused) = child_element(app, "AXFocusedUIElement") else {
+        let Some(focused) = child_element(app, "AXFocusedUIElement", self.timeout_secs) else {
             return FocusedRead::Unavailable;
         };
-        if is_secure_field(&focused) {
+        // Fail-closed: unknown/failed role or subrole counts as secure.
+        let Some((role, subrole)) = safe_role_and_subrole(&focused) else {
             return FocusedRead::Password;
+        };
+        let ident = text_attribute(&focused, "AXIdentifier");
+        if is_chrome_role(&role, subrole.as_deref(), ident.as_deref()) {
+            return FocusedRead::Unavailable;
         }
-        match read_visible_or_tail_text(&focused, max_chars) {
+        // Only use focused visible/tail range (never copy huge raw AXValue here).
+        match read_text_area(&focused, max_chars, false) {
             Some((text, truncated)) => FocusedRead::Text { text, truncated },
             None => FocusedRead::Unavailable,
         }
     }
 
-    fn walk_window(&mut self, options: &ReadOptions, deadline: Instant, sink: &TextCollector) {
-        if options.wake {
-            self.maybe_wake(deadline);
+    fn content_root(&mut self, deadline: Instant) -> Option<AxElement> {
+        if let Some(focused_area) = self.focused_content_container(deadline) {
+            return Some(focused_area);
         }
+        self.verified_window()
+    }
+
+    fn inspect_node(
+        &mut self,
+        node: &AxElement,
+        is_root: bool,
+        remaining_chars: usize,
+        _deadline: Instant,
+    ) -> NodeInfo {
+        let Some((role, subrole)) = safe_role_and_subrole(node) else {
+            return NodeInfo::skip(NodeKind::SecureOrUnknown);
+        };
+        if role == "AXWindow" {
+            if subrole.as_deref() == Some("AXDesktop") {
+                return NodeInfo::skip(NodeKind::Chrome);
+            }
+            return NodeInfo::container(NodeKind::Window);
+        }
+        let ident = text_attribute(node, "AXIdentifier");
+        if is_chrome_role(&role, subrole.as_deref(), ident.as_deref()) {
+            return NodeInfo::skip(NodeKind::Chrome);
+        }
+        if is_root && role == "AXWebArea" {
+            return NodeInfo::container(NodeKind::ContentContainer);
+        }
+
+        match role.as_str() {
+            "AXWebArea" | "AXScrollArea" => NodeInfo::container(NodeKind::ContentContainer),
+            "AXTextArea" | "AXTextField" => match read_text_area(node, remaining_chars, true) {
+                Some((text, cut)) => NodeInfo::leaf(NodeKind::TextArea, text, cut),
+                None => NodeInfo::skip(NodeKind::TextArea),
+            },
+            "AXStaticText" => {
+                let text = text_attribute(node, "AXValue")
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| text_attribute(node, "AXTitle"));
+                match text {
+                    Some(t) => NodeInfo::leaf(NodeKind::TextLeaf, t, false),
+                    None => NodeInfo::skip(NodeKind::TextLeaf),
+                }
+            }
+            _ => NodeInfo::container(NodeKind::Container),
+        }
+    }
+
+    fn children(
+        &mut self,
+        node: &AxElement,
+        max_children: usize,
+        deadline: Instant,
+    ) -> (Vec<AxElement>, bool) {
         if Instant::now() >= deadline {
-            sink.mark_truncated();
-            return;
+            return (Vec::new(), false);
         }
-        let Some(app) = self.app.as_ref() else {
-            return;
-        };
-        let Some(window) =
-            child_element(app, "AXFocusedWindow").or_else(|| child_element(app, "AXMainWindow"))
-        else {
-            return;
-        };
-
-        let mut stack: Vec<(OwnedCf, usize, bool)> = Vec::with_capacity(64);
-        stack.push((window, 0, true));
-
-        while let Some((elem, depth, is_root)) = stack.pop() {
-            if Instant::now() >= deadline {
-                sink.mark_truncated();
-                break;
-            }
-            if sink.is_full() || !sink.record_element() {
-                break;
-            }
-            if is_secure_field(&elem) {
-                continue;
-            }
-
-            let role = text_attribute(&elem, "AXRole").unwrap_or_default();
-            let mut extracted_leaf = false;
-
-            if !is_root {
-                let remaining = sink.remaining_chars();
-                if remaining == 0 {
-                    sink.mark_truncated();
-                    break;
-                }
-                match role.as_str() {
-                    "AXTextArea" | "AXTextField" => {
-                        if let Some((text, cut)) = read_visible_or_tail_text(&elem, remaining) {
-                            if cut {
-                                sink.mark_truncated();
-                            }
-                            if !sink.push_chunk(&text) {
-                                break;
-                            }
-                            extracted_leaf = true;
-                        } else if let Some(value) = text_attribute(&elem, "AXValue") {
-                            let (tail, cut) = truncate_tail(value.trim(), remaining);
-                            if cut {
-                                sink.mark_truncated();
-                            }
-                            if !tail.is_empty() && !sink.push_chunk(&tail) {
-                                break;
-                            }
-                            extracted_leaf = true;
-                        }
-                    }
-                    "AXStaticText" => {
-                        let text = text_attribute(&elem, "AXValue")
-                            .filter(|s| !s.trim().is_empty())
-                            .or_else(|| text_attribute(&elem, "AXTitle"));
-                        if let Some(text) = text {
-                            if !sink.push_chunk(&text) {
-                                break;
-                            }
-                            extracted_leaf = true;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-
-            if extracted_leaf || depth >= MAX_WALK_DEPTH {
-                continue;
-            }
-            if matches!(
-                role.as_str(),
-                "AXScrollBar" | "AXMenuBar" | "AXImage" | "AXProgressIndicator"
-            ) {
-                continue;
-            }
-
-            let children = element_children(&elem);
-            for child in children.into_iter().rev() {
-                stack.push((child, depth + 1, false));
-            }
-        }
+        element_children(node, max_children, self.timeout_secs)
     }
 }
 
@@ -466,6 +679,23 @@ mod measure_tests {
         read_visible_text, run_source_sync, ScreenText, TextCollector,
     };
     use crate::screen_words::pick_words;
+
+    #[test]
+    fn mac_chrome_roles_are_filtered() {
+        assert!(is_chrome_role("AXToolbar", None, None));
+        assert!(is_chrome_role("AXTabGroup", None, None));
+        assert!(is_chrome_role("AXMenuBar", None, None));
+        assert!(is_chrome_role("AXButton", Some("AXCloseButton"), None));
+        assert!(is_chrome_role("AXTextField", Some("AXSearchField"), None));
+        assert!(is_chrome_role(
+            "AXTextField",
+            None,
+            Some("WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD")
+        ));
+        assert!(!is_chrome_role("AXWebArea", None, None));
+        assert!(!is_chrome_role("AXStaticText", None, None));
+        assert!(!is_chrome_role("AXTextArea", None, None));
+    }
 
     fn running_pids(bundle: &str) -> Vec<i32> {
         autoreleasepool(|_| unsafe {
@@ -485,7 +715,7 @@ mod measure_tests {
     fn measure_pid_once(pid: i32, bundle: &str, options: &ReadOptions) -> Option<ScreenText> {
         let started = Instant::now();
         let collector = TextCollector::new(options.max_chars, options.max_elements);
-        let source = NativeSource::for_pid(pid, Some(bundle.to_lowercase()), options)?;
+        let source = NativeSource::for_pid(pid, Some(bundle.to_lowercase()), false, options)?;
         Some(run_source_sync(
             source,
             options,
@@ -517,7 +747,6 @@ mod measure_tests {
         if std::env::var("YAPYAP_MEASURE_SCREEN_WORDS").as_deref() != Ok("1") {
             return;
         }
-        // Silent check: never prompts.
         let trusted = app_control::allowed_somewhere();
         println!("accessibility_trusted={trusted}");
         if !trusted {
@@ -559,13 +788,8 @@ mod measure_tests {
             }
             for (index, pid) in pids.into_iter().enumerate() {
                 let allowed = app_control::allowed_in(pid);
-                let has_window = NativeSource::for_pid(pid, None, &options)
-                    .and_then(|source| source.app)
-                    .is_some_and(|app| {
-                        child_element(&app, "AXFocusedWindow")
-                            .or_else(|| child_element(&app, "AXMainWindow"))
-                            .is_some()
-                    });
+                let has_window = NativeSource::for_pid(pid, None, false, &options)
+                    .is_some_and(|source| source.verified_window().is_some());
                 for run in 1..=5 {
                     if let Some(result) = measure_pid_once(pid, bundle, &options) {
                         println!(
@@ -577,7 +801,6 @@ mod measure_tests {
                 }
             }
         }
-        // The path dictation will use: whatever is in front right now.
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
@@ -621,7 +844,6 @@ mod measure_tests {
             "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
         )
         .arg(format!("--user-data-dir={}", dir.join("profile").display()))
-        // Keeps the temporary profile away from the real Keychain.
         .args(["--use-mock-keychain", "--password-store=basic"])
         .args(["--no-first-run", "--no-default-browser-check"])
         .args(["--disable-extensions", "--disable-sync"])

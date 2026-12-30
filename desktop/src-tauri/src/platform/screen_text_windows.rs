@@ -1,40 +1,45 @@
 //! Windows visible screen-text reader using UI Automation (`CUIAutomation8`).
 //!
-//! # Chromium & Electron wake behavior
-//! Chromium-based browsers and Electron apps on Windows keep their web-content
-//! accessibility tree disabled until an assistive client signals usage
-//! (`ui/accessibility/platform/ax_platform_node_win.cc`,
-//! `content/browser/renderer_host/legacy_render_widget_host_win.cc`):
-//! - Querying web-content UIA properties (`Name`, `ControlType`, `IsOffscreen`,
-//!   `IsPassword`, `TextPattern`) on a `Chrome_RenderWidgetHostHWND` descendant
-//!   triggers `AXPlatformNodeWin::NotifyAPIObserverForPropertyRequest` ->
-//!   `OnPropertiesUsedInWebContent()` -> `EnableAXModeFromPlatform(kAXModeBasic)`.
-//! - Legacy MSAA builds respond to `WM_GETOBJECT` with `kIdScreenReaderHoneyPot`
-//!   (`lParam = 1`) paired with `get_accName`.
-//! - Navigation (`Navigate(FirstChild)`) and `NativeWindowHandle` do NOT enable
-//!   web-content accessibility.
-//!
-//! When `options.wake == false`, any asleep `Chrome_RenderWidgetHostHWND` child
-//! is detected non-invasively via `RawViewWalker` and skipped before requesting
-//! waking properties, so YapYap never silently wakes accessibility in an app.
-//! When `options.wake == true`, YapYap explicitly wakes the web-content root
-//! and polls within the remaining time budget; once woken, Chromium installs a
-//! process-scoped `AXMode` (`CreateScopedModeForProcess`), so accessibility
-//! stays enabled for that process until it exits.
-use super::{truncate_tail, FocusedRead, ReadOptions, ScreenTextSource, TextCollector};
+//! # Content-only & safety guarantees
+//! - Captures window handle, PID, and executable name from one `HWND`, and
+//!   verifies at the end of a foreground read that the same `HWND` is still in
+//!   front.
+//! - Skips desktop/shell surfaces (`Progman`, `WorkerW`, `Shell_TrayWnd`,
+//!   `Shell_SecondaryTrayWnd`, etc.).
+//! - Fail-closed on `IsPassword`: any failed/timed-out `IsPassword` query counts
+//!   as secure and skips the element.
+//! - Starts from the focused element's `Document` or nearest content `Pane` when
+//!   available, and strictly prunes title bars, tab strips, toolbars, menu bars,
+//!   status bars, bookmarks, address bars (`OmniboxViewViews`), and caption
+//!   buttons so window titles and browser chrome are never read.
+//! - When `options.wake == false`, asleep `Chrome_RenderWidgetHostHWND` subtrees
+//!   are pruned using non-waking `NativeWindowHandle` / `RuntimeId` checks before
+//!   building any property cache, so Chromium/Electron accessibility is never
+//!   silently woken. When `options.wake == true`, wakes within the bounded wake
+//!   budget; Chromium keeps accessibility enabled for that process until exit.
+use super::{
+    truncate_last_screenful, FocusedRead, NodeInfo, NodeKind, ReadOptions, ScreenTextSource,
+    FALLBACK_MAX_CHARS, FALLBACK_MAX_LINES,
+};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+    SAFEARRAY,
+};
+use windows::Win32::System::Ole::{
+    SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound,
+    SafeArrayUnaccessData,
 };
 use windows::Win32::UI::Accessibility::*;
 
-const MAX_WALK_DEPTH: usize = 32;
-/// Minimum UIA connection/transaction timeout so normal IPC succeeds while
-/// hung windows still unwind promptly.
+/// Minimum/maximum UIA connection and transaction timeout so normal IPC succeeds
+/// while hung windows still unwind promptly.
 const MIN_UIA_TIMEOUT_MS: u32 = 100;
 const MAX_UIA_TIMEOUT_MS: u32 = 350;
+/// Maximum upward hops when climbing from focus to an enclosing content container.
+const MAX_ANCESTOR_HOPS: usize = 16;
 /// Chromium's `kIdScreenReaderHoneyPot` custom object ID in `legacy_render_widget_host_win.cc`.
 const CHROMIUM_HONEYPOT_OBJ_ID: isize = 1;
 const WM_GETOBJECT: u32 = 0x003D;
@@ -108,13 +113,18 @@ impl Drop for Apartment {
 }
 
 pub(crate) struct NativeSource {
-    // Field order matters: `automation` must drop before `_apartment`.
+    // Field order matters: COM interfaces must drop before `_apartment`.
     automation: IUIAutomation2,
+    full_cache: IUIAutomationCacheRequest,
+    nav_cache: IUIAutomationCacheRequest,
+    control_walker: IUIAutomationTreeWalker,
+    raw_walker: IUIAutomationTreeWalker,
     _apartment: Apartment,
     hwnd: isize,
+    window_class: String,
     pid: u32,
     app_id: Option<String>,
-    allow_focused_read: bool,
+    verify_frontmost: bool,
     asleep_rwh_hwnds: HashSet<isize>,
     asleep_web_root_ids: HashSet<Vec<i32>>,
 }
@@ -134,12 +144,14 @@ impl NativeSource {
 
     pub(crate) fn for_window(
         hwnd: isize,
-        allow_focused_read: bool,
+        verify_frontmost: bool,
         options: &ReadOptions,
     ) -> Option<Self> {
         if hwnd == 0 {
             return None;
         }
+        // Derive PID, executable name, and window class from this single HWND
+        // so the app identity can never race with a foreground switch.
         let mut pid = 0u32;
         unsafe {
             GetWindowThreadProcessId(hwnd, &mut pid);
@@ -147,17 +159,8 @@ impl NativeSource {
         if pid == 0 || pid == std::process::id() {
             return None;
         }
-        let app_id = if allow_focused_read {
-            // For live foreground reads, reuse `app_identity::frontmost_app_id()`
-            // and verify the foreground window didn't change.
-            let id = crate::platform::app_identity::frontmost_app_id();
-            if unsafe { GetForegroundWindow() } != hwnd {
-                return None;
-            }
-            id
-        } else {
-            exe_name_for_pid(pid)
-        };
+        let app_id = exe_name_for_pid(pid);
+        let window_class = window_class_name(hwnd);
 
         unsafe {
             let com = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
@@ -169,57 +172,113 @@ impl NativeSource {
             let _ = automation.SetConnectionTimeout(uia_ms);
             let _ = automation.SetTransactionTimeout(uia_ms);
 
+            let full_cache = build_full_cache_request(&automation).ok()?;
+            let nav_cache = build_hwnd_only_cache_request(&automation).ok()?;
+            let control_walker = automation.ControlViewWalker().ok()?;
+            let raw_walker = automation.RawViewWalker().ok()?;
+
             Some(Self {
                 automation,
+                full_cache,
+                nav_cache,
+                control_walker,
+                raw_walker,
                 _apartment: apartment,
                 hwnd,
+                window_class,
                 pid,
                 app_id,
-                allow_focused_read,
+                verify_frontmost,
                 asleep_rwh_hwnds: HashSet::new(),
                 asleep_web_root_ids: HashSet::new(),
             })
         }
     }
 
-    /// Inspects `Chrome_RenderWidgetHostHWND` child windows. When `wake` is
-    /// `false`, records asleep render hosts so we never query waking properties
-    /// on them. When `wake` is `true`, wakes them and waits within `deadline`.
-    fn prepare_chromium_hosts(&mut self, wake: bool, deadline: Instant) {
-        let rwh_hwnds = find_chromium_render_hosts(self.hwnd);
-        if rwh_hwnds.is_empty() {
-            return;
-        }
-        let Ok(raw_walker) = (unsafe { self.automation.RawViewWalker() }) else {
-            if !wake {
-                self.asleep_rwh_hwnds.extend(rwh_hwnds);
-            }
-            return;
-        };
+    fn guard_chromium(&self) -> bool {
+        !self.asleep_rwh_hwnds.is_empty()
+    }
 
-        for rwh in rwh_hwnds {
+    /// Walks up from `focused` to find an enclosing `Document` or non-chrome
+    /// content `Pane` / `Edit`. Returns `None` if focus is inside window chrome
+    /// (toolbar, tab strip, address bar, title bar, menu bar) or no content
+    /// container is found before the top-level window.
+    unsafe fn focused_content_container(&self, deadline: Instant) -> Option<IUIAutomationElement> {
+        if !self.verify_frontmost || Instant::now() >= deadline {
+            return None;
+        }
+        if self.focus_in_asleep_chromium() {
+            return None;
+        }
+        let focused = self.automation.GetFocusedElement().ok()?;
+        let elem_pid = focused.CurrentProcessId().ok()?;
+        if elem_pid as u32 != self.pid {
+            return None;
+        }
+        // Fail-closed on IsPassword.
+        if !matches!(focused.CurrentIsPassword(), Ok(v) if !v.as_bool()) {
+            return None;
+        }
+
+        let mut best_pane: Option<IUIAutomationElement> = None;
+        let mut current = focused;
+        for _ in 0..MAX_ANCESTOR_HOPS {
             if Instant::now() >= deadline {
-                if !wake {
-                    self.asleep_rwh_hwnds.insert(rwh);
-                }
+                return None;
+            }
+            let kind = current.CurrentControlType().ok()?;
+            let cls = current
+                .CurrentClassName()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let auto_id = current
+                .CurrentAutomationId()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            if is_chrome_element(kind, &cls, &auto_id) {
+                // Focus is inside address bar / tab strip / toolbar / title bar.
+                return None;
+            }
+            if kind == UIA_WindowControlTypeId {
                 break;
             }
-            if is_chromium_host_awake(&self.automation, &raw_walker, rwh) {
-                continue;
+            if kind == UIA_DocumentControlTypeId {
+                return current.BuildUpdatedCache(&self.full_cache).ok();
             }
-            if !wake {
-                self.asleep_rwh_hwnds.insert(rwh);
-                if let Some(id) = chromium_web_root_runtime_id(&self.automation, &raw_walker, rwh) {
-                    self.asleep_web_root_ids.insert(id);
-                }
-            } else {
-                wake_chromium_host(&self.automation, &raw_walker, rwh, deadline);
+            if best_pane.is_none() && [UIA_PaneControlTypeId, UIA_EditControlTypeId].contains(&kind)
+            {
+                best_pane = current.BuildUpdatedCache(&self.full_cache).ok();
             }
+            let Ok(parent) = self.control_walker.GetParentElement(&current) else {
+                break;
+            };
+            current = parent;
         }
+        best_pane
+    }
+
+    fn focus_in_asleep_chromium(&self) -> bool {
+        let rwh_hwnds = find_chromium_render_hosts(self.hwnd);
+        if rwh_hwnds.is_empty() {
+            return false;
+        }
+        let mut thread_pid = 0u32;
+        let thread_id = unsafe { GetWindowThreadProcessId(self.hwnd, &mut thread_pid) };
+        let mut info = GuiThreadInfo {
+            size: std::mem::size_of::<GuiThreadInfo>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetGUIThreadInfo(thread_id, &mut info) } != 0 && rwh_hwnds.contains(&info.focus)
+        {
+            return !is_chromium_host_awake(&self.automation, &self.raw_walker, info.focus);
+        }
+        false
     }
 }
 
 impl ScreenTextSource for NativeSource {
+    type Node = IUIAutomationElement;
+
     fn has_permission(&self) -> bool {
         true
     }
@@ -228,33 +287,49 @@ impl ScreenTextSource for NativeSource {
         self.app_id.clone()
     }
 
-    fn read_focused(&mut self, max_chars: usize, deadline: Instant) -> FocusedRead {
-        if !self.allow_focused_read || Instant::now() >= deadline {
-            return FocusedRead::Unavailable;
-        }
-        // Check Win32 focus HWND before calling UIA on Chromium so `wake: false`
-        // never wakes an asleep web-content host through `GetFocusedElement`.
+    fn is_shell_or_desktop(&self) -> bool {
+        is_windows_shell_window(self.app_id.as_deref(), &self.window_class)
+    }
+
+    fn still_frontmost(&self) -> bool {
+        !self.verify_frontmost || unsafe { GetForegroundWindow() == self.hwnd }
+    }
+
+    fn prepare_for_walk(&mut self, options: &ReadOptions, wake_deadline: Instant) {
         let rwh_hwnds = find_chromium_render_hosts(self.hwnd);
-        if !rwh_hwnds.is_empty() {
-            let mut thread_pid = 0u32;
-            let thread_id = unsafe { GetWindowThreadProcessId(self.hwnd, &mut thread_pid) };
-            let mut info = GuiThreadInfo {
-                size: std::mem::size_of::<GuiThreadInfo>() as u32,
-                ..Default::default()
-            };
-            if unsafe { GetGUIThreadInfo(thread_id, &mut info) } != 0
-                && rwh_hwnds.contains(&info.focus)
-            {
-                if let Ok(raw_walker) = unsafe { self.automation.RawViewWalker() } {
-                    if !is_chromium_host_awake(&self.automation, &raw_walker, info.focus) {
-                        return FocusedRead::Unavailable;
-                    }
-                } else {
-                    return FocusedRead::Unavailable;
+        if rwh_hwnds.is_empty() {
+            return;
+        }
+        for rwh in rwh_hwnds {
+            if Instant::now() >= wake_deadline {
+                if !options.wake {
+                    self.asleep_rwh_hwnds.insert(rwh);
                 }
+                break;
+            }
+            if is_chromium_host_awake(&self.automation, &self.raw_walker, rwh) {
+                continue;
+            }
+            if !options.wake {
+                self.asleep_rwh_hwnds.insert(rwh);
+                if let Some(id) =
+                    chromium_web_root_runtime_id(&self.automation, &self.raw_walker, rwh)
+                {
+                    self.asleep_web_root_ids.insert(id);
+                }
+            } else {
+                wake_chromium_host(&self.automation, &self.raw_walker, rwh, wake_deadline);
             }
         }
+    }
 
+    fn read_focused(&mut self, max_chars: usize, deadline: Instant) -> FocusedRead {
+        if !self.verify_frontmost || Instant::now() >= deadline {
+            return FocusedRead::Unavailable;
+        }
+        if self.focus_in_asleep_chromium() {
+            return FocusedRead::Unavailable;
+        }
         unsafe {
             let Ok(focused) = self.automation.GetFocusedElement() else {
                 return FocusedRead::Unavailable;
@@ -265,12 +340,28 @@ impl ScreenTextSource for NativeSource {
             if elem_pid as u32 != self.pid {
                 return FocusedRead::Unavailable;
             }
-            if focused
-                .CurrentIsPassword()
-                .is_ok_and(|is_pw| is_pw.as_bool())
-            {
+            // Fail-closed: unknown/failed IsPassword counts as secure.
+            match focused.CurrentIsPassword() {
+                Ok(v) if !v.as_bool() => {}
+                _ => return FocusedRead::Password,
+            }
+            // Never read focused browser chrome (address bar, tab strip, toolbar).
+            if let Ok(kind) = focused.CurrentControlType() {
+                let cls = focused
+                    .CurrentClassName()
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                let auto_id = focused
+                    .CurrentAutomationId()
+                    .map(|s| s.to_string())
+                    .unwrap_or_default();
+                if is_chrome_element(kind, &cls, &auto_id) {
+                    return FocusedRead::Unavailable;
+                }
+            } else {
                 return FocusedRead::Password;
             }
+
             let Ok(pattern) =
                 focused.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
             else {
@@ -285,191 +376,263 @@ impl ScreenTextSource for NativeSource {
         }
     }
 
-    fn walk_window(&mut self, options: &ReadOptions, deadline: Instant, sink: &TextCollector) {
-        self.prepare_chromium_hosts(options.wake, deadline);
-        if Instant::now() >= deadline {
-            sink.mark_truncated();
-            return;
-        }
-
+    fn content_root(&mut self, deadline: Instant) -> Option<IUIAutomationElement> {
         unsafe {
-            let guard_chromium = !self.asleep_rwh_hwnds.is_empty();
-            // When guarding asleep Chromium render hosts (`wake: false`), use
-            // `RawViewWalker` so `AXFragmentRootWin` (which is not a control
-            // element) is visited and pruned via non-waking `NativeWindowHandle`
-            // / `RuntimeId` BEFORE ever touching `RootWebArea` properties.
-            let walker = if guard_chromium {
-                match self.automation.RawViewWalker() {
-                    Ok(w) => w,
-                    Err(_) => return,
-                }
-            } else {
-                match self.automation.ControlViewWalker() {
-                    Ok(w) => w,
-                    Err(_) => return,
-                }
-            };
-            let Ok(full_cache) = build_full_cache_request(&self.automation) else {
-                return;
-            };
-            let nav_cache = if guard_chromium {
-                match build_hwnd_only_cache_request(&self.automation) {
-                    Ok(c) => Some(c),
-                    Err(_) => return,
-                }
-            } else {
-                None
-            };
-
-            let Ok(root) = self.automation.ElementFromHandle(HWND(self.hwnd as _)) else {
-                return;
-            };
-
-            // Explicit DFS stack: `(element, depth, is_root)`.
-            let mut stack: Vec<(IUIAutomationElement, usize, bool)> = Vec::with_capacity(64);
-            stack.push((root, 0, true));
-
-            while let Some((elem, depth, is_root)) = stack.pop() {
-                if Instant::now() >= deadline {
-                    sink.mark_truncated();
-                    break;
-                }
-                if sink.is_full() {
-                    break;
-                }
-
-                // When guarding asleep Chromium render hosts (`wake: false`),
-                // check `NativeWindowHandle` and `RuntimeId` FIRST (both are
-                // explicitly non-waking in Chromium) before requesting
-                // `Name`/`ControlType`/`TextPattern` or descending.
-                let cached = if is_root {
-                    match elem.BuildUpdatedCache(&full_cache) {
-                        Ok(c) => c,
-                        Err(_) => continue,
-                    }
-                } else if guard_chromium {
-                    if elem
-                        .CachedNativeWindowHandle()
-                        .is_ok_and(|h| self.asleep_rwh_hwnds.contains(&(h.0 as isize)))
-                    {
-                        continue;
-                    }
-                    if !self.asleep_web_root_ids.is_empty()
-                        && element_runtime_id(&elem)
-                            .is_some_and(|id| self.asleep_web_root_ids.contains(&id))
-                    {
-                        continue;
-                    }
-                    match elem.BuildUpdatedCache(&full_cache) {
-                        Ok(c) => c,
-                        Err(_) => continue,
-                    }
-                } else {
-                    elem
-                };
-
-                if !sink.record_element() {
-                    break;
-                }
-
-                // Never read or descend into password fields.
-                if cached.CachedIsPassword().is_ok_and(|pw| pw.as_bool()) {
+            if let Some(focused_container) = self.focused_content_container(deadline) {
+                return Some(focused_container);
+            }
+            // For Chromium/Electron windows whose web-content host is awake,
+            // start directly at its `Document` (`RootWebArea`) so browser chrome
+            // (title bar, tab strip, bookmarks, address bar) is never visited.
+            for rwh in find_chromium_render_hosts(self.hwnd) {
+                if self.asleep_rwh_hwnds.contains(&rwh) {
                     continue;
                 }
-
-                // Skip offscreen subtrees (e.g. background tabs, scrolled-out rows),
-                // except the root top-level window itself.
-                if !is_root && cached.CachedIsOffscreen().is_ok_and(|off| off.as_bool()) {
-                    continue;
-                }
-
-                let control_type = cached
-                    .CachedControlType()
-                    .unwrap_or(UIA_CustomControlTypeId);
-
-                if !is_root && skip_subtree_control(control_type) {
-                    continue;
-                }
-
-                let mut extracted_text_subtree = false;
-                if !is_root {
-                    let remaining = sink.remaining_chars();
-                    if remaining == 0 {
-                        sink.mark_truncated();
-                        break;
-                    }
-                    if let Ok(pattern) =
-                        cached.GetCachedPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
-                    {
-                        if let Some((text, cut)) =
-                            read_text_pattern_visible_or_tail(&pattern, remaining, deadline)
-                        {
-                            if cut {
-                                sink.mark_truncated();
-                            }
-                            if !text.trim().is_empty() {
-                                let keep_going = sink.push_chunk(&text);
-                                extracted_text_subtree =
-                                    [UIA_EditControlTypeId, UIA_DocumentControlTypeId]
-                                        .contains(&control_type);
-                                if !keep_going {
-                                    break;
-                                }
+                if is_chromium_host_awake(&self.automation, &self.raw_walker, rwh) {
+                    if let Ok(rwh_el) = self.automation.ElementFromHandle(HWND(rwh as _)) {
+                        if let Ok(doc) = self.raw_walker.GetFirstChildElement(&rwh_el) {
+                            if let Ok(cached) = doc.BuildUpdatedCache(&self.full_cache) {
+                                return Some(cached);
                             }
                         }
                     }
-                    if !extracted_text_subtree && is_value_control(control_type) {
-                        if let Ok(val_pat) = cached
-                            .GetCachedPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                        {
-                            if let Ok(val) = val_pat.CurrentValue() {
-                                let s = val.to_string();
-                                if !s.trim().is_empty() {
-                                    if !sink.push_chunk(&s) {
-                                        break;
-                                    }
-                                    extracted_text_subtree = true;
-                                }
-                            }
-                        }
-                    }
-                    if !extracted_text_subtree && is_name_control(control_type) {
-                        if let Ok(name) = cached.CachedName() {
-                            let s = name.to_string();
-                            if !s.trim().is_empty() && !sink.push_chunk(&s) {
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                if extracted_text_subtree || depth >= MAX_WALK_DEPTH {
-                    continue;
-                }
-
-                // Collect children in reverse so DFS visits them in natural top-to-bottom order.
-                let child_cache = nav_cache.as_ref().unwrap_or(&full_cache);
-                let mut children: Vec<IUIAutomationElement> = Vec::new();
-                let mut next = walker
-                    .GetFirstChildElementBuildCache(&cached, child_cache)
-                    .ok();
-                while let Some(child) = next {
-                    if Instant::now() >= deadline {
-                        sink.mark_truncated();
-                        break;
-                    }
-                    let sibling = walker
-                        .GetNextSiblingElementBuildCache(&child, child_cache)
-                        .ok();
-                    children.push(child);
-                    next = sibling;
-                }
-                for child in children.into_iter().rev() {
-                    stack.push((child, depth + 1, false));
                 }
             }
+            // If this is a Chromium window and every render host is asleep,
+            // only browser chrome exists — return nothing instead of reading chrome.
+            if !self.asleep_rwh_hwnds.is_empty() {
+                return None;
+            }
+            let root = self
+                .automation
+                .ElementFromHandle(HWND(self.hwnd as _))
+                .ok()?;
+            root.BuildUpdatedCache(&self.full_cache).ok()
         }
     }
+
+    fn inspect_node(
+        &mut self,
+        node: &IUIAutomationElement,
+        is_root: bool,
+        remaining_chars: usize,
+        deadline: Instant,
+    ) -> NodeInfo {
+        unsafe {
+            // When guarding asleep Chromium render hosts (`wake: false`), check
+            // non-waking `NativeWindowHandle` / `RuntimeId` BEFORE building
+            // `full_cache` (which queries waking properties).
+            let cached = if !is_root && self.guard_chromium() {
+                if node
+                    .CachedNativeWindowHandle()
+                    .is_ok_and(|h| self.asleep_rwh_hwnds.contains(&(h.0 as isize)))
+                {
+                    return NodeInfo::skip(NodeKind::Offscreen);
+                }
+                if !self.asleep_web_root_ids.is_empty()
+                    && element_runtime_id(node)
+                        .is_some_and(|id| self.asleep_web_root_ids.contains(&id))
+                {
+                    return NodeInfo::skip(NodeKind::Offscreen);
+                }
+                match node.BuildUpdatedCache(&self.full_cache) {
+                    Ok(c) => c,
+                    Err(_) => return NodeInfo::skip(NodeKind::SecureOrUnknown),
+                }
+            } else {
+                node.clone()
+            };
+
+            // Fail-closed: unknown/failed IsPassword counts as secure.
+            match cached.CachedIsPassword() {
+                Ok(v) if !v.as_bool() => {}
+                _ => return NodeInfo::skip(NodeKind::SecureOrUnknown),
+            }
+
+            if !is_root && cached.CachedIsOffscreen().is_ok_and(|off| off.as_bool()) {
+                return NodeInfo::skip(NodeKind::Offscreen);
+            }
+
+            let Ok(control_type) = cached.CachedControlType() else {
+                return NodeInfo::skip(NodeKind::SecureOrUnknown);
+            };
+            let class_name = cached
+                .CachedClassName()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let auto_id = cached
+                .CachedAutomationId()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+
+            if control_type == UIA_WindowControlTypeId {
+                return NodeInfo::container(NodeKind::Window);
+            }
+            if is_chrome_element(control_type, &class_name, &auto_id) {
+                return NodeInfo::skip(NodeKind::Chrome);
+            }
+
+            if let Ok(pattern) =
+                cached.GetCachedPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+            {
+                if let Some((text, cut)) =
+                    read_text_pattern_visible_or_tail(&pattern, remaining_chars, deadline)
+                {
+                    if !text.trim().is_empty() {
+                        let stop = [UIA_EditControlTypeId, UIA_DocumentControlTypeId]
+                            .contains(&control_type);
+                        let kind = if control_type == UIA_DocumentControlTypeId {
+                            NodeKind::ContentContainer
+                        } else {
+                            NodeKind::TextArea
+                        };
+                        return NodeInfo {
+                            kind,
+                            text: Some((text, cut)),
+                            stop_descending: stop,
+                        };
+                    }
+                }
+            }
+
+            if is_value_control(control_type) {
+                if let Ok(val_pat) =
+                    cached.GetCachedPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                {
+                    if let Ok(val) = val_pat.CurrentValue() {
+                        let s = val.to_string();
+                        if !s.trim().is_empty() {
+                            return NodeInfo::leaf(NodeKind::TextArea, s, false);
+                        }
+                    }
+                }
+            }
+
+            if is_content_name_control(control_type) {
+                if let Ok(name) = cached.CachedName() {
+                    let s = name.to_string();
+                    if !s.trim().is_empty() {
+                        return NodeInfo::leaf(NodeKind::TextLeaf, s, false);
+                    }
+                }
+            }
+
+            let container_kind = if control_type == UIA_DocumentControlTypeId {
+                NodeKind::ContentContainer
+            } else {
+                NodeKind::Container
+            };
+            NodeInfo::container(container_kind)
+        }
+    }
+
+    fn children(
+        &mut self,
+        node: &IUIAutomationElement,
+        max_children: usize,
+        deadline: Instant,
+    ) -> (Vec<IUIAutomationElement>, bool) {
+        if max_children == 0 || Instant::now() >= deadline {
+            return (Vec::new(), false);
+        }
+        unsafe {
+            let (walker, cache) = if self.guard_chromium() {
+                (&self.raw_walker, &self.nav_cache)
+            } else {
+                (&self.control_walker, &self.full_cache)
+            };
+            let mut out = Vec::new();
+            let mut capped = false;
+            let mut next = walker.GetFirstChildElementBuildCache(node, cache).ok();
+            while let Some(child) = next {
+                if Instant::now() >= deadline {
+                    capped = true;
+                    break;
+                }
+                if out.len() >= max_children {
+                    capped = true;
+                    break;
+                }
+                let sibling = walker.GetNextSiblingElementBuildCache(&child, cache).ok();
+                out.push(child);
+                next = sibling;
+            }
+            (out, capped)
+        }
+    }
+}
+
+fn is_windows_shell_window(app_id: Option<&str>, window_class: &str) -> bool {
+    if matches!(
+        window_class,
+        "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+    ) {
+        return true;
+    }
+    app_id.is_some_and(|id| id == "explorer.exe")
+        && matches!(
+            window_class,
+            "ThumbnailDeviceHelperWnd" | "ApplicationFrameWindow"
+        )
+}
+
+fn is_chrome_element(kind: UIA_CONTROLTYPE_ID, class_name: &str, auto_id: &str) -> bool {
+    if [
+        UIA_TitleBarControlTypeId,
+        UIA_TabControlTypeId,
+        UIA_TabItemControlTypeId,
+        UIA_ToolBarControlTypeId,
+        UIA_MenuBarControlTypeId,
+        UIA_MenuControlTypeId,
+        UIA_MenuItemControlTypeId,
+        UIA_StatusBarControlTypeId,
+        UIA_ScrollBarControlTypeId,
+        UIA_ThumbControlTypeId,
+        UIA_SeparatorControlTypeId,
+        UIA_ToolTipControlTypeId,
+        UIA_ImageControlTypeId,
+        UIA_SliderControlTypeId,
+        UIA_ProgressBarControlTypeId,
+        UIA_HeaderControlTypeId,
+        UIA_HeaderItemControlTypeId,
+        UIA_ButtonControlTypeId,
+        UIA_SplitButtonControlTypeId,
+    ]
+    .contains(&kind)
+    {
+        return true;
+    }
+    let cls = class_name.to_ascii_lowercase();
+    if matches!(
+        cls.as_str(),
+        "omniboxviewviews"
+            | "locationbarview"
+            | "toolbarview"
+            | "bookmarkbarview"
+            | "tabstrip"
+            | "tabstripregionview"
+            | "topcontainerview"
+            | "browsercaptionbuttoncontainer"
+            | "windowscaptionbutton"
+            | "tabiconview"
+            | "labelbuttonlabel"
+            | "multicontentsviewminitoolbar"
+            | "newtabfooterwebview"
+    ) {
+        return true;
+    }
+    let aid = auto_id.to_ascii_lowercase();
+    [
+        "addressdisplaybox",
+        "titlebar",
+        "statusbar",
+        "menubar",
+        "tabstrip",
+        "bookmarkbar",
+        "toolbar",
+    ]
+    .iter()
+    .any(|needle| aid.contains(needle) || cls.contains(needle))
 }
 
 fn exe_name_for_pid(pid: u32) -> Option<String> {
@@ -520,11 +683,6 @@ fn find_chromium_render_hosts(parent_hwnd: isize) -> Vec<isize> {
 /// Reads `RuntimeId` (explicitly non-waking in Chromium's `ax_platform_node_win.cc`)
 /// as a `Vec<i32>` from a UIA element.
 unsafe fn element_runtime_id(elem: &IUIAutomationElement) -> Option<Vec<i32>> {
-    use windows::Win32::System::Com::SAFEARRAY;
-    use windows::Win32::System::Ole::{
-        SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound,
-        SafeArrayUnaccessData,
-    };
     struct OwnedSafeArray(*mut SAFEARRAY);
     impl Drop for OwnedSafeArray {
         fn drop(&mut self) {
@@ -580,9 +738,6 @@ fn is_chromium_host_awake(
         let Ok(first) = raw_walker.GetFirstChildElement(&root) else {
             return false;
         };
-        // In Chromium's UIA tree, `root` is either `AXFragmentRootWin` (whose
-        // sole child is `RootWebArea`) or `RootWebArea` directly. An asleep
-        // `RootWebArea` has no children; an awake one has real DOM children.
         raw_walker.GetFirstChildElement(&first).is_ok()
     }
 }
@@ -590,15 +745,14 @@ fn is_chromium_host_awake(
 /// Explicitly wakes a Chromium/Electron `Chrome_RenderWidgetHostHWND` using
 /// both Chromium's UIA property trigger (`NotifyAPIObserverForPropertyRequest`)
 /// and the legacy MSAA honeypot (`WM_GETOBJECT` with `kIdScreenReaderHoneyPot`),
-/// then polls until web-content children appear or `deadline` expires.
+/// then polls until web-content children appear or `wake_deadline` expires.
 fn wake_chromium_host(
     automation: &IUIAutomation2,
     raw_walker: &IUIAutomationTreeWalker,
     rwh_hwnd: isize,
-    deadline: Instant,
+    wake_deadline: Instant,
 ) {
     unsafe {
-        // 1. Legacy MSAA honeypot trigger (for older Chromium/Electron builds).
         let mut ignored = 0usize;
         let _ = SendMessageTimeoutW(
             rwh_hwnd,
@@ -610,11 +764,6 @@ fn wake_chromium_host(
             &mut ignored,
         );
 
-        // 2. Modern native-UIA wake trigger: querying `Name` and `TextPattern`
-        //    on the web-content root calls `AXPlatformNodeWin::NotifyAPIObserverForPropertyRequest`
-        //    -> `OnPropertiesUsedInWebContent()` and `OnInlineTextBoxesUsed()`.
-        //    Querying `LegacyIAccessiblePattern::CurrentName` also sets MSAA's
-        //    `is_name_used_` flag to pair with the honeypot on older Chromium builds.
         if let Ok(root) = automation.ElementFromHandle(HWND(rwh_hwnd as _)) {
             let _ = root.CurrentName();
             if let Ok(web_root) = raw_walker.GetFirstChildElement(&root) {
@@ -631,11 +780,11 @@ fn wake_chromium_host(
         }
     }
 
-    while Instant::now() < deadline {
+    while Instant::now() < wake_deadline {
         if is_chromium_host_awake(automation, raw_walker, rwh_hwnd) {
             return;
         }
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = wake_deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return;
         }
@@ -649,6 +798,8 @@ unsafe fn build_full_cache_request(
     let req = automation.CreateCacheRequest()?;
     req.SetTreeScope(TreeScope_Element)?;
     req.AddProperty(UIA_ControlTypePropertyId)?;
+    req.AddProperty(UIA_ClassNamePropertyId)?;
+    req.AddProperty(UIA_AutomationIdPropertyId)?;
     req.AddProperty(UIA_NamePropertyId)?;
     req.AddProperty(UIA_IsOffscreenPropertyId)?;
     req.AddProperty(UIA_IsPasswordPropertyId)?;
@@ -668,36 +819,17 @@ unsafe fn build_hwnd_only_cache_request(
     Ok(req)
 }
 
-fn skip_subtree_control(kind: UIA_CONTROLTYPE_ID) -> bool {
-    [
-        UIA_TitleBarControlTypeId,
-        UIA_ScrollBarControlTypeId,
-        UIA_ThumbControlTypeId,
-        UIA_SeparatorControlTypeId,
-        UIA_ToolTipControlTypeId,
-        UIA_ImageControlTypeId,
-        UIA_SliderControlTypeId,
-        UIA_ProgressBarControlTypeId,
-        UIA_MenuBarControlTypeId,
-    ]
-    .contains(&kind)
-}
-
 fn is_value_control(kind: UIA_CONTROLTYPE_ID) -> bool {
     [UIA_EditControlTypeId, UIA_ComboBoxControlTypeId].contains(&kind)
 }
 
-fn is_name_control(kind: UIA_CONTROLTYPE_ID) -> bool {
+fn is_content_name_control(kind: UIA_CONTROLTYPE_ID) -> bool {
     [
         UIA_TextControlTypeId,
         UIA_HyperlinkControlTypeId,
         UIA_ListItemControlTypeId,
         UIA_TreeItemControlTypeId,
         UIA_DataItemControlTypeId,
-        UIA_TabItemControlTypeId,
-        UIA_ButtonControlTypeId,
-        UIA_HeaderItemControlTypeId,
-        UIA_MenuItemControlTypeId,
         UIA_EditControlTypeId,
     ]
     .contains(&kind)
@@ -772,20 +904,24 @@ unsafe fn read_text_pattern_visible_or_tail(
     if Instant::now() >= deadline {
         return None;
     }
-    // Fallback for controls that implement TextPattern without GetVisibleRanges.
+    // Without a visible range, keep only about the last screenful (60 lines, <= 4,000 chars).
     let doc = pattern.DocumentRange().ok()?;
-    let cap = (max_chars.saturating_mul(2)).min(40_000) as i32;
+    let cap = (max_chars.min(FALLBACK_MAX_CHARS).saturating_mul(2)).min(16_000) as i32;
     let raw = doc.GetText(cap).ok()?.to_string();
     if raw.trim().is_empty() {
         return None;
     }
-    Some(truncate_tail(raw.trim(), max_chars))
+    Some(truncate_last_screenful(
+        raw.trim(),
+        FALLBACK_MAX_LINES,
+        max_chars.min(FALLBACK_MAX_CHARS),
+    ))
 }
 
 #[cfg(test)]
 mod measure_tests {
     use super::*;
-    use crate::platform::screen_text::{run_source_sync, ScreenText, TextCollector};
+    use crate::platform::screen_text::{run_source_sync, ReadMethod, ScreenText, TextCollector};
     use crate::screen_words::pick_words;
     use std::path::PathBuf;
 
@@ -798,6 +934,45 @@ mod measure_tests {
         fn IsWindowVisible(hwnd: isize) -> i32;
         fn IsIconic(hwnd: isize) -> i32;
         fn GetWindowRect(hwnd: isize, rect: *mut Rect) -> i32;
+    }
+
+    #[test]
+    fn windows_shell_and_chrome_classification() {
+        assert!(is_windows_shell_window(Some("explorer.exe"), "Progman"));
+        assert!(is_windows_shell_window(Some("explorer.exe"), "WorkerW"));
+        assert!(is_windows_shell_window(
+            Some("explorer.exe"),
+            "Shell_TrayWnd"
+        ));
+        assert!(is_windows_shell_window(
+            Some("explorer.exe"),
+            "Shell_SecondaryTrayWnd"
+        ));
+        assert!(!is_windows_shell_window(
+            Some("explorer.exe"),
+            "CabinetWClass"
+        ));
+        assert!(!is_windows_shell_window(
+            Some("chrome.exe"),
+            "Chrome_WidgetWin_1"
+        ));
+
+        assert!(is_chrome_element(UIA_TitleBarControlTypeId, "", ""));
+        assert!(is_chrome_element(UIA_TabItemControlTypeId, "", ""));
+        assert!(is_chrome_element(UIA_ToolBarControlTypeId, "", ""));
+        assert!(is_chrome_element(UIA_StatusBarControlTypeId, "", ""));
+        assert!(is_chrome_element(
+            UIA_EditControlTypeId,
+            "OmniboxViewViews",
+            ""
+        ));
+        assert!(is_chrome_element(
+            UIA_PaneControlTypeId,
+            "BookmarkBarView",
+            ""
+        ));
+        assert!(!is_chrome_element(UIA_DocumentControlTypeId, "", ""));
+        assert!(!is_chrome_element(UIA_TextControlTypeId, "", ""));
     }
 
     fn matches_target_exe(exe: &str, targets: &[String]) -> bool {
@@ -861,10 +1036,7 @@ mod measure_tests {
         let collector = TextCollector::new(options.max_chars, options.max_elements);
         match NativeSource::for_window(hwnd, false, options) {
             Some(source) => run_source_sync(source, options, started, deadline, &collector),
-            None => ScreenText::empty(
-                crate::platform::screen_text::ReadMethod::Unavailable,
-                started.elapsed(),
-            ),
+            None => ScreenText::empty(ReadMethod::Unavailable, started.elapsed()),
         }
     }
 
@@ -904,7 +1076,9 @@ mod measure_tests {
             .unwrap_or(5);
 
         let windows = find_open_windows(&targets);
-        println!("exe | win_idx | class | minimized | run | chars | elements | ms | truncated | how | words_picked");
+        println!(
+            "exe | win_idx | class | minimized | run | chars | elements | ms | truncated | how | words_picked"
+        );
         let options = ReadOptions {
             wake: false,
             ..Default::default()
@@ -933,8 +1107,6 @@ mod measure_tests {
     }
 
     fn find_chromium_binary() -> Option<PathBuf> {
-        // Prefer Playwright's bundled Chromium (no sign-in / first-run modals),
-        // then fall back to Google Chrome. Never launch Edge.
         if let Ok(local) = std::env::var("LOCALAPPDATA") {
             let pw_dir = PathBuf::from(&local).join("ms-playwright");
             if let Ok(entries) = std::fs::read_dir(&pw_dir) {
@@ -1033,7 +1205,6 @@ mod measure_tests {
             .expect("spawn synthetic chromium");
         let child_pid = child.id();
 
-        // Wait up to 8s for the spawned process's top-level Chromium window.
         let mut target_hwnd = 0isize;
         let wait_start = Instant::now();
         while wait_start.elapsed() < Duration::from_secs(8) {
@@ -1074,13 +1245,14 @@ mod measure_tests {
             std::thread::sleep(Duration::from_millis(150));
         }
 
-        // Allow page load to settle.
         std::thread::sleep(Duration::from_millis(1200));
 
         if target_hwnd != 0 {
             let rwh_count = find_chromium_render_hosts(target_hwnd).len();
             println!("CHROMIUM_FOUND rwh_count={rwh_count}");
-            println!("phase | run | chars | elements | ms | truncated | how | words_picked | has_synthetic_term");
+            println!(
+                "phase | run | chars | elements | ms | truncated | how | words_picked | has_synthetic_term"
+            );
             let opts_no_wake = ReadOptions {
                 wake: false,
                 timeout: Duration::from_millis(400),
@@ -1119,7 +1291,6 @@ mod measure_tests {
                 words_wake.len()
             );
 
-            // Verify that accessibility stays on for subsequent `wake: false` reads.
             for run in 1..=3 {
                 let res = measure_hwnd_once(target_hwnd, &opts_no_wake);
                 let words = pick_words(&res.text, &[], 100);
@@ -1140,7 +1311,6 @@ mod measure_tests {
 
         let _ = child.kill();
         let _ = child.wait();
-        // Best-effort cleanup of temp profile directory.
         std::thread::sleep(Duration::from_millis(300));
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

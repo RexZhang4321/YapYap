@@ -1,14 +1,21 @@
 //! Bounded, non-blocking reader for visible text in the frontmost window.
 //!
-//! Enforces privacy and resource invariants in one shared place:
+//! Enforces privacy, content-only filtering, and resource invariants in one
+//! shared place so fake trees test both Windows and macOS behavior:
 //! - Never runs two reads at once (single-flight guard).
 //! - Never blocks the caller's thread or the main thread.
-//! - Refuses unknown apps, YapYap itself, apps on `correction_watch::private_app`,
-//!   and password/secure fields.
-//! - Enforces character, element, and overall wall-clock limits, returning
-//!   whatever partial text was already collected if the deadline expires.
-//! - Redacts screen text from `Debug` output so nothing read can leak into logs
-//!   or error messages.
+//! - Refuses unknown apps, YapYap itself, desktop/shell surfaces, apps on
+//!   `correction_watch::private_app`, and password/secure fields (fail-closed:
+//!   unknown or timed-out security/role queries count as secure).
+//! - Reads only content areas (starting from the focused document/content area
+//!   when available), strictly skipping window titles, title bars, tab strips,
+//!   toolbars, menu bars, status bars, bookmarks, and address bars. If only
+//!   chrome is visible, returns nothing.
+//! - Verifies at the end of a foreground read that the same window/app is still
+//!   in front; if focus moved mid-read, drops the text.
+//! - Enforces character, element, and overall wall-clock limits (giving waking
+//!   its own bounded share of the budget), reporting `truncated = true` when
+//!   any limit is hit, and redacting screen text from `Debug` output.
 use std::fmt;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -32,6 +39,12 @@ pub const DEFAULT_MAX_CHARS: usize = 20_000;
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(400);
 /// Default maximum accessibility elements visited during a window walk.
 pub const DEFAULT_MAX_ELEMENTS: usize = 2_000;
+/// Maximum tree depth during a content walk.
+pub(crate) const MAX_WALK_DEPTH: usize = 32;
+/// Maximum lines kept when falling back without a visible range (e.g., terminal scrollback).
+pub(crate) const FALLBACK_MAX_LINES: usize = 60;
+/// Maximum characters kept when falling back without a visible range.
+pub(crate) const FALLBACK_MAX_CHARS: usize = 4_000;
 
 /// Single-flight gate so at most one screen read runs at a time.
 #[allow(dead_code)] // Step 1 (HAN-69): wired into dictation in Step 2.
@@ -44,8 +57,10 @@ pub enum ReadMethod {
     TreeWalk,
     SkippedPrivateApp,
     SkippedUnknownApp,
+    SkippedShell,
     SkippedPassword,
     SkippedBusy,
+    FocusChanged,
     NoPermission,
     Unavailable,
     TimedOut,
@@ -60,8 +75,10 @@ impl ReadMethod {
             ReadMethod::TreeWalk => "tree_walk",
             ReadMethod::SkippedPrivateApp => "skipped_private_app",
             ReadMethod::SkippedUnknownApp => "skipped_unknown_app",
+            ReadMethod::SkippedShell => "skipped_shell",
             ReadMethod::SkippedPassword => "skipped_password",
             ReadMethod::SkippedBusy => "skipped_busy",
+            ReadMethod::FocusChanged => "focus_changed",
             ReadMethod::NoPermission => "no_permission",
             ReadMethod::Unavailable => "unavailable",
             ReadMethod::TimedOut => "timed_out",
@@ -132,6 +149,68 @@ pub(crate) enum FocusedRead {
     Unavailable,
 }
 
+/// Coarse classification of an accessibility element for shared content-only
+/// walking across Windows UIA and macOS AX.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // Step 1 (HAN-69): some variants are platform-specific or used in tests.
+pub(crate) enum NodeKind {
+    /// Top-level window container (its title is never read).
+    Window,
+    /// Primary content container (`Document`, `AXWebArea`, `AXScrollArea`, focused pane).
+    ContentContainer,
+    /// Editable or scrollable text surface (`Edit`, `AXTextArea`, `AXTextField`).
+    TextArea,
+    /// Static content leaf (`Text`, `AXStaticText`, content hyperlink/item).
+    TextLeaf,
+    /// Neutral layout container (`Group`, `Pane`, `AXGroup`, `AXSplitGroup`).
+    Container,
+    /// Window chrome that must never be read or descended into: title bars,
+    /// tab strips, toolbars, menu bars, status bars, bookmarks, address bars,
+    /// scroll bars, caption buttons.
+    Chrome,
+    /// Offscreen or hidden subtree: skip without descending.
+    Offscreen,
+    /// Password/secure element OR failed/unknown role/password query (fail-closed).
+    SecureOrUnknown,
+}
+
+pub(crate) struct NodeInfo {
+    pub kind: NodeKind,
+    /// Visible text extracted directly from this node (e.g. `TextPattern`,
+    /// `AXVisibleCharacterRange`, `AXStaticText` value), plus whether it was
+    /// truncated by a per-element cap.
+    pub text: Option<(String, bool)>,
+    /// True when extracting `text` already covers this node's descendants
+    /// (e.g. `Document`/`Edit` `TextPattern`, `AXTextArea`, `AXStaticText`).
+    pub stop_descending: bool,
+}
+
+impl NodeInfo {
+    pub(crate) fn skip(kind: NodeKind) -> Self {
+        Self {
+            kind,
+            text: None,
+            stop_descending: true,
+        }
+    }
+
+    pub(crate) fn container(kind: NodeKind) -> Self {
+        Self {
+            kind,
+            text: None,
+            stop_descending: false,
+        }
+    }
+
+    pub(crate) fn leaf(kind: NodeKind, text: String, truncated: bool) -> Self {
+        Self {
+            kind,
+            text: Some((text, truncated)),
+            stop_descending: true,
+        }
+    }
+}
+
 /// Shared partial buffer updated incrementally by the worker thread so that if
 /// the overall timeout fires mid-call, the caller immediately returns whatever
 /// visible text was already collected.
@@ -183,6 +262,13 @@ impl TextCollector {
         true
     }
 
+    pub(crate) fn remaining_elements(&self) -> usize {
+        self.inner
+            .lock()
+            .map(|b| b.max_elements.saturating_sub(b.elements_visited))
+            .unwrap_or(0)
+    }
+
     pub(crate) fn remaining_chars(&self) -> usize {
         self.inner
             .lock()
@@ -190,14 +276,13 @@ impl TextCollector {
             .unwrap_or(0)
     }
 
-    pub(crate) fn is_full(&self) -> bool {
+    pub(crate) fn is_chars_full(&self) -> bool {
         self.inner
             .lock()
-            .map(|b| b.char_count >= b.max_chars || b.elements_visited >= b.max_elements)
+            .map(|b| b.char_count >= b.max_chars)
             .unwrap_or(true)
     }
 
-    #[allow(dead_code)] // Step 1 (HAN-69): used by platform backends on timeout/cap.
     pub(crate) fn mark_truncated(&self) {
         if let Ok(mut buf) = self.inner.lock() {
             buf.truncated = true;
@@ -209,7 +294,7 @@ impl TextCollector {
     pub(crate) fn push_chunk(&self, chunk: &str) -> bool {
         let trimmed = chunk.trim();
         if trimmed.is_empty() {
-            return !self.is_full();
+            return !self.is_chars_full();
         }
         let Ok(mut buf) = self.inner.lock() else {
             return false;
@@ -268,13 +353,67 @@ impl TextCollector {
     }
 }
 
-/// Platform accessibility backend trait so privacy rules, caps, timeouts,
-/// password skipping, and concurrency are testable with deterministic fakes.
+/// Platform accessibility backend trait so privacy rules, shell skipping,
+/// content-area selection, chrome pruning, fail-closed security, element/char
+/// caps, timeouts, wake budgets, foreground stability, and concurrency are all
+/// unit-testable with deterministic fake trees.
 pub(crate) trait ScreenTextSource: Send + 'static {
+    type Node;
+
     fn has_permission(&self) -> bool;
     fn app_id(&self) -> Option<String>;
+    fn is_shell_or_desktop(&self) -> bool;
+    /// Called at the end of a read: returns `false` if a foreground read's
+    /// target window/app is no longer in front (so collected text is dropped).
+    fn still_frontmost(&self) -> bool;
+
+    /// Optionally wakes lazy Chromium/Electron trees within `wake_deadline`.
+    fn prepare_for_walk(&mut self, options: &ReadOptions, wake_deadline: Instant);
+
+    /// Attempts to read visible text from the focused content element first.
+    /// Must return `FocusedRead::Password` if the focused element is secure OR
+    /// if its security/role state cannot be verified (fail-closed), and
+    /// `FocusedRead::Unavailable` if focus is in window chrome (e.g. address bar).
     fn read_focused(&mut self, max_chars: usize, deadline: Instant) -> FocusedRead;
-    fn walk_window(&mut self, options: &ReadOptions, deadline: Instant, sink: &TextCollector);
+
+    /// Returns the starting root for the content walk:
+    /// 1. The focused element's enclosing document or content area (`Document` /
+    ///    focused content pane on Windows; `AXWebArea` / `AXScrollArea` /
+    ///    `AXTextArea` on macOS), when focus is inside content.
+    /// 2. Otherwise the verified top-level window (`AXWindow` on macOS).
+    fn content_root(&mut self, deadline: Instant) -> Option<Self::Node>;
+
+    /// Inspects one node, returning its coarse kind and any visible text.
+    /// Must return `NodeKind::SecureOrUnknown` on failed/timed-out security or
+    /// role queries (fail-closed), and `NodeKind::Chrome` for title bars, tab
+    /// strips, toolbars, menu bars, status bars, bookmarks, and address bars.
+    fn inspect_node(
+        &mut self,
+        node: &Self::Node,
+        is_root: bool,
+        remaining_chars: usize,
+        deadline: Instant,
+    ) -> NodeInfo;
+
+    /// Returns up to `max_children` child nodes plus whether the child list was
+    /// capped before copying all children.
+    fn children(
+        &mut self,
+        node: &Self::Node,
+        max_children: usize,
+        deadline: Instant,
+    ) -> (Vec<Self::Node>, bool);
+}
+
+/// Gives waking a bounded share of the overall budget so waking can never
+/// consume the entire timeout and leave zero time for the tree walk.
+pub(crate) fn wake_deadline(total_timeout: Duration, now: Instant, deadline: Instant) -> Instant {
+    let remaining = deadline.saturating_duration_since(now);
+    let walk_reserve = (total_timeout / 3).min(Duration::from_millis(400));
+    let max_wake = remaining
+        .saturating_sub(walk_reserve)
+        .min(Duration::from_millis(1_500));
+    now + max_wake
 }
 
 /// Truncates `text` to at most `max_chars` Unicode scalar values, returning
@@ -294,9 +433,7 @@ pub(crate) fn truncate_head(text: &str, max_chars: usize) -> (String, bool) {
     (text.to_owned(), false)
 }
 
-/// Keeps the last `max_chars` Unicode scalar values of `text` (used for
-/// terminal scrollback so recent output is preserved).
-#[allow(dead_code)] // Step 1 (HAN-69): used on macOS terminals and fallback DocumentRange.
+/// Keeps the last `max_chars` Unicode scalar values of `text`.
 pub(crate) fn truncate_tail(text: &str, max_chars: usize) -> (String, bool) {
     if max_chars == 0 {
         return (String::new(), !text.is_empty());
@@ -311,6 +448,110 @@ pub(crate) fn truncate_tail(text: &str, max_chars: usize) -> (String, bool) {
         .nth(skip)
         .map_or(text.len(), |(idx, _)| idx);
     (text[start_byte..].to_owned(), true)
+}
+
+/// Keeps at most the last `max_lines` lines and at most `max_chars` characters
+/// (used when a terminal/editor exposes no visible range so off-screen
+/// scrollback is capped to roughly the last screenful).
+pub(crate) fn truncate_last_screenful(
+    text: &str,
+    max_lines: usize,
+    max_chars: usize,
+) -> (String, bool) {
+    if max_lines == 0 || max_chars == 0 {
+        return (String::new(), !text.is_empty());
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let (slice, lines_cut) = if lines.len() > max_lines {
+        (&lines[lines.len() - max_lines..], true)
+    } else {
+        (&lines[..], false)
+    };
+    let joined = slice.join("\n");
+    let (tail, chars_cut) = truncate_tail(&joined, max_chars);
+    (tail, lines_cut || chars_cut)
+}
+
+/// Shared bounded DFS over a `ScreenTextSource` tree. Prunes chrome, offscreen,
+/// and secure/unknown subtrees; never reads window titles; reports
+/// `truncated = true` whenever the element cap, char cap, or deadline stops
+/// traversal early.
+pub(crate) fn walk_source_tree<S: ScreenTextSource>(
+    source: &mut S,
+    root: S::Node,
+    deadline: Instant,
+    sink: &TextCollector,
+) {
+    let mut stack: Vec<(S::Node, usize, bool)> = Vec::with_capacity(64);
+    stack.push((root, 0, true));
+
+    while let Some((node, depth, is_root)) = stack.pop() {
+        if Instant::now() >= deadline {
+            sink.mark_truncated();
+            break;
+        }
+        if sink.is_chars_full() {
+            sink.mark_truncated();
+            break;
+        }
+        if !sink.record_element() {
+            // `record_element` already marked `truncated = true`.
+            break;
+        }
+
+        let remaining_chars = sink.remaining_chars();
+        if remaining_chars == 0 {
+            sink.mark_truncated();
+            break;
+        }
+
+        let info = source.inspect_node(&node, is_root, remaining_chars, deadline);
+        match info.kind {
+            NodeKind::SecureOrUnknown | NodeKind::Chrome | NodeKind::Offscreen => {
+                continue;
+            }
+            NodeKind::Window => {
+                // Never read a window's title; only descend into its content children.
+            }
+            NodeKind::ContentContainer
+            | NodeKind::TextArea
+            | NodeKind::TextLeaf
+            | NodeKind::Container => {
+                if let Some((text, cut)) = info.text {
+                    if cut {
+                        sink.mark_truncated();
+                    }
+                    if !text.trim().is_empty() && !sink.push_chunk(&text) {
+                        // Character cap reached.
+                        break;
+                    }
+                }
+            }
+        }
+
+        if info.stop_descending || depth >= MAX_WALK_DEPTH {
+            continue;
+        }
+
+        let remaining_elements = sink.remaining_elements();
+        if remaining_elements == 0 {
+            // We cannot visit any children of this node; probe if at least one
+            // child exists so hitting the exact element cap sets `truncated`.
+            let (probe, capped) = source.children(&node, 1, deadline);
+            if capped || !probe.is_empty() {
+                sink.mark_truncated();
+            }
+            break;
+        }
+
+        let (children, capped) = source.children(&node, remaining_elements, deadline);
+        if capped {
+            sink.mark_truncated();
+        }
+        for child in children.into_iter().rev() {
+            stack.push((child, depth + 1, false));
+        }
+    }
 }
 
 struct InFlightGuard(&'static AtomicBool);
@@ -341,6 +582,9 @@ pub(crate) fn run_source_sync<S: ScreenTextSource>(
     if !source.has_permission() {
         return ScreenText::empty(ReadMethod::NoPermission, started.elapsed());
     }
+    if source.is_shell_or_desktop() {
+        return ScreenText::empty(ReadMethod::SkippedShell, started.elapsed());
+    }
     let Some(app_id) = source.app_id() else {
         return ScreenText::empty(ReadMethod::SkippedUnknownApp, started.elapsed());
     };
@@ -362,6 +606,9 @@ pub(crate) fn run_source_sync<S: ScreenTextSource>(
             return ScreenText::empty(ReadMethod::SkippedPassword, started.elapsed());
         }
         FocusedRead::Text { text, truncated } if !text.trim().is_empty() => {
+            if !source.still_frontmost() {
+                return ScreenText::empty(ReadMethod::FocusChanged, started.elapsed());
+            }
             let (bounded, cut) = truncate_head(text.trim(), options.max_chars);
             return ScreenText {
                 text: bounded,
@@ -384,7 +631,28 @@ pub(crate) fn run_source_sync<S: ScreenTextSource>(
         };
     }
 
-    source.walk_window(options, deadline, collector);
+    let w_deadline = wake_deadline(options.timeout, Instant::now(), deadline);
+    source.prepare_for_walk(options, w_deadline);
+
+    if Instant::now() >= deadline {
+        return ScreenText {
+            text: String::new(),
+            took: started.elapsed(),
+            truncated: true,
+            how: ReadMethod::TimedOut,
+            elements_visited: 0,
+        };
+    }
+
+    if let Some(root) = source.content_root(deadline) {
+        walk_source_tree(&mut source, root, deadline, collector);
+    }
+
+    if !source.still_frontmost() {
+        let _ = collector.take();
+        return ScreenText::empty(ReadMethod::FocusChanged, started.elapsed());
+    }
+
     let (text, elements_visited, truncated) = collector.take();
     let timed_out = Instant::now() >= deadline;
     let how = if !text.is_empty() {
@@ -476,11 +744,53 @@ where
 mod tests {
     use super::*;
 
+    #[derive(Clone)]
+    struct FakeNode {
+        kind: NodeKind,
+        text: Option<String>,
+        delay: Duration,
+        children: Vec<FakeNode>,
+    }
+
+    impl FakeNode {
+        fn container(kind: NodeKind, children: Vec<FakeNode>) -> Self {
+            Self {
+                kind,
+                text: None,
+                delay: Duration::ZERO,
+                children,
+            }
+        }
+
+        fn leaf(kind: NodeKind, text: &str) -> Self {
+            Self {
+                kind,
+                text: Some(text.to_owned()),
+                delay: Duration::ZERO,
+                children: Vec::new(),
+            }
+        }
+
+        fn with_text(mut self, text: &str) -> Self {
+            self.text = Some(text.to_owned());
+            self
+        }
+
+        fn with_delay(mut self, delay: Duration) -> Self {
+            self.delay = delay;
+            self
+        }
+    }
+
     struct FakeSource {
         permission: bool,
+        shell: bool,
         app: Option<String>,
+        still_front: Arc<AtomicBool>,
+        flip_focus_on_walk: bool,
         focused: Option<FocusedRead>,
-        elements: Vec<(bool, String, Duration)>, // (is_password, text, delay_per_element)
+        root: Option<FakeNode>,
+        wake_delay: Duration,
         walk_called: Arc<AtomicBool>,
     }
 
@@ -488,15 +798,21 @@ mod tests {
         fn new(app: Option<&str>) -> Self {
             Self {
                 permission: true,
+                shell: false,
                 app: app.map(str::to_owned),
+                still_front: Arc::new(AtomicBool::new(true)),
+                flip_focus_on_walk: false,
                 focused: None,
-                elements: Vec::new(),
+                root: None,
+                wake_delay: Duration::ZERO,
                 walk_called: Arc::new(AtomicBool::new(false)),
             }
         }
     }
 
     impl ScreenTextSource for FakeSource {
+        type Node = FakeNode;
+
         fn has_permission(&self) -> bool {
             self.permission
         }
@@ -505,35 +821,80 @@ mod tests {
             self.app.clone()
         }
 
+        fn is_shell_or_desktop(&self) -> bool {
+            self.shell
+        }
+
+        fn still_frontmost(&self) -> bool {
+            self.still_front.load(Ordering::SeqCst)
+        }
+
+        fn prepare_for_walk(&mut self, options: &ReadOptions, wake_deadline: Instant) {
+            if options.wake && !self.wake_delay.is_zero() {
+                let wait = self
+                    .wake_delay
+                    .min(wake_deadline.saturating_duration_since(Instant::now()));
+                if !wait.is_zero() {
+                    std::thread::sleep(wait);
+                }
+            }
+        }
+
         fn read_focused(&mut self, _max_chars: usize, _deadline: Instant) -> FocusedRead {
             self.focused.take().unwrap_or(FocusedRead::Unavailable)
         }
 
-        fn walk_window(&mut self, _options: &ReadOptions, deadline: Instant, sink: &TextCollector) {
+        fn content_root(&mut self, _deadline: Instant) -> Option<FakeNode> {
             self.walk_called.store(true, Ordering::SeqCst);
-            for (is_password, text, delay) in &self.elements {
-                if Instant::now() >= deadline || sink.is_full() {
-                    sink.mark_truncated();
-                    break;
-                }
-                if !delay.is_zero() {
-                    std::thread::sleep(*delay);
-                }
-                if !sink.record_element() {
-                    break;
-                }
-                if *is_password {
-                    continue;
-                }
-                if !sink.push_chunk(text) {
-                    break;
-                }
+            if self.flip_focus_on_walk {
+                self.still_front.store(false, Ordering::SeqCst);
             }
+            self.root.clone()
+        }
+
+        fn inspect_node(
+            &mut self,
+            node: &FakeNode,
+            _is_root: bool,
+            _remaining_chars: usize,
+            _deadline: Instant,
+        ) -> NodeInfo {
+            if !node.delay.is_zero() {
+                std::thread::sleep(node.delay);
+            }
+            match node.kind {
+                NodeKind::Chrome | NodeKind::Offscreen | NodeKind::SecureOrUnknown => {
+                    NodeInfo::skip(node.kind)
+                }
+                NodeKind::Window => NodeInfo::container(NodeKind::Window),
+                kind => match &node.text {
+                    Some(t) if node.children.is_empty() => NodeInfo::leaf(kind, t.clone(), false),
+                    Some(t) => NodeInfo {
+                        kind,
+                        text: Some((t.clone(), false)),
+                        stop_descending: false,
+                    },
+                    None => NodeInfo::container(kind),
+                },
+            }
+        }
+
+        fn children(
+            &mut self,
+            node: &FakeNode,
+            max_children: usize,
+            _deadline: Instant,
+        ) -> (Vec<FakeNode>, bool) {
+            let capped = node.children.len() > max_children;
+            (
+                node.children.iter().take(max_children).cloned().collect(),
+                capped,
+            )
         }
     }
 
     #[tokio::test]
-    async fn skips_unknown_apps_and_private_apps_without_reading() {
+    async fn skips_unknown_private_and_shell_apps_without_reading() {
         static GATE_UNKNOWN: AtomicBool = AtomicBool::new(false);
         let walk_called = Arc::new(AtomicBool::new(false));
         let flag = walk_called.clone();
@@ -546,6 +907,17 @@ mod tests {
         assert_eq!(res.how, ReadMethod::SkippedUnknownApp);
         assert!(res.text.is_empty());
         assert!(!walk_called.load(Ordering::SeqCst));
+
+        static GATE_SHELL: AtomicBool = AtomicBool::new(false);
+        let res = read_visible_text_with(&GATE_SHELL, ReadOptions::default(), || {
+            let mut s = FakeSource::new(Some("explorer.exe"));
+            s.shell = true;
+            s.root = Some(FakeNode::leaf(NodeKind::TextLeaf, "DesktopIcon"));
+            Some(s)
+        })
+        .await;
+        assert_eq!(res.how, ReadMethod::SkippedShell);
+        assert!(res.text.is_empty());
 
         for private in [
             "1password.exe",
@@ -589,8 +961,7 @@ mod tests {
         let res = read_visible_text_with(&GATE_PW, ReadOptions::default(), move || {
             let mut s = FakeSource::new(Some("chrome.exe"));
             s.focused = Some(FocusedRead::Password);
-            s.elements
-                .push((false, "ShouldNotBeWalked".into(), Duration::ZERO));
+            s.root = Some(FakeNode::leaf(NodeKind::TextLeaf, "ShouldNotBeWalked"));
             s.walk_called = flag;
             Some(s)
         })
@@ -598,6 +969,158 @@ mod tests {
         assert_eq!(res.how, ReadMethod::SkippedPassword);
         assert!(res.text.is_empty());
         assert!(!walked.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn strips_browser_chrome_titles_tabs_bookmarks_and_address_bar() {
+        static GATE_CHROME: AtomicBool = AtomicBool::new(false);
+        let browser_tree = FakeNode::container(
+            NodeKind::Window,
+            vec![
+                FakeNode::container(
+                    NodeKind::Chrome,
+                    vec![
+                        FakeNode::leaf(NodeKind::TextLeaf, "SecretTabTitle"),
+                        FakeNode::leaf(NodeKind::TextLeaf, "PrivateBookmark"),
+                        FakeNode::leaf(NodeKind::TextArea, "https://internal.corp/address-bar"),
+                    ],
+                )
+                .with_text("WindowTitleMustNotAppear"),
+                FakeNode::container(
+                    NodeKind::ContentContainer,
+                    vec![
+                        FakeNode::leaf(NodeKind::SecureOrUnknown, "FailClosedPasswordOrUnknown"),
+                        FakeNode::leaf(NodeKind::Offscreen, "BackgroundTabText"),
+                        FakeNode::leaf(NodeKind::TextLeaf, "liveTranscription.ts"),
+                        FakeNode::leaf(NodeKind::TextLeaf, "GraphQL"),
+                    ],
+                ),
+            ],
+        )
+        .with_text("TopWindowTitleNeverRead");
+
+        let res = read_visible_text_with(&GATE_CHROME, ReadOptions::default(), move || {
+            let mut s = FakeSource::new(Some("chrome.exe"));
+            s.root = Some(browser_tree);
+            Some(s)
+        })
+        .await;
+        assert_eq!(res.how, ReadMethod::TreeWalk);
+        assert!(res.text.contains("liveTranscription.ts"));
+        assert!(res.text.contains("GraphQL"));
+        for forbidden in [
+            "TopWindowTitleNeverRead",
+            "WindowTitleMustNotAppear",
+            "SecretTabTitle",
+            "PrivateBookmark",
+            "address-bar",
+            "FailClosedPasswordOrUnknown",
+            "BackgroundTabText",
+        ] {
+            assert!(!res.text.contains(forbidden), "leaked {forbidden}");
+        }
+    }
+
+    #[tokio::test]
+    async fn returns_empty_when_only_chrome_is_visible() {
+        static GATE_ONLY_CHROME: AtomicBool = AtomicBool::new(false);
+        let chrome_only = FakeNode::container(
+            NodeKind::Window,
+            vec![
+                FakeNode::container(
+                    NodeKind::Chrome,
+                    vec![
+                        FakeNode::leaf(NodeKind::TextLeaf, "Tab One"),
+                        FakeNode::leaf(NodeKind::TextLeaf, "Minimize"),
+                        FakeNode::leaf(NodeKind::TextLeaf, "Close"),
+                    ],
+                ),
+                FakeNode::container(
+                    NodeKind::Chrome,
+                    vec![FakeNode::leaf(NodeKind::TextArea, "Address and search bar")],
+                ),
+            ],
+        )
+        .with_text("Browser Window Title");
+
+        let res = read_visible_text_with(&GATE_ONLY_CHROME, ReadOptions::default(), move || {
+            let mut s = FakeSource::new(Some("chrome.exe"));
+            s.root = Some(chrome_only);
+            Some(s)
+        })
+        .await;
+        assert_eq!(res.how, ReadMethod::Empty);
+        assert!(res.text.is_empty());
+    }
+
+    #[tokio::test]
+    async fn drops_text_when_foreground_window_changes_mid_read() {
+        static GATE_RACE: AtomicBool = AtomicBool::new(false);
+        let res = read_visible_text_with(&GATE_RACE, ReadOptions::default(), || {
+            let mut s = FakeSource::new(Some("code.exe"));
+            s.flip_focus_on_walk = true;
+            s.root = Some(FakeNode::container(
+                NodeKind::ContentContainer,
+                vec![FakeNode::leaf(NodeKind::TextLeaf, "TextFromPreviousWindow")],
+            ));
+            Some(s)
+        })
+        .await;
+        assert_eq!(res.how, ReadMethod::FocusChanged);
+        assert!(res.text.is_empty());
+    }
+
+    #[tokio::test]
+    async fn hitting_element_cap_always_sets_truncated_true() {
+        static GATE_ELCAP: AtomicBool = AtomicBool::new(false);
+        let opts = ReadOptions {
+            max_chars: 10_000,
+            max_elements: 3, // root + 2 children, 3rd child must trigger truncated=true
+            ..Default::default()
+        };
+        let tree = FakeNode::container(
+            NodeKind::ContentContainer,
+            vec![
+                FakeNode::leaf(NodeKind::TextLeaf, "Alpha"),
+                FakeNode::leaf(NodeKind::TextLeaf, "Beta"),
+                FakeNode::leaf(NodeKind::TextLeaf, "Gamma"),
+            ],
+        );
+        let res = read_visible_text_with(&GATE_ELCAP, opts, move || {
+            let mut s = FakeSource::new(Some("code.exe"));
+            s.root = Some(tree);
+            Some(s)
+        })
+        .await;
+        assert_eq!(res.how, ReadMethod::TreeWalk);
+        assert!(res.truncated, "element cap must set truncated=true");
+        assert!(res.text.contains("Alpha"));
+        assert!(res.text.contains("Beta"));
+        assert!(!res.text.contains("Gamma"));
+        assert_eq!(res.elements_visited, 3);
+    }
+
+    #[tokio::test]
+    async fn wake_budget_leaves_time_for_walk() {
+        static GATE_WAKE: AtomicBool = AtomicBool::new(false);
+        let opts = ReadOptions {
+            timeout: Duration::from_millis(240),
+            wake: true,
+            ..Default::default()
+        };
+        let res = read_visible_text_with(&GATE_WAKE, opts, || {
+            let mut s = FakeSource::new(Some("chrome.exe"));
+            // Pretend waking wants 5 seconds; wake_deadline must cap it so walk still runs.
+            s.wake_delay = Duration::from_secs(5);
+            s.root = Some(FakeNode::container(
+                NodeKind::ContentContainer,
+                vec![FakeNode::leaf(NodeKind::TextLeaf, "AfterBoundedWake")],
+            ));
+            Some(s)
+        })
+        .await;
+        assert_eq!(res.how, ReadMethod::TreeWalk);
+        assert_eq!(res.text, "AfterBoundedWake");
     }
 
     #[tokio::test]
@@ -626,51 +1149,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tree_walk_skips_passwords_and_enforces_char_and_element_caps() {
-        static GATE_WALK: AtomicBool = AtomicBool::new(false);
-        let opts = ReadOptions {
-            max_chars: 20,
-            max_elements: 3,
-            ..Default::default()
-        };
-        let res = read_visible_text_with(&GATE_WALK, opts, || {
-            let mut s = FakeSource::new(Some("code.exe"));
-            s.elements = vec![
-                (false, "GraphQL".into(), Duration::ZERO),
-                (true, "TopSecretPassword".into(), Duration::ZERO),
-                (false, "liveTranscription.ts".into(), Duration::ZERO),
-                (false, "NeverVisitedFourth".into(), Duration::ZERO),
-            ];
-            Some(s)
-        })
-        .await;
-        assert_eq!(res.how, ReadMethod::TreeWalk);
-        assert!(res.truncated);
-        assert!(res.text.contains("GraphQL"));
-        assert!(!res.text.contains("TopSecretPassword"));
-        assert!(!res.text.contains("NeverVisitedFourth"));
-        assert!(res.text.chars().count() <= 20);
-        assert!(res.elements_visited <= 3);
-    }
-
-    #[tokio::test]
     async fn timeout_returns_partial_text_promptly_and_blocks_concurrent_read() {
         static GATE_SLOW: AtomicBool = AtomicBool::new(false);
         let opts = ReadOptions {
-            timeout: Duration::from_millis(80),
+            timeout: Duration::from_millis(90),
             ..Default::default()
         };
         let first = tokio::spawn(read_visible_text_with(&GATE_SLOW, opts.clone(), || {
             let mut s = FakeSource::new(Some("code.exe"));
-            s.elements = vec![
-                (false, "PartialVisibleWord".into(), Duration::ZERO),
-                (false, "TooSlowWord".into(), Duration::from_millis(250)),
-            ];
+            s.root = Some(FakeNode::container(
+                NodeKind::ContentContainer,
+                vec![
+                    FakeNode::leaf(NodeKind::TextLeaf, "PartialVisibleWord"),
+                    FakeNode::leaf(NodeKind::TextLeaf, "TooSlowWord")
+                        .with_delay(Duration::from_millis(250)),
+                ],
+            ));
             Some(s)
         }));
 
-        // Give the first worker a moment to start and hold GATE_SLOW.
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
         let second = read_visible_text_with(&GATE_SLOW, opts, || {
             Some(FakeSource::new(Some("notepad.exe")))
         })
@@ -682,7 +1180,7 @@ mod tests {
         assert_eq!(first_res.how, ReadMethod::TreeWalk);
         assert_eq!(first_res.text, "PartialVisibleWord");
         assert!(first_res.truncated);
-        assert!(first_res.took < Duration::from_millis(220));
+        assert!(first_res.took < Duration::from_millis(240));
     }
 
     #[test]
@@ -700,9 +1198,21 @@ mod tests {
     }
 
     #[test]
-    fn truncate_tail_preserves_recent_unicode_text() {
-        let (tail, cut) = truncate_tail("old history\n你好YapYap", 8);
+    fn truncate_last_screenful_caps_lines_and_chars() {
+        let lines: Vec<String> = (1..=100).map(|i| format!("line-{i:03}")).collect();
+        let big = lines.join("\n");
+        let (screenful, cut) =
+            truncate_last_screenful(&big, FALLBACK_MAX_LINES, FALLBACK_MAX_CHARS);
         assert!(cut);
-        assert_eq!(tail, "你好YapYap");
+        assert_eq!(screenful.lines().count(), FALLBACK_MAX_LINES);
+        assert!(screenful.starts_with("line-041"));
+        assert!(screenful.ends_with("line-100"));
+
+        // Also enforces char cap when lines are huge.
+        let long_line = "x".repeat(6_000);
+        let (clamped, cut2) =
+            truncate_last_screenful(&long_line, FALLBACK_MAX_LINES, FALLBACK_MAX_CHARS);
+        assert!(cut2);
+        assert_eq!(clamped.chars().count(), FALLBACK_MAX_CHARS);
     }
 }

@@ -333,6 +333,14 @@ fn chromium_app(application: *mut AnyObject) -> bool {
     };
     chromium_bundle(std::path::Path::new(&path))
 }
+/// True when `pid` belongs to a Chromium or Electron bundle.
+pub(crate) fn is_chromium_pid(pid: i32) -> bool {
+    autoreleasepool(|_| unsafe {
+        let application: *mut AnyObject = msg_send![class!(NSRunningApplication),
+            runningApplicationWithProcessIdentifier: pid];
+        !application.is_null() && chromium_app(application)
+    })
+}
 // Chrome and every Electron app ship Chromium's crash handler in a framework.
 fn chromium_bundle(bundle: &std::path::Path) -> bool {
     std::fs::read_dir(bundle.join("Contents/Frameworks")).is_ok_and(|entries| {
@@ -360,6 +368,31 @@ fn is_true(element: &OwnedCf, name: &str) -> bool {
         CFEqual(value.raw(), CFBoolean::true_value().as_CFTypeRef()) != 0
     })
 }
+/// Checks whether a Chromium/Electron app element already exposes focus; if not
+/// and `wake` is true, sends the wake attribute at most once (Electron honors
+/// `AXManualAccessibility`, Chromium browsers need `AXEnhancedUserInterface`,
+/// which stays on for that process). Returns `true` when already awake.
+pub(crate) fn chromium_app_awake_or_wake(app_raw: CFTypeRef, wake: bool) -> bool {
+    if app_raw.is_null() {
+        return true;
+    }
+    unsafe {
+        CFRetain(app_raw);
+    }
+    let Ok(app) = (unsafe { OwnedCf::new(app_raw) }) else {
+        return true;
+    };
+    if !matches!(copy_attribute(&app, "AXFocusedUIElement"), Err(AX_NO_VALUE)) {
+        return true;
+    }
+    if wake
+        && set_true(&app, "AXManualAccessibility") == AX_UNSUPPORTED
+        && !is_true(&app, "AXEnhancedUserInterface")
+    {
+        set_true(&app, "AXEnhancedUserInterface");
+    }
+    false
+}
 // True once the frontmost input is readable or waking it cannot help. Wakes
 // at most once per capture: re-sending Chrome's flag restarts its tree build.
 fn destination_awake(wake: bool) -> bool {
@@ -376,18 +409,7 @@ fn destination_awake(wake: bool) -> bool {
     let Ok(app) = app_element(pid) else {
         return true;
     };
-    if !matches!(copy_attribute(&app, "AXFocusedUIElement"), Err(AX_NO_VALUE)) {
-        return true;
-    }
-    // Electron honours AXManualAccessibility; Chromium browsers need VoiceOver's
-    // flag, which stays on for that browser process.
-    if wake
-        && set_true(&app, "AXManualAccessibility") == AX_UNSUPPORTED
-        && !is_true(&app, "AXEnhancedUserInterface")
-    {
-        set_true(&app, "AXEnhancedUserInterface");
-    }
-    false
+    chromium_app_awake_or_wake(app.raw(), wake)
 }
 // Waits while a woken destination builds its tree.
 async fn wake_destination(app: &AppHandle) {
