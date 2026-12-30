@@ -82,6 +82,7 @@ const PASTE_PATIENCE = 15_000;
 /** Longer recordings without words are worth keeping. */
 const WORTH_KEEPING_S = 5;
 const MAX_ENTRIES = 10;
+const MAX_RECENT = 5;
 /** Unpasted words older than this don't hold up quitting. */
 const UNFINISHED_MS = 10 * 60_000;
 const SELF = "insertion_self_focused";
@@ -98,6 +99,8 @@ export class Dictations {
   notice: Notice | null = null;
   /** The last dictation that was pasted. */
   last: Timings | null = null;
+  /** The newest pasted dictations since YapYap opened (timings only). */
+  recent: Timings[] = [];
   /** When the overlay may stop showing the tick. */
   doneUntil = 0;
   /** Kept recordings that are being tried again. */
@@ -500,6 +503,7 @@ export class Dictations {
       dictation.timings.mark("pasting");
       dictation.timings.finish();
       this.last = dictation.timings;
+      this.recent = [dictation.timings, ...this.recent].slice(0, MAX_RECENT);
       this.around.log(
         `Pasted ${Math.round(this.last.total ?? 0)} ms after letting go`,
       );
@@ -632,7 +636,8 @@ export class Dictations {
 
   private logFinish(dictation: Dictation) {
     const seconds = (this.clock.now() - dictation.pressedAt) / 1000;
-    const { connected, warm, firstWords } = dictation.live?.startup ?? {};
+    const { connected, warm, firstWords } =
+      dictation.live?.startup ?? dictation.realtime?.startup ?? {};
     const live = [
       typeof connected === "number" &&
         `connected after ${connected} ms${warm ? ", kept ready" : ""}`,

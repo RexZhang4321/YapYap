@@ -1,5 +1,6 @@
 // The main window's state and everything a user can do. React only draws it.
 import * as platform from "#platform";
+import { devBuild } from "./build.ts";
 import { type Clock, pause, systemClock } from "./clock.ts";
 import { isKeyProblem } from "./dictation.ts";
 import { Dictations, type Entry } from "./dictations.ts";
@@ -20,6 +21,7 @@ import {
 } from "./personalization.ts";
 import {
   earlierUseKey,
+  type Engine,
   type Preferences,
   preferencesKey,
   readPreferences,
@@ -45,8 +47,15 @@ export type KeyState =
   | "locked"
   | "unreadable";
 
-export type Panel = "general" | "dictation" | "vocabulary" | "advanced";
+export type Panel = "general" | "dictation" | "vocabulary" | "advanced" | "dev";
 export type Screen = "home" | Panel;
+
+/** Settings panels in display order. The Dev panel exists only in dev builds. */
+export function settingsPanels(isDev = devBuild): readonly Panel[] {
+  return isDev
+    ? ["general", "dictation", "vocabulary", "advanced", "dev"]
+    : ["general", "dictation", "vocabulary", "advanced"];
+}
 
 export type StepName = "key" | "microphone" | "typing" | "try";
 export interface FirstRunStep {
@@ -120,13 +129,14 @@ export class App {
   private readonly returning: boolean;
   private readonly browserMicrophone: string;
   private revision = 0;
-  private warm: boolean | null = null;
+  private warm: string | null = null;
   private take: Take | null = null;
 
   constructor(
     private readonly native: Native,
     private readonly browser: Browser,
     private readonly clock: Clock = systemClock,
+    private readonly isDev = devBuild,
   ) {
     let raw: string | null = null;
     let usedEarlier = false;
@@ -136,7 +146,7 @@ export class App {
     } catch {
       this.unsaved = true;
     }
-    const stored = readPreferences(raw, usedEarlier);
+    const stored = readPreferences(raw, usedEarlier, this.isDev);
     this.preferences = stored.preferences;
     this.returning = stored.returning;
     this.browserMicrophone = stored.browserMicrophone;
@@ -297,7 +307,9 @@ export class App {
 
   setPreferences(patch: Partial<Preferences>): void {
     const { talk } = this.preferences;
-    this.preferences = { ...this.preferences, ...patch };
+    const next = { ...this.preferences, ...patch };
+    if (!this.isDev) next.engine = "today";
+    this.preferences = next;
     try {
       this.browser.storage.setItem(
         preferencesKey,
@@ -313,6 +325,7 @@ export class App {
   }
 
   go(screen: Screen): void {
+    if (screen === "dev" && !this.isDev) return;
     this.screen = screen;
     this.pasteTest = null;
     if (screen !== "general") this.stopMicrophoneTest();
@@ -510,15 +523,25 @@ export class App {
     void this.native.openPage(page).catch(ignore);
   }
 
-  /** A connection that is ready before the shortcut is pressed. */
+  /** Connections that stay ready before the shortcut is pressed. */
   private keepWarm() {
-    const { showWords, check } = this.preferences;
-    const useful =
-      (this.key === "saved" || this.key === "working") &&
-      (showWords || check !== "always");
-    if (useful === this.warm || this.key === "loading") return;
-    this.warm = useful;
-    void this.native.dictation.live.prewarm(useful).catch(ignore);
+    if (this.key === "loading") return;
+    const { showWords, check, tidy, engine } = this.preferences;
+    const ready = this.key === "saved" || this.key === "working";
+    const effective: Engine = tidy && engine !== "today" ? engine : "today";
+    const engines: Engine[] = [];
+    if (ready) {
+      if (effective === "today") {
+        if (showWords || check !== "always") engines.push("today");
+      } else {
+        if (showWords) engines.push("today");
+        engines.push(effective);
+      }
+    }
+    const key = engines.join(",");
+    if (key === this.warm) return;
+    this.warm = key;
+    void this.native.dictation.live.prewarm(engines).catch(ignore);
   }
 
   // ---- The shortcut ----

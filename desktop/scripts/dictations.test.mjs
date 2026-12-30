@@ -1568,3 +1568,297 @@ test("the list of what happened never contains what was said", async () => {
   for (const word of ["arzipan", "eliotrope", "disposable"])
     assert.equal(log.includes(word), false);
 });
+
+// ---- Dev speech model (realtime-mini / realtime) ----
+
+test("realtime success uses its text, cancels live words, and skips clean-up unless self-correction remains", async () => {
+  for (const engine of ["realtime-mini", "realtime"]) {
+    const w = await open({
+      dev: true,
+      preferences: { welcomed: true, engine, showWords: true, tidy: true },
+    });
+    const unfinished = new Map();
+    w.native.reply("live.finish", (id) => {
+      const kind = w.native.streamEngines.get(id);
+      unfinished.set(kind, id);
+      if (kind === engine) w.native.finishWords(id, "um hello world");
+    });
+    await w.press();
+    await w.speak();
+    await w.hears("um hello");
+    assert.equal(w.overlay.text, "um hello", "live words still drive the overlay");
+    await w.release();
+
+    const startedEngines = w.native.calls
+      .filter((c) => c.name === "live.start")
+      .map((c) => c.args[3])
+      .sort();
+    assert.deepEqual(startedEngines, [engine, "today"]);
+    assert.deepEqual(w.native.pasted, ["um hello world"]);
+    assert.equal(w.native.count("tidy"), 0, "fillers/punctuation alone do not trigger clean-up");
+    assert.equal(w.native.count("transcribe"), 0);
+    assert.equal(w.native.count("personalize"), 1);
+    const cancelled = w.native.calls
+      .filter((c) => c.name === "live.cancel")
+      .map((c) => c.args[0]);
+    assert.ok(cancelled.includes(unfinished.get("today")), "live words stream was cancelled");
+    assert.equal(w.app.dictations.last.engine, engine);
+    assert.equal(w.app.dictations.last.fallback, false);
+    assert.ok(w.app.dictations.last.get("realtime") !== null);
+    assert.equal(w.app.dictations.last.get("live"), null);
+  }
+});
+
+test("realtime with showWords off opens only the realtime stream", async () => {
+  const w = await open({
+    dev: true,
+    preferences: { welcomed: true, engine: "realtime-mini", showWords: false, tidy: true },
+  });
+  w.native.realtimeSaid = "Clean single-step reply.";
+  await w.talk();
+  const startedEngines = w.native.calls
+    .filter((c) => c.name === "live.start")
+    .map((c) => c.args[3]);
+  assert.deepEqual(startedEngines, ["realtime-mini"]);
+  assert.deepEqual(w.native.pasted, ["Clean single-step reply."]);
+  assert.equal(w.native.count("transcribe"), 0);
+});
+
+test("realtime runs clean-up only when a self-correction phrase remains", async () => {
+  const w = await open({
+    dev: true,
+    preferences: { welcomed: true, engine: "realtime-mini", showWords: false, tidy: true },
+  });
+  w.native.reply("tidy", "Book the flight for May.");
+  w.native.realtimeSaid = "Book the flight for April, no wait, May.";
+  await w.talk();
+  assert.equal(w.native.count("tidy"), 1);
+  assert.deepEqual(w.native.pasted, ["Book the flight for May."]);
+  assert.ok(w.app.dictations.last.get("tidying") !== null);
+
+  // Other cleanup reasons (fillers, stutter, missing punctuation, capitalization, spacing) do not trigger tidy.
+  for (const text of [
+    "um ship it today",
+    "I I think we should go.",
+    "lowercase sentence without ending",
+    "Bad  spacing , here.",
+  ]) {
+    const before = w.native.count("tidy");
+    w.native.realtimeSaid = text;
+    await w.talk();
+    assert.equal(w.native.count("tidy"), before, text);
+  }
+});
+
+test("realtime failure, timeout, empty, [no speech] (empty), and invalid reply fall back to live words then upload", async () => {
+  const cases = [
+    ["error", (w, id) => {
+      const receive = w.native.streams.get(id);
+      receive?.({ streamId: id, kind: "error", code: "live_disconnected" });
+    }],
+    ["timeout", () => {}],
+    ["empty / [no speech]", (w, id) => w.native.finishWords(id, "")],
+    ["control chars", (w, id) => w.native.finishWords(id, "bad\u0007text")],
+    ["too large", (w, id) => w.native.finishWords(id, "x".repeat(70_000))],
+  ];
+  for (const [label, behave] of cases) {
+    // Fallback to live words (with today's clean-up).
+    const w = await open({
+      dev: true,
+      preferences: { welcomed: true, engine: "realtime-mini", showWords: true, tidy: true },
+    });
+    w.native.said = "um live fallback";
+    w.native.reply("tidy", "Live fallback.");
+    w.native.reply("live.finish", (id) => {
+      if (w.native.streamEngines.get(id) === "realtime-mini") behave(w, id);
+      else w.native.finishWords(id);
+    });
+    await w.talk();
+    if (label === "timeout") await w.clock.advance(2600);
+    assert.deepEqual(w.native.pasted, ["Live fallback."], `live fallback: ${label}`);
+    assert.equal(w.native.count("tidy"), 1, `live fallback tidied: ${label}`);
+    assert.equal(w.native.count("transcribe"), 0, `no upload needed: ${label}`);
+    assert.equal(w.app.dictations.last.engine, "today");
+    assert.equal(w.app.dictations.last.fallback, true);
+
+    // When live words are off (or empty), fall back to full-recording upload.
+    const w2 = await open({
+      dev: true,
+      preferences: { welcomed: true, engine: "realtime", showWords: false, tidy: true },
+    });
+    w2.native.recorded = "Uploaded recording.";
+    w2.native.reply("live.finish", (id) => behave(w2, id));
+    await w2.talk();
+    if (label === "timeout") await w2.clock.advance(2600);
+    assert.deepEqual(w2.native.pasted, ["Uploaded recording."], `upload fallback: ${label}`);
+    assert.equal(w2.native.count("transcribe"), 1, `upload called: ${label}`);
+    assert.equal(w2.app.dictations.last.engine, "today");
+    assert.equal(w2.app.dictations.last.fallback, true);
+  }
+});
+
+test("realtime respects check=never (no upload), check=always still uses realtime, and tidy=false uses today's models", async () => {
+  // check=never never uploads when realtime fails.
+  const never = await open({
+    dev: true,
+    preferences: { welcomed: true, engine: "realtime-mini", showWords: false, check: "never", tidy: true },
+  });
+  never.native.fail("live.finish", "live_disconnected");
+  await never.talk();
+  assert.equal(never.native.count("transcribe"), 0);
+  assert.equal(never.app.dictations.kept.length, 1);
+  // Try again keeps using full-recording upload.
+  never.native.recorded = "Retried via upload.";
+  await never.app.dictations.retry();
+  assert.equal(never.native.count("transcribe"), 1);
+  assert.equal(never.app.dictations.entries[0].text, "Retried via upload.");
+
+  // check=never with empty realtime reply also never uploads.
+  const neverEmpty = await open({
+    dev: true,
+    preferences: { welcomed: true, engine: "realtime-mini", showWords: false, check: "never", tidy: true },
+  });
+  neverEmpty.native.realtimeSaid = "";
+  await neverEmpty.talk();
+  assert.equal(neverEmpty.native.count("transcribe"), 0);
+  assert.deepEqual(neverEmpty.native.pasted, []);
+
+  // With a realtime choice, check=always has no effect (still uses realtime, no upload).
+  const always = await open({
+    dev: true,
+    preferences: { welcomed: true, engine: "realtime-mini", showWords: false, check: "always", tidy: true },
+  });
+  always.native.realtimeSaid = "Realtime wins over check=always.";
+  await always.talk();
+  assert.deepEqual(always.native.pasted, ["Realtime wins over check=always."]);
+  assert.equal(always.native.count("transcribe"), 0);
+
+  // With tidy=false, today's models are used instead of realtime.
+  const noTidy = await open({
+    dev: true,
+    preferences: { welcomed: true, engine: "realtime", showWords: true, check: "needed", tidy: false },
+  });
+  noTidy.native.said = "um raw live words";
+  await noTidy.talk();
+  assert.deepEqual(
+    noTidy.native.calls.filter((c) => c.name === "live.start").map((c) => c.args[3]),
+    ["today"],
+  );
+  assert.deepEqual(noTidy.native.pasted, ["um raw live words"]);
+  assert.equal(noTidy.native.count("tidy"), 0);
+});
+
+test("silent recording with realtime never requests a response and returns nothing", async () => {
+  const w = await open({
+    dev: true,
+    preferences: { welcomed: true, engine: "realtime-mini", showWords: true, tidy: true },
+  });
+  w.native.realtimeSaid = "Should never be requested.";
+  await w.talk("Should never be requested.", { level: room });
+  assert.equal(w.native.count("live.finish"), 0, "no response requested on silence");
+  assert.equal(w.native.count("transcribe"), 0);
+  assert.deepEqual(w.native.pasted, []);
+  assert.equal(w.native.count("live.cancel"), 2, "both streams cancelled");
+});
+
+test("realtime key problems surface at once without uploading", async () => {
+  const w = await open({
+    dev: true,
+    preferences: { welcomed: true, engine: "realtime-mini", showWords: true, tidy: true },
+  });
+  w.native.reply("live.finish", (id) => {
+    if (w.native.streamEngines.get(id) === "realtime-mini") {
+      w.native.streams.get(id)?.({
+        streamId: id,
+        kind: "error",
+        code: "live_unauthorized",
+      });
+    }
+  });
+  await w.talk();
+  assert.equal(w.native.count("transcribe"), 0);
+  assert.equal(w.app.key, "rejected");
+  assert.deepEqual(
+    w.app.dictations.kept.map((k) => k.code),
+    ["live_unauthorized"],
+  );
+});
+
+test("Esc, discard, and Stop waiting during capture and processing cancel both streams", async () => {
+  // Esc during capture cancels both streams and drops the recording.
+  const cap = await open({
+    dev: true,
+    preferences: { welcomed: true, engine: "realtime-mini", showWords: true, tidy: true },
+  });
+  await cap.press();
+  await cap.speak();
+  const capIds = [...cap.native.streams.keys()];
+  assert.equal(capIds.length, 2);
+  await cap.press(heldEsc);
+  await cap.release();
+  const capCancelled = cap.native.calls
+    .filter((c) => c.name === "live.cancel")
+    .map((c) => c.args[0]);
+  for (const id of capIds) assert.ok(capCancelled.includes(id));
+  assert.deepEqual(cap.app.dictations.kept, []);
+  assert.equal(cap.native.count("transcribe"), 0);
+
+  // Esc during processing cancels both streams and drops the recording.
+  const proc = await open({
+    dev: true,
+    preferences: { welcomed: true, engine: "realtime-mini", showWords: true, tidy: true },
+  });
+  proc.native.reply("live.finish", () => {});
+  await proc.press();
+  await proc.speak();
+  const procIds = [...proc.native.streams.keys()];
+  assert.equal(procIds.length, 2);
+  await proc.release();
+  await proc.press("Escape");
+  const procCancelled = proc.native.calls
+    .filter((c) => c.name === "live.cancel")
+    .map((c) => c.args[0]);
+  for (const id of procIds) assert.ok(procCancelled.includes(id));
+  assert.deepEqual(proc.app.dictations.kept, []);
+  assert.equal(proc.native.count("transcribe"), 0);
+
+  // Stop waiting during stalled processing cancels both streams and keeps the recording; discard drops it.
+  const stall = await open({
+    dev: true,
+    preferences: { welcomed: true, engine: "realtime", showWords: true, check: "never", tidy: true },
+  });
+  stall.native.reply("live.finish", () => {});
+  // Keep alive with periodic deltas so quiet timeout doesn't fire before STALLED_MS.
+  await stall.press();
+  await stall.speak();
+  const stallIds = [...stall.native.streams.keys()];
+  await stall.release();
+  await stall.clock.advance(6000);
+  for (const id of stallIds) {
+    stall.native.streams.get(id)?.({ streamId: id, kind: "delta", itemId: "response", text: "." });
+  }
+  await stall.clock.advance(6100);
+  assert.equal(stall.app.dictations.stalled, true);
+  stall.app.dictations.stopWaiting();
+  await settle();
+  const stallCancelled = stall.native.calls
+    .filter((c) => c.name === "live.cancel")
+    .map((c) => c.args[0]);
+  for (const id of stallIds) assert.ok(stallCancelled.includes(id));
+  assert.deepEqual(stall.app.dictations.kept.map((k) => k.code), ["stopped"]);
+  stall.app.dictations.discard(stall.app.dictations.kept[0].dictation);
+  assert.deepEqual(stall.app.dictations.kept, []);
+});
+
+test("recent timings track only the newest five pasted dictations", async () => {
+  const w = await open({
+    dev: true,
+    preferences: { welcomed: true, engine: "realtime-mini", showWords: false, tidy: true },
+  });
+  for (let i = 1; i <= 7; i++) {
+    w.native.realtimeSaid = `Sentence ${i}.`;
+    await w.talk();
+  }
+  assert.equal(w.app.dictations.recent.length, 5);
+  assert.ok(w.app.dictations.recent.every((t) => t.engine === "realtime-mini" && t.fallback === false));
+});

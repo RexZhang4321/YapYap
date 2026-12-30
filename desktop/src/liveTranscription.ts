@@ -1,5 +1,6 @@
 // The words of one dictation while it is being spoken, over one connection.
 import { type Clock, systemClock } from "./clock.ts";
+import type { Engine } from "./preferences.ts";
 
 export interface LiveEvent {
   streamId: string;
@@ -16,12 +17,13 @@ export interface StreamingSTT {
     id: string,
     receive: (event: LiveEvent) => void,
     profile: string,
+    engine: Engine,
   ): Promise<void>;
   append(id: string, audio: Uint8Array): Promise<void>;
   finish(id: string): Promise<void>;
   cancel(id: string): Promise<void>;
-  /** Keep a connection ready for the next dictation, or stop doing so. */
-  prewarm(enabled: boolean): Promise<void>;
+  /** Keep connections ready for the next dictation, or stop doing so. */
+  prewarm(engines: readonly Engine[]): Promise<void>;
 }
 
 export const MAX_LIVE_QUEUE_BYTES = 192_000; // Four seconds of 24 kHz PCM16.
@@ -70,6 +72,7 @@ export class LiveTranscription {
     private readonly changed: () => void,
     private readonly clock: Clock = systemClock,
     profile: Promise<string> = Promise.resolve("general"),
+    readonly engine: Engine = "today",
     newId: () => string = () => crypto.randomUUID(),
   ) {
     this.id = newId();
@@ -79,7 +82,12 @@ export class LiveTranscription {
       .then((kind) => {
         if (this.over) return;
         this.opened = true;
-        return provider.start(this.id, (event) => this.receive(event), kind);
+        return provider.start(
+          this.id,
+          (event) => this.receive(event),
+          kind,
+          this.engine,
+        );
       })
       .catch((code: unknown) => this.fail(String(code)));
   }

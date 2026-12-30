@@ -20,6 +20,7 @@ test("settings are the same after storing and reading them", () => {
     showWords: false,
     tidy: false,
     check: "never",
+    engine: "today",
     microphone: "Desk microphone",
     welcomed: true,
   };
@@ -27,6 +28,19 @@ test("settings are the same after storing and reading them", () => {
   assert.deepEqual(stored.preferences, preferences);
   assert.equal(stored.returning, true);
   assert.equal(stored.browserMicrophone, "");
+});
+
+test("speech model engine round-trips in a dev build and is forced to today outside one", () => {
+  for (const engine of ["today", "realtime-mini", "realtime"]) {
+    const raw = writePreferences({ ...defaultPreferences, engine });
+    assert.equal(readPreferences(raw, false, true).preferences.engine, engine);
+    assert.equal(readPreferences(raw, false, false).preferences.engine, "today");
+    assert.equal(readPreferences(raw).preferences.engine, "today");
+  }
+  assert.equal(
+    readPreferences(JSON.stringify({ engine: "gpt-live-1.2" }), false, true).preferences.engine,
+    "today",
+  );
 });
 
 test("settings from version 0.2 keep their meaning", () => {
@@ -77,6 +91,6 @@ test("values that make no sense are replaced one by one", () => {
 test("nothing but settings is ever stored", () => {
   const stored = JSON.parse(writePreferences({ ...defaultPreferences }));
   assert.deepEqual(Object.keys(stored).sort(), [
-    "check", "microphoneName", "shortcut", "showWords", "talk", "tidy", "welcomed",
+    "check", "engine", "microphoneName", "shortcut", "showWords", "talk", "tidy", "welcomed",
   ]);
 });

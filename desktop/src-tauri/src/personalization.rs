@@ -96,6 +96,20 @@ impl Store {
             .then(|| cleanup_style(profile))
             .flatten()
     }
+
+    pub(crate) fn stream_context(&self) -> StreamContext {
+        StreamContext {
+            hints: self.hints(),
+            cleanup_style: self.profile.and_then(|p| self.cleanup_style_for(p)),
+        }
+    }
+
+    pub(crate) fn stream_context_for_profile(&self, profile: &str) -> StreamContext {
+        StreamContext {
+            hints: self.hints_for_profile(profile),
+            cleanup_style: self.cleanup_style_for(profile),
+        }
+    }
 }
 static STORE: Mutex<Store> = Mutex::new(Store {
     path: None,
@@ -394,6 +408,13 @@ pub struct Hints {
     pub keywords: Vec<String>,
 }
 
+/// Snapshot of hints and cleanup style for one streaming session.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StreamContext {
+    pub hints: Hints,
+    pub cleanup_style: Option<&'static str>,
+}
+
 fn hints_from(data: &Personalization, profile: Option<&str>) -> Hints {
     let mut terms: Vec<&Term> = data.terms.iter().collect();
     // Manual entries first, then learned ones by how often they were taught.
@@ -432,6 +453,20 @@ pub fn hints_for_profile(profile: &str) -> Hints {
     STORE
         .lock()
         .map(|store| store.hints_for_profile(profile))
+        .unwrap_or_default()
+}
+
+pub fn stream_context() -> StreamContext {
+    STORE
+        .lock()
+        .map(|store| store.stream_context())
+        .unwrap_or_default()
+}
+
+pub fn stream_context_for_profile(profile: &str) -> StreamContext {
+    STORE
+        .lock()
+        .map(|store| store.stream_context_for_profile(profile))
         .unwrap_or_default()
 }
 

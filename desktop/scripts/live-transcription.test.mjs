@@ -3,12 +3,19 @@ import test from "node:test";
 import { LiveTranscription, MAX_LIVE_QUEUE_BYTES } from "../src/liveTranscription.ts";
 import { FakeClock, settle } from "./fakes.mjs";
 
-function setup(overrides = {}, profile = Promise.resolve("general")) {
+function setup(
+  overrides = {},
+  profile = Promise.resolve("general"),
+  engine = "today",
+) {
   const calls = [];
   const clock = new FakeClock();
   let receive;
   const provider = {
-    async start(id, events, kind) { calls.push(["start", id, kind]); receive = events; },
+    async start(id, events, kind, selectedEngine) {
+      calls.push(["start", id, kind, selectedEngine]);
+      receive = events;
+    },
     async append(id, audio) { calls.push(["append", id, audio]); },
     async finish(id) { calls.push(["finish", id]); },
     async cancel(id) { calls.push(["cancel", id]); },
@@ -16,7 +23,14 @@ function setup(overrides = {}, profile = Promise.resolve("general")) {
     ...overrides,
   };
   let changes = 0;
-  const live = new LiveTranscription(provider, () => changes++, clock, profile, () => "one");
+  const live = new LiveTranscription(
+    provider,
+    () => changes++,
+    clock,
+    profile,
+    engine,
+    () => "one",
+  );
   return {
     live, calls, clock,
     changes: () => changes,
@@ -210,4 +224,12 @@ test("finishing before the app profile arrives still sends queued audio and retu
   s.event({ kind: "closed" });
   await done;
   assert.equal(words, "Hello.");
+});
+
+test("passes the selected engine through to provider.start", async () => {
+  for (const engine of ["today", "realtime-mini", "realtime"]) {
+    const s = setup({}, Promise.resolve("code"), engine);
+    await settle();
+    assert.deepEqual(s.calls, [["start", "one", "code", engine]]);
+  }
 });
