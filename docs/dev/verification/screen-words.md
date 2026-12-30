@@ -154,9 +154,21 @@ After a rejected update the dictation went on and completed on all three models.
 
 Accepted updates were acknowledged in 65 to 107 ms.
 
+### Part C: the app's order on the live model
+
+Run after the hold was built, to check that the live model keeps all audio when the update and the held audio go out back to back, without waiting for the acknowledgement. The app's streaming loop ran on a ready connection, audio in 50 ms pieces at real speed from the start, and the words arrived after the first piece. Four sentences (targets 01, 02 and 06, control 03) per delay.
+
+| Words arrive after the first audio | Runs | Update sent before any audio | Accepted | First word kept | Target words | Wrong insertions | Wait, median (range) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 30 ms | 4 | 4 | 4 | 4/4 | 6/9 | 1 | 486 ms (455–713) |
+| 200 ms | 4 | 4 | 4 | 4/4 | 7/9 | 1 | 632 ms (496–710) |
+| 600 ms (after the 350 ms hold) | 4 | 0 (none sent) | — | 4/4 | 1/9 | 0 | 528 ms (467–746) |
+
+No transcript was shorter than its sentence. Acknowledgements took 66 to 120 ms, and once 991 ms; the audio did not wait for them and was kept. The wrong insertion is "Prisma" for "prism" again.
+
 ### Cost
 
-About $0.40 by estimate (from published prices and audio length), 232 requests in total for both parts and the preparation, none failed.
+About $0.42 by estimate (from published prices and audio length): 244 requests in total for the three parts and the preparation, none failed. Parts A and B had used $0.40 and 232 requests.
 
 ### Findings
 
@@ -165,4 +177,4 @@ About $0.40 by estimate (from published prices and audio length), 232 requests i
 
 ### Limits
 
-One synthetic voice, 11 sentences, clean audio, one network and one day. The app's own sequence (hold the audio, update, then send it) was not run against the real API; it is tested with fakes.
+One synthetic voice, 11 sentences, clean audio, one network and one day. Part C ran the app's streaming loop with four sentences and recorded audio; a real microphone and the app itself were not part of it.
