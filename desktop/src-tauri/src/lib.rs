@@ -27,6 +27,8 @@ mod menus;
 mod models;
 mod pcm_buffer;
 mod personalization;
+#[cfg(test)]
+mod pipeline_benchmark;
 mod recording_export;
 use menus::show_main_window;
 use platform::insertion;

@@ -1,0 +1,114 @@
+[
+  {
+    "id": "short-01",
+    "language": "en",
+    "spoken": "Please send the final report to marketing before lunch tomorrow.",
+    "intended": "Please send the final report to marketing before lunch tomorrow.",
+    "terms": [],
+    "tags": ["short", "plain"]
+  },
+  {
+    "id": "short-02",
+    "language": "en",
+    "spoken": "Thanks for looking into the billing issue so quickly today.",
+    "intended": "Thanks for looking into the billing issue so quickly today.",
+    "terms": [],
+    "tags": ["short", "plain"]
+  },
+  {
+    "id": "short-03",
+    "language": "en",
+    "spoken": "Let's keep the previous build around in case we need to roll back.",
+    "intended": "Let's keep the previous build around in case we need to roll back.",
+    "terms": [],
+    "tags": ["short", "plain"]
+  },
+  {
+    "id": "filler-01",
+    "language": "en",
+    "spoken": "So, um, I was thinking we should, uh, we should probably move the weekly standup to, like, Thursday morning because, you know, everyone is usually double booked on Mondays.",
+    "intended": "I was thinking we should move the weekly standup to Thursday morning because everyone is usually double booked on Mondays.",
+    "terms": [],
+    "tags": ["medium", "fillers", "stutters"]
+  },
+  {
+    "id": "filler-long-02",
+    "language": "en",
+    "spoken": "Okay, so, um, here is the update from our, uh, from our release review this afternoon. First, the desktop installer is, like, mostly ready, um, though we still need to verify the auto updater on a clean machine. Second, uh, support reported that, you know, a few users saw a delay when switching microphones. Finally, I I think we should, um, hold the announcement until those checks pass overnight.",
+    "intended": "Here is the update from our release review this afternoon. First, the desktop installer is mostly ready, though we still need to verify the auto updater on a clean machine. Second, support reported that a few users saw a delay when switching microphones. Finally, I think we should hold the announcement until those checks pass overnight.",
+    "terms": [],
+    "tags": ["medium", "long", "fillers", "stutters"]
+  },
+  {
+    "id": "correction-01",
+    "language": "en",
+    "spoken": "Let's schedule the design review at three, no wait, at four on Tuesday, sorry, Wednesday afternoon.",
+    "intended": "Let's schedule the design review at four on Wednesday afternoon.",
+    "terms": ["Wednesday"],
+    "tags": ["correction"]
+  },
+  {
+    "id": "correction-02",
+    "language": "en",
+    "spoken": "Tell Sam the release is blocked until next week. Scratch that, tell Sam it ships Friday, actually make that Monday morning.",
+    "intended": "Tell Sam it ships Monday morning.",
+    "terms": ["Sam", "Monday"],
+    "tags": ["correction"]
+  },
+  {
+    "id": "entities-01",
+    "language": "en",
+    "spoken": "Please send invoice 4829 for $1,480.50 by November 14, 2026 to billing@northstar.io.",
+    "intended": "Please send invoice 4829 for $1,480.50 by November 14, 2026 to billing@northstar.io.",
+    "terms": ["4829", "$1,480.50", "November 14, 2026", "billing@northstar.io"],
+    "tags": ["numbers", "dates", "email"]
+  },
+  {
+    "id": "names-01",
+    "language": "en",
+    "spoken": "Please loop in Priya Nair, Tomasz Kowalski, and Elena Morales before we share the roadmap with Hana Takahashi.",
+    "intended": "Please loop in Priya Nair, Tomasz Kowalski, and Elena Morales before we share the roadmap with Hana Takahashi.",
+    "terms": ["Priya Nair", "Tomasz Kowalski", "Elena Morales", "Hana Takahashi"],
+    "tags": ["names"]
+  },
+  {
+    "id": "code-01",
+    "language": "en",
+    "spoken": "Um, check the useEffect hook in the dashboard component, then run pnpm build and verify strict mode is enabled in tsconfig.json.",
+    "intended": "Check the useEffect hook in the dashboard component, then run pnpm build and verify strict mode is enabled in tsconfig.json.",
+    "terms": ["useEffect", "pnpm", "tsconfig.json"],
+    "tags": ["coding"]
+  },
+  {
+    "id": "code-02",
+    "language": "en",
+    "spoken": "In the Tauri backend, uh, add tokio and serde_json to Cargo.toml and test the overlay inside WebView2 on Windows.",
+    "intended": "In the Tauri backend, add tokio and serde_json to Cargo.toml and test the overlay inside WebView2 on Windows.",
+    "terms": ["Tauri", "tokio", "serde_json", "Cargo.toml", "WebView2"],
+    "tags": ["coding"]
+  },
+  {
+    "id": "code-03",
+    "language": "en",
+    "spoken": "Use kubectl to inspect the staging pod logs, then check the PostgreSQL connection pool and update the Dockerfile for GitHub Actions.",
+    "intended": "Use kubectl to inspect the staging pod logs, then check the PostgreSQL connection pool and update the Dockerfile for GitHub Actions.",
+    "terms": ["kubectl", "PostgreSQL", "Dockerfile", "GitHub Actions"],
+    "tags": ["coding"]
+  },
+  {
+    "id": "code-04",
+    "language": "en",
+    "spoken": "Wrap that selector in useCallback, no wait, useMemo, fix the ESLint warning, and switch the GraphQL subscription to a WebSocket with OAuth.",
+    "intended": "Wrap that selector in useMemo, fix the ESLint warning, and switch the GraphQL subscription to a WebSocket with OAuth.",
+    "terms": ["useMemo", "ESLint", "GraphQL", "WebSocket", "OAuth"],
+    "tags": ["coding", "correction"]
+  },
+  {
+    "id": "zh-01",
+    "language": "zh",
+    "spoken": "嗯，那个今天下午三点之前把最新的 TypeScript 分支合并一下，然后重新打包一个 Docker 镜像发到测试环境。",
+    "intended": "今天下午三点之前把最新的 TypeScript 分支合并一下，然后重新打包一个 Docker 镜像发到测试环境。",
+    "terms": ["TypeScript", "Docker"],
+    "tags": ["zh", "code-switching"]
+  }
+]
