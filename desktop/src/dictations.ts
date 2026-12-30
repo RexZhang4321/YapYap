@@ -155,14 +155,22 @@ export class Dictations {
       : null;
   }
 
-  /** Processing takes long enough to offer a way out. */
-  get stalled(): boolean {
-    const processing = this.retryingNow
-      ? [...this.active, this.retryingNow]
-      : this.active;
-    return processing.some(
+  /** Everything that has waited long enough to offer Stop waiting. */
+  private get stalledItems(): Dictation[] {
+    const stalled = this.active.filter(
       (item) => item.phase === "processing" && this.waited(item) >= STALLED_MS,
     );
+    if (
+      this.retryingNow &&
+      this.clock.now() - this.retryStartedAt >= STALLED_MS
+    )
+      stalled.push(this.retryingNow);
+    return stalled;
+  }
+
+  /** Processing takes long enough to offer a way out. */
+  get stalled(): boolean {
+    return this.stalledItems.length > 0;
   }
 
   /** What to say while a recording that stopped by itself is on its way. */
@@ -388,6 +396,7 @@ export class Dictations {
     if (!this.notice?.again) this.clearNotice();
     this.around.log("Trying again");
     this.later(ESCAPE_MS);
+    this.later(STALLED_MS);
     let finished: Entry | null = null;
     const batch = [...this.kept];
     for (let index = 0; index < batch.length; index++) {
@@ -397,7 +406,6 @@ export class Dictations {
       const { dictation } = item;
       const outcome = dictation.again(dictation.recording!);
       this.around.changed();
-      this.later(STALLED_MS);
       const result = await outcome;
       // Thrown away while it was being tried.
       if (!this.kept.includes(item)) continue;
@@ -436,12 +444,7 @@ export class Dictations {
 
   /** Gives up on slow answers, but keeps their recordings. */
   stopWaiting(): void {
-    const waiting = [
-      ...this.active,
-      ...(this.retrying ? this.kept.map((item) => item.dictation) : []),
-    ];
-    for (const item of waiting)
-      if (item.phase === "processing") void item.stopWaiting();
+    for (const item of this.stalledItems) void item.stopWaiting();
   }
 
   discard(dictation: Dictation): void {
