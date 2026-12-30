@@ -174,13 +174,14 @@ fn element_children(element: &OwnedCf) -> Vec<OwnedCf> {
         return Vec::new();
     };
     let cf = unsafe { CFType::wrap_under_get_rule(array_val.raw()) };
-    let Some(array) = cf.downcast::<CFArray<CFType>>() else {
+    // Only the untyped array can be downcast; each item's type is checked below.
+    let Some(array) = cf.downcast::<CFArray>() else {
         return Vec::new();
     };
     let ax_type_id = unsafe { AXUIElementGetTypeID() };
     let mut out = Vec::with_capacity(array.len() as usize);
     for item in array.iter() {
-        let raw = item.as_CFTypeRef();
+        let raw: CFTypeRef = *item;
         if unsafe { CFGetTypeID(raw) == ax_type_id } {
             unsafe {
                 CFRetain(raw);
