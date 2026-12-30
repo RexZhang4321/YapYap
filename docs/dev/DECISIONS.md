@@ -348,10 +348,17 @@ native conflict helpers were removed. Insertion and the full pipeline remain ope
 
 ### December 30, 2026 — Screen words never reach `gpt-live-transcribe` after audio
 
-- **Decision:** On the live model, the one optional `session.update` with screen words goes out only before the first audio of the dictation. Audio is held for at most 350 ms from the first audio that reaches the stream while the read finishes; recording never waits. The count can't start with the stream: the read starts only once the microphone runs, and a Bluetooth headset can take longer than 350 ms to open. If the words come later, the live preview goes without them. The realtime models take the update at any time before the finish. The first configuration of a session, warm or cold, never contains screen words.
+- **Decision:** On the live model, the one optional `session.update` with screen words goes out only before the first audio of the dictation. Audio is held for at most 350 ms from when the first audio was queued while the read finishes; recording never waits. The count can't start with the stream: the read starts only once the microphone runs, and a Bluetooth headset can take longer than 350 ms to open. If the words come later, the live preview goes without them. The realtime models take the update in front of any audio frame until release. The update is sent in the same step as the audio behind it, so it can't sit in a buffer after the switch was turned off. The first configuration of a session, warm or cold, never contains screen words.
 - **Alternative:** Send the words whenever they arrive, or right before `commit`.
 - **Why:** Measured against the real API: `gpt-live-transcribe` discards all audio received before a `session.update`. With an update 0.4 s into the audio the first word was lost in 20 of 22 runs, and with an update right before commit the transcript was empty. `gpt-realtime-2.1` and `-mini` lost nothing in the same tests. See [`verification/screen-words.md`](verification/screen-words.md#real-api-check-2026-12-30).
 - **Revisit when:** A provider change is measured to keep earlier audio. Re-run the check before relaxing the rule.
+
+### December 30, 2026 — Screen words: shape decides outside English, and secrets are filtered by kind
+
+- **Decision:** Being non-ASCII doesn't make a word unusual. A text counts as English when about one in twelve of its running words is a common English word that other languages rarely use; otherwise only identifiers, file names, acronyms, words with digits and capitalised words inside a sentence are picked, the last only when at most one word in eight is so capitalised. Secrets are filtered as kinds: labelled values however the label is written, grouped keys across lines, and any word with two or more digits and no `_`, `-` or `.` unless they are a usual size (8 to 512).
+- **Why:** Treating non-ASCII as unusual sent whole Russian and Arabic sentences. German capitalises every noun, so a capital alone isn't a name there. Passwords often stand on a screen without a label.
+- **Trade-off:** Outside English some names are missed (nearly all in German), as are lowercase technical words in text with no English around them, and two-part hyphenated names. Words such as `x86` or `ES2015` are never sent, and a label also hides the word after it.
+- **Revisit when:** Dictation in another language needs screen names, or an on-device language check is available.
 
 ### December 30, 2026 — Dev-only speech model switch (`gpt-realtime-2.1-mini` and `gpt-realtime-2.1`)
 

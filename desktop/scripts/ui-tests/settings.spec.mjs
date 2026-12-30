@@ -381,6 +381,6 @@ test("Use words on my screen defaults on, toggles independently, and is explaine
   await button(page, "What YapYap sends to OpenAI").click();
   const sends = page.locator(".sends ul");
   await expect(sends).toContainText(
-    "With Use words on my screen on, up to 40 unusual words from the window you're in, like names and file names. The rest of the text stays on your device.",
+    "With Use words on my screen on, up to 40 unusual words from the window you're in, like names and file names. The rest of the text stays on your device. Anything that looks like a password or key is left out, but YapYap can't recognise every one.",
   );
 });
