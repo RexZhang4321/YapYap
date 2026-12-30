@@ -116,6 +116,20 @@ pub(crate) fn label_fits(chars: isize) -> bool {
     (1..=MAX_WHOLE_TEXT_FALLBACK_CHARS as isize).contains(&chars)
 }
 
+/// The text of a label that says it holds `declared` characters. Over the limit
+/// it can't all be on screen. A count of 0 means unknown, since Chromium reports
+/// it for labels that have text. `read` checks the real length.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn label_text(
+    declared: Option<isize>,
+    read: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if declared.is_some_and(|chars| chars > MAX_WHOLE_TEXT_FALLBACK_CHARS as isize) {
+        return None;
+    }
+    read()
+}
+
 /// How much of a "visible" range to read. One longer than any screen holds is
 /// the whole document or scrollback, so it doesn't count.
 #[cfg(any(target_os = "macos", test))]
@@ -183,7 +197,6 @@ pub(crate) fn out_of_view(clip: Option<Rect>, frame: Option<Rect>) -> bool {
 }
 
 /// What can still be seen inside a scroll area or page at `frame`.
-#[cfg(any(target_os = "macos", test))]
 pub(crate) fn cut_to(clip: Option<Rect>, frame: Option<Rect>) -> Option<Rect> {
     match (clip, frame) {
         (Some(clip), Some(frame)) => Some(overlap(clip, frame)),
@@ -191,7 +204,6 @@ pub(crate) fn cut_to(clip: Option<Rect>, frame: Option<Rect>) -> Option<Rect> {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
 fn overlap(a: Rect, b: Rect) -> Rect {
     let (x, y) = (a.x.max(b.x), a.y.max(b.y));
     Rect {
@@ -200,6 +212,21 @@ fn overlap(a: Rect, b: Rect) -> Rect {
         width: ((a.x + a.width).min(b.x + b.width) - x).max(0.0),
         height: ((a.y + a.height).min(b.y + b.height) - y).max(0.0),
     }
+}
+
+/// What the walk has to know about a node to keep to what a web page shows.
+/// Only the Mac reader says.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PagePart {
+    /// The node is a web page or web view.
+    pub web_area: bool,
+    pub frame: Option<Rect>,
+}
+
+/// Chromium reports what is scrolled out of a box in a page as a sliver one
+/// pixel high (or wide) at the box's edge.
+fn sliver(frame: &Rect) -> bool {
+    frame.width <= 1.0 || frame.height <= 1.0
 }
 
 /// What an element answers when asked for its visible text.
@@ -609,6 +636,14 @@ impl TextCollector {
         buf.char_count < buf.max_chars
     }
 
+    /// Forgets the text so far. Elements stay counted.
+    fn drop_text(&self) {
+        if let Ok(mut buf) = self.inner.lock() {
+            buf.text.clear();
+            buf.char_count = 0;
+        }
+    }
+
     pub(crate) fn take(&self) -> (String, usize, bool) {
         let Ok(mut buf) = self.inner.lock() else {
             return (String::new(), 0, true);
@@ -677,6 +712,11 @@ pub(crate) trait ScreenTextSource: Send + 'static {
         deadline: Instant,
     ) -> NodeInfo;
 
+    /// About the node `inspect_node` was last asked about.
+    fn page_part(&mut self, _node: &Self::Node) -> PagePart {
+        PagePart::default()
+    }
+
     /// Returns up to `max_children` child nodes plus whether the child list was
     /// capped before copying all children.
     fn children(
@@ -718,7 +758,9 @@ pub(crate) fn truncate_head(text: &str, max_chars: usize) -> (String, bool) {
 /// Shared bounded DFS over a `ScreenTextSource` tree. Prunes chrome, offscreen,
 /// and secure/unknown subtrees; never reads window titles (skipping direct
 /// `TextLeaf` children of `Window` and any text equal to `window_title`); counts
-/// queued children against the element cap; reports `truncated = true` whenever
+/// queued children against the element cap; once a web page is met, keeps only
+/// text from web pages, and in a page skips what lies outside an enclosing
+/// element's frame and takes no text from slivers; reports `truncated = true` whenever
 /// the element cap, char cap, or deadline stops traversal early.
 pub(crate) fn walk_source_tree<S: ScreenTextSource>(
     source: &mut S,
@@ -731,9 +773,10 @@ pub(crate) fn walk_source_tree<S: ScreenTextSource>(
     let mut enqueued: usize = 1;
     let clip = source.clip_around(&root, deadline);
     let mut stack = Vec::with_capacity(64);
-    stack.push((root, 0, true, false, clip));
+    stack.push((root, 0, true, false, clip, false));
+    let mut page_met = false;
 
-    while let Some((node, depth, is_root, parent_is_window, clip)) = stack.pop() {
+    while let Some((node, depth, is_root, parent_is_window, clip, in_page)) = stack.pop() {
         if options.cancelled() {
             break;
         }
@@ -757,6 +800,13 @@ pub(crate) fn walk_source_tree<S: ScreenTextSource>(
         }
 
         let info = source.inspect_node(&node, is_root, clip, remaining_chars, deadline);
+        let part = source.page_part(&node);
+        let in_page = in_page || part.web_area;
+        if in_page && !page_met {
+            // What was read around the page is the app's own.
+            page_met = true;
+            sink.drop_text();
+        }
         match info.kind {
             NodeKind::SecureOrUnknown | NodeKind::Chrome | NodeKind::Offscreen => {
                 continue;
@@ -772,7 +822,8 @@ pub(crate) fn walk_source_tree<S: ScreenTextSource>(
                 // (e.g. AppKit window title exposed as AXStaticText).
                 let is_direct_window_title_leaf =
                     parent_is_window && info.kind == NodeKind::TextLeaf;
-                if !is_direct_window_title_leaf {
+                let hidden = in_page && part.frame.as_ref().is_some_and(sliver);
+                if !is_direct_window_title_leaf && !hidden && (in_page || !page_met) {
                     if let Some((text, cut)) = info.text {
                         let trimmed = text.trim();
                         let matches_window_title = source
@@ -816,8 +867,22 @@ pub(crate) fn walk_source_tree<S: ScreenTextSource>(
         let child_parent_is_window = info.kind == NodeKind::Window;
         enqueued = enqueued.saturating_add(children.len());
         for child in children.into_iter().rev() {
-            let clip = info.clip.or(clip);
-            stack.push((child, depth + 1, false, child_parent_is_window, clip));
+            let mut clip = info.clip.or(clip);
+            // A scrolling box in a page is a plain group, so every element with
+            // a size cuts down what can be seen inside it.
+            if in_page {
+                if let Some(frame) = part.frame.filter(|frame| !sliver(frame)) {
+                    clip = cut_to(clip, Some(frame));
+                }
+            }
+            stack.push((
+                child,
+                depth + 1,
+                false,
+                child_parent_is_window,
+                clip,
+                in_page,
+            ));
         }
     }
 }
@@ -1052,6 +1117,7 @@ mod tests {
         frame: Option<Rect>,
         /// A scroll area or page.
         cuts: bool,
+        web_area: bool,
     }
 
     impl FakeNode {
@@ -1063,6 +1129,7 @@ mod tests {
                 children,
                 frame: None,
                 cuts: false,
+                web_area: false,
             }
         }
 
@@ -1074,6 +1141,7 @@ mod tests {
                 children: Vec::new(),
                 frame: None,
                 cuts: false,
+                web_area: false,
             }
         }
 
@@ -1100,11 +1168,13 @@ mod tests {
         wake_delay: Duration,
         walk_called: Arc<AtomicBool>,
         children_copied: Arc<std::sync::atomic::AtomicUsize>,
+        part: PagePart,
     }
 
     impl FakeSource {
         fn new(app: Option<&str>) -> Self {
             Self {
+                part: PagePart::default(),
                 permission: true,
                 shell: false,
                 app: app.map(str::to_owned),
@@ -1181,9 +1251,14 @@ mod tests {
             if !node.delay.is_zero() {
                 std::thread::sleep(node.delay);
             }
+            self.part = PagePart::default();
             if !is_root && out_of_view(clip, node.frame) {
                 return NodeInfo::skip(NodeKind::Offscreen);
             }
+            self.part = PagePart {
+                web_area: node.web_area,
+                frame: node.frame,
+            };
             if node.cuts {
                 return NodeInfo {
                     clip: cut_to(clip, node.frame),
@@ -1206,6 +1281,10 @@ mod tests {
                     None => NodeInfo::container(kind),
                 },
             }
+        }
+
+        fn page_part(&mut self, _node: &FakeNode) -> PagePart {
+            self.part
         }
 
         fn children(
@@ -1666,6 +1745,130 @@ mod tests {
             Some(rect(0.0, 0.0, 800.0, 600.0)),
             Some(rect(10.0, 10.0, 0.0, 20.0))
         ));
+    }
+
+    fn read_tree(root: FakeNode) -> String {
+        let mut source = FakeSource::new(Some("app.exe"));
+        source.root = Some(root);
+        let options = ReadOptions::default();
+        let started = Instant::now();
+        run_source_sync(
+            source,
+            &options,
+            started,
+            started + options.timeout,
+            &TextCollector::new(options.max_chars, options.max_elements),
+        )
+        .text
+    }
+
+    fn framed(mut node: FakeNode, y: f64, height: f64) -> FakeNode {
+        node.frame = Some(rect(0.0, y, 800.0, height));
+        node
+    }
+
+    fn line(text: &str, y: f64) -> FakeNode {
+        framed(FakeNode::leaf(NodeKind::TextLeaf, text), y, 20.0)
+    }
+
+    fn group(children: Vec<FakeNode>) -> FakeNode {
+        FakeNode::container(NodeKind::Container, children)
+    }
+
+    fn page(children: Vec<FakeNode>) -> FakeNode {
+        let mut node = FakeNode::container(NodeKind::ContentContainer, children);
+        node.web_area = true;
+        node.cuts = true;
+        framed(node, 0.0, 600.0)
+    }
+
+    #[test]
+    fn a_label_that_says_it_is_empty_is_still_read() {
+        let reply = || Some("text present".to_string());
+        assert_eq!(label_text(Some(0), reply), reply());
+        assert_eq!(label_text(None, reply), reply());
+        let limit = MAX_WHOLE_TEXT_FALLBACK_CHARS as isize;
+        assert_eq!(label_text(Some(limit), reply), reply());
+        assert_eq!(
+            label_text(Some(limit + 1), || panic!("too long to ask for")),
+            None
+        );
+        assert_eq!(label_text(Some(0), || None), None);
+    }
+
+    #[test]
+    fn text_scrolled_out_of_a_box_in_a_page_is_not_read() {
+        // A scrolling box is a plain group. All of this is inside the page.
+        let scrolling = || {
+            framed(
+                group(vec![
+                    line("shown in box", 110.0),
+                    line("scrolled out", 400.0),
+                ]),
+                100.0,
+                60.0,
+            )
+        };
+        let after = line("after box", 200.0);
+        assert_eq!(
+            read_tree(group(vec![page(vec![scrolling(), after])])),
+            "shown in box\nafter box"
+        );
+        // It holds further down than the box's own children.
+        let nested = framed(group(vec![group(vec![line("deep", 400.0)])]), 100.0, 60.0);
+        assert_eq!(read_tree(page(vec![nested, line("kept", 20.0)])), "kept");
+        // A frame without a size cuts nothing.
+        let mut root = page(vec![line("under a flat root", 400.0)]);
+        root.frame = Some(rect(0.0, 100.0, 0.0, 0.0));
+        root.cuts = false;
+        assert_eq!(read_tree(root), "under a flat root");
+        // Outside a page an element's frame cuts nothing, as before.
+        assert_eq!(
+            read_tree(group(vec![scrolling()])),
+            "shown in box\nscrolled out"
+        );
+    }
+
+    #[test]
+    fn a_sliver_in_a_page_gives_no_text() {
+        // Chromium squeezes a scrolled-out line against the edge of its box.
+        let squeezed =
+            |text: &str| framed(group(vec![framed(line(text, 0.0), 159.0, 1.0)]), 159.0, 1.0);
+        let scrolling = framed(
+            group(vec![line("shown", 110.0), squeezed("scrolled out")]),
+            100.0,
+            60.0,
+        );
+        assert_eq!(read_tree(page(vec![scrolling])), "shown");
+        // A thin wrapper cuts nothing: what it holds is judged by its own size.
+        let thin = framed(group(vec![line("held by a thin one", 300.0)]), 100.0, 1.0);
+        assert_eq!(read_tree(page(vec![thin])), "held by a thin one");
+        // Outside a page nothing changes.
+        assert_eq!(read_tree(group(vec![squeezed("native")])), "native");
+    }
+
+    #[test]
+    fn a_window_with_a_web_page_gives_only_the_page() {
+        let window = |children| FakeNode::container(NodeKind::Window, children);
+        let banner = |text: &str| group(vec![FakeNode::leaf(NodeKind::TextLeaf, text)]);
+        let with =
+            |middle: FakeNode| window(vec![banner("before"), group(vec![middle]), banner("after")]);
+        let text = || FakeNode::leaf(NodeKind::TextLeaf, "in page");
+        assert_eq!(read_tree(with(page(vec![text()]))), "in page");
+        // A page with nothing in it yet leaves nothing.
+        assert_eq!(read_tree(with(page(Vec::new()))), "");
+        // Two pages are both kept.
+        let two = window(vec![
+            page(vec![text()]),
+            banner("between"),
+            page(vec![FakeNode::leaf(NodeKind::TextLeaf, "second page")]),
+        ]);
+        assert_eq!(read_tree(two), "in page\nsecond page");
+        // Without a web page everything is read, as before.
+        assert_eq!(
+            read_tree(with(group(vec![text()]))),
+            "before\nin page\nafter"
+        );
     }
 
     #[test]

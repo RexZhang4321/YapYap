@@ -10,6 +10,9 @@
 //!   ancestors, and children) so a suspended app cannot stall YapYap.
 //! - Fail-closed on security: failed or timed-out `AXRole`/`AXSubrole` queries
 //!   count as secure and skip the element; `AXSecureTextField` is never read.
+//! - In a web page, every element with a size cuts down what can be seen inside
+//!   it, slivers give no text, and text outside the page is dropped. A scrolling
+//!   box that the tree has no element for (a bare `div` in Safari) can't be told.
 //! - Skips the Dock and Finder's desktop, requires `AXRole == "AXWindow"` for
 //!   window walks, starts from the focused element's `AXWebArea`, `AXScrollArea`,
 //!   or `AXTextArea` when available, and prunes toolbars, tab groups, menus,
@@ -20,10 +23,10 @@
 //! - Reuses `insertion_macos` Chromium detection and wake-at-most-once logic,
 //!   bounded to its own share of the read budget.
 use super::{
-    claim_process_wake, content_above, cut_to, label_fits, main_window_will_do, may_ask_windows,
-    out_of_view, role_and_subrole, same_window, visible_length, visible_or_short, FocusedRead,
-    Level, NodeInfo, NodeKind, ProcessKey, ReadMethod, ReadOptions, Rect, ScreenTextSource,
-    Visible, AX_NO_VALUE, AX_UNSUPPORTED, MAX_WHOLE_TEXT_FALLBACK_CHARS,
+    claim_process_wake, content_above, cut_to, label_fits, label_text, main_window_will_do,
+    may_ask_windows, out_of_view, role_and_subrole, same_window, visible_length, visible_or_short,
+    FocusedRead, Level, NodeInfo, NodeKind, PagePart, ProcessKey, ReadMethod, ReadOptions, Rect,
+    ScreenTextSource, Visible, AX_NO_VALUE, AX_UNSUPPORTED, MAX_WHOLE_TEXT_FALLBACK_CHARS,
 };
 use crate::platform::{app_control_macos as app_control, insertion_macos};
 use core_foundation::{
@@ -649,6 +652,8 @@ pub(crate) struct NativeSource {
     window_frame: Option<Rect>,
     window_title: Option<String>,
     title_element: Option<AxElement>,
+    /// Of the node last inspected.
+    page_part: PagePart,
 }
 
 impl NativeSource {
@@ -691,6 +696,7 @@ impl NativeSource {
             window_frame: None,
             window_title: None,
             title_element: None,
+            page_part: PagePart::default(),
         };
         if let Some(win) = source.verified_window() {
             source.window_frame = element_frame(&win);
@@ -921,6 +927,7 @@ impl ScreenTextSource for NativeSource {
         remaining_chars: usize,
         _deadline: Instant,
     ) -> NodeInfo {
+        self.page_part = PagePart::default();
         if let Some(title_el) = self.title_element.as_ref() {
             if unsafe { CFEqual(node.raw(), title_el.raw()) != 0 } {
                 return NodeInfo::skip(NodeKind::Chrome);
@@ -945,6 +952,10 @@ impl ScreenTextSource for NativeSource {
         if !is_root && out_of_view(clip, attrs.frame) {
             return NodeInfo::skip(NodeKind::Offscreen);
         }
+        self.page_part = PagePart {
+            web_area: attrs.role == "AXWebArea",
+            frame: attrs.frame,
+        };
 
         match attrs.role.as_str() {
             "AXWebArea" | "AXScrollArea" => NodeInfo {
@@ -956,12 +967,10 @@ impl ScreenTextSource for NativeSource {
                 None => NodeInfo::skip(NodeKind::TextArea),
             },
             "AXStaticText" => {
-                if number_attribute(node, "AXNumberOfCharacters")
-                    .is_some_and(|len| !label_fits(len))
-                {
-                    return NodeInfo::skip(NodeKind::TextLeaf);
-                }
-                let text = short_text(node, "AXValue").or_else(|| short_text(node, "AXTitle"));
+                let declared = number_attribute(node, "AXNumberOfCharacters");
+                let text = label_text(declared, || {
+                    short_text(node, "AXValue").or_else(|| short_text(node, "AXTitle"))
+                });
                 match text {
                     Some(t) => NodeInfo::leaf(NodeKind::TextLeaf, t, false),
                     None => NodeInfo::skip(NodeKind::TextLeaf),
@@ -969,6 +978,10 @@ impl ScreenTextSource for NativeSource {
             }
             _ => NodeInfo::container(NodeKind::Container),
         }
+    }
+
+    fn page_part(&mut self, _node: &AxElement) -> PagePart {
+        self.page_part
     }
 
     fn children(
@@ -1108,8 +1121,10 @@ mod measure_tests {
             }
             for (index, pid) in pids.into_iter().enumerate() {
                 let allowed = app_control::allowed_in(pid);
-                let has_window = NativeSource::for_pid(pid, None, 0, false, &options)
-                    .is_some_and(|source| source.verified_window().is_some());
+                // Without the app's name no window is asked for.
+                let id = Some(bundle.to_lowercase());
+                let has_window = NativeSource::for_pid(pid, id, 0, false, &options)
+                    .is_some_and(|source| source.initial_window.is_some());
                 for run in 1..=5 {
                     if let Some(result) = measure_pid_once(pid, bundle, &options) {
                         println!(

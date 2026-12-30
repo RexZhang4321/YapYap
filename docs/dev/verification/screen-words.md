@@ -26,7 +26,7 @@ Sections 1–5 measure on-device reading (`platform/screen_text*.rs`) and word p
   - Custom `Debug` impl on `ScreenText` prints only `text_chars` so screen text never appears in logs or panic messages.
 - **Windows (`screen_text_windows.rs`):** UI Automation (`CUIAutomation8` / `IUIAutomation2`) with `SetConnectionTimeout` and `SetTransactionTimeout` clamped to `100..=350 ms`. Skips `Progman`, `WorkerW`, `Shell_TrayWnd`, `Shell_SecondaryTrayWnd`, and Explorer shell frames. For awake Chromium/Electron windows, starts directly at the `Document` (`RootWebArea`) element; when asleep with `wake: false`, returns nothing without touching waking properties.
 - **macOS (`screen_text_macos.rs`):** Accessibility API in the style of `insertion_macos.rs`, checking `app_control_macos::allowed_somewhere()` / `allowed_in(pid)` without prompting. Every obtained `AXUIElement` is wrapped in `AxElement` which always sets `AXUIElementSetMessagingTimeout` (`<= 0.3 s`). Requires `AXRole == "AXWindow"` for window walks, skips the Dock, reads Finder only when it has a focused window (a main window alone means the desktop has focus), caps child copying before retaining and falls back to `AXChildren` when `AXVisibleChildren` is empty, checks `AXNumberOfCharacters` before `AXValue` so huge scrollback is never copied, and reuses `insertion_macos::{is_chromium_pid, chromium_app_awake_or_wake}` so waking applies only to Chromium/Electron apps and wakes at most once. YapYap and private apps are rejected before any question about their windows; the window, cut by every enclosing scroll area and web area, decides what is on screen; a role or subrole the batched call fails on is asked for singly; and the focused element is read only if its window is the checked one.
-- **macOS measurement status:** `screen_text_macos.rs` has been type-checked on `aarch64-apple-darwin` (`--lib` and `--lib --tests`, zero errors and zero new warnings), and compiled on a Mac at `0c685fb`, **and no real window content had been measured** because the screen was locked. A later Mac run found that the window title was read (AppKit exposes it as an `AXStaticText` child of `AXWindow`). The reader now skips `AXTitleUIElement`, the window's direct static-text children and any text equal to `AXTitle`; this is tested on the shared fake tree only. The later changes for visible ranges, scrolled-out text, missing attributes, private apps and the focused element's window have been type-checked and their shared rules tested on Windows, but not run on a Mac.
+- **macOS in web pages:** every element with a size cuts down what can be seen inside it; an element 1 px high or wide gives no text, since that is how Chromium reports lines scrolled out of a box; and once a window walk meets a web area only web-area text is kept. A label that reports a length of 0, as Electron's labels do, is read and judged by its real length. Measured in [Mac, real windows](#mac-real-windows-2026-12-30).
 
 ---
 
@@ -110,7 +110,27 @@ Secrets/PII excluded in all runs: `sk-disposable-*`, emails (`soren@example.com`
 
 Current limits: 20,000 characters; a 400 ms walk budget and about 600 ms of waiting by the caller; 40 words; 64 held dictations.
 
-Not yet measured: a real Mac window, and real Windows editors and terminals (none was open in §2).
+Not yet measured: real Windows editors and terminals (none was open in §2).
+
+## Mac, real windows (2026-12-30)
+
+macOS 27.3.1, Mac idle and unlocked. Apps the test opened held made-up text only; for the owner's T3 Code window only counts were printed. Times are the reader's own; a first read includes start-up cost. No text or picked words were logged.
+
+| App and window | Read | Characters | Words | Time | What was checked |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| T3 Code, as open | 5 reads | 1,950 | 14 | 32 ms, then 18–19 ms | Counts only |
+| TextEdit, own file | 5 reads | 149 | 1 | 27 ms, then 1 ms | Document read; file name in the title not read; key and password lines read on the device, none of them picked |
+| Terminal, own script | 5 reads | 76 | 3 | 26 ms, then 1 ms | Printed file read; script name not read |
+| Safari, own page, first read after launch | 1 read | 124 | 0 | 42 ms | None of the page: only Safari's own text |
+| Safari, own page, later | 5 reads | 719 | 4 | 11–50 ms | Visible words yes; far below, title and password no; hidden line of a `role="region"` scrolling box no; **hidden line of a bare `div` scrolling box yes** |
+| Chrome, own instance, first read, waking | 1 read | 211 | 3 | 305 ms | Visible words yes; far below, title, password and both scrolling boxes' hidden lines no |
+| Chrome, 2 s later | 3 reads | 211 | 3 | 38 ms, then 10–12 ms | As above |
+| Chrome, focused password field | 1 read | 0 | 0 | 23 ms | `skipped_password` |
+
+- The first dictation after an app such as Safari starts may get no words: it builds its accessibility tree only when first asked.
+- Safari's tree has no element for a bare `div` that scrolls, so the lines hidden in it can't be told from visible ones.
+- In the T3 Code window, 29 static texts (1,477 characters) were 1 px slivers on the edge of an enclosing element; with the sliver rule off, a read of it gave 2,932 characters instead of 1,950.
+- A paused app (TextEdit, at `8f3c1b9`) gave nothing after 606 ms and was read again once resumed.
 
 ## Real API check (2026-12-30)
 
