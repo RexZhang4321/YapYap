@@ -121,10 +121,6 @@ impl Store {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        allow(dead_code) // Retained for unit tests; dictations use `stream_context_for_profile_with_screen`.
-    )]
     pub(crate) fn stream_context_for_profile(&self, profile: &str) -> StreamContext {
         self.stream_context_for_profile_with_screen(profile, &[])
     }
@@ -416,23 +412,18 @@ fn known_profile(profile: &str) -> Option<&'static str> {
     }
 }
 
-/// Records the profile of the app that will receive this dictation and starts
-/// a non-blocking background screen-word read when enabled. Returns only the
-/// profile name to the UI ("off" when app context is disabled).
+/// Records the profile of the app that will receive this dictation. Returns
+/// only the profile name to the UI. "off" when app context is disabled.
 #[tauri::command]
-pub fn capture_dictation_context(session_id: Option<String>) -> String {
+pub fn capture_dictation_context() -> String {
     // A new dictation ends the previous paste's correction watch.
     crate::correction_watch::cancel();
-    let profile = match STORE.lock() {
-        Ok(mut store) => store
-            .refresh_profile(crate::platform::app_identity::frontmost_app_id)
-            .to_owned(),
-        Err(_) => "general".into(),
+    let Ok(mut store) = STORE.lock() else {
+        return "general".into();
     };
-    if let Some(id) = session_id {
-        crate::screen_words::capture_for_session(id);
-    }
-    profile
+    store
+        .refresh_profile(crate::platform::app_identity::frontmost_app_id)
+        .into()
 }
 
 pub fn screen_words_enabled() -> bool {
@@ -549,11 +540,19 @@ pub fn hints_for_dictation(profile: &str, session_id: Option<&str>) -> Hints {
         .unwrap_or_default()
 }
 
-/// Context for pre-warmed connections. Never includes per-dictation screen words.
+/// Context for pre-warmed connections and initial stream setup. Never
+/// includes per-dictation screen words.
 pub fn stream_context() -> StreamContext {
     STORE
         .lock()
         .map(|store| store.stream_context())
+        .unwrap_or_default()
+}
+
+pub fn stream_context_for_profile(profile: &str) -> StreamContext {
+    STORE
+        .lock()
+        .map(|store| store.stream_context_for_profile(profile))
         .unwrap_or_default()
 }
 
@@ -998,18 +997,27 @@ pub fn get_personalization() -> Result<Personalization, String> {
         .clone())
 }
 
+fn apply_personalization_save(
+    store: &mut Store,
+    data: Personalization,
+    on_disable_screen_words: impl FnOnce(),
+) -> Result<Personalization, String> {
+    let sanitized = sanitize(data);
+    let turning_off = !sanitized.screen_words;
+    store.data = sanitized;
+    // Clear and revoke screen words BEFORE persisting to disk so a failed file
+    // write can never leave previously collected words behind.
+    if turning_off {
+        on_disable_screen_words();
+    }
+    persist(store)?;
+    Ok(store.data.clone())
+}
+
 #[tauri::command]
 pub fn save_personalization(data: Personalization) -> Result<Personalization, String> {
-    let (saved, screen_words_off) = {
-        let mut store = STORE.lock().map_err(|_| "personalization_unavailable")?;
-        store.data = sanitize(data);
-        persist(&store)?;
-        (store.data.clone(), !store.data.screen_words)
-    };
-    if screen_words_off {
-        crate::screen_words::disable_and_clear();
-    }
-    Ok(saved)
+    let mut store = STORE.lock().map_err(|_| "personalization_unavailable")?;
+    apply_personalization_save(&mut store, data, crate::screen_words::disable_and_clear)
 }
 
 #[cfg(test)]
@@ -1491,5 +1499,35 @@ mod tests {
         assert_eq!(capped_total.keywords[84], "UserSym84");
         assert_eq!(capped_total.keywords[85], "ScreenSym0");
         assert_eq!(capped_total.keywords[99], "ScreenSym14");
+    }
+
+    #[test]
+    fn disabling_screen_words_revokes_even_if_disk_persist_fails() {
+        // Point `path` at a non-existent/invalid path where renaming fails so
+        // `persist` returns Err, and verify `on_disable_screen_words` STILL ran first.
+        let tmp_dir =
+            std::env::temp_dir().join(format!("yapyap-persist-fail-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        // A directory at `path` makes `fs::rename(tmp, path)` fail on Windows & Unix.
+        let blocking_dir = tmp_dir.join("personalization.json");
+        let _ = std::fs::create_dir_all(&blocking_dir);
+        let mut store = Store {
+            path: Some(blocking_dir.clone()),
+            data: Personalization::default(),
+            profile: None,
+        };
+        let mut disabled_called = false;
+        let mut off = Personalization::default();
+        off.screen_words = false;
+        let result = apply_personalization_save(&mut store, off, || {
+            disabled_called = true;
+        });
+        assert!(result.is_err(), "persist should fail against a directory");
+        assert!(
+            disabled_called,
+            "screen words must be cleared and revoked before persist"
+        );
+        assert!(!store.data.screen_words);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

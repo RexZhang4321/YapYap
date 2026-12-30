@@ -3,10 +3,15 @@
 //! device. Strips secrets and personal data conservatively: when in doubt, a
 //! token is left out. Keeps picked words per dictation in native memory only.
 use crate::personalization::{is_common, valid_term, COMMON};
-use crate::platform::screen_text::{ReadMethod, ReadOptions, ScreenText};
+#[cfg(any(feature = "dev-build", test))]
+use crate::platform::screen_text::ReadMethod;
+use crate::platform::screen_text::{ReadOptions, ScreenText};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex,
+};
 use tokio::sync::watch;
 
 /// Maximum words picked from the screen for a single dictation.
@@ -14,7 +19,20 @@ pub const MAX_SCREEN_WORDS: usize = 40;
 /// Maximum Unicode scalar values allowed in a single picked screen word.
 pub const MAX_SCREEN_WORD_CHARS: usize = 40;
 /// Fixed upper bound on how many dictation sessions keep screen words in memory.
-const MAX_HELD_SESSIONS: usize = 8;
+const MAX_HELD_SESSIONS: usize = 64;
+
+/// Single revocation generation raised whenever "Use words on my screen" is
+/// turned off. Checked before queued reads start, before waking an app, when a
+/// read completes, and right before sending a streaming update.
+static GENERATION: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn current_generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
+}
+
+pub(crate) fn generation_is_current(generation: u64) -> bool {
+    current_generation() == generation
+}
 
 /// Maximum unique candidate keys tracked during a single scan, keeping sorting
 /// bounded even on adversarial 200,000-character inputs.
@@ -67,7 +85,7 @@ fn valid_session_id(id: &str) -> bool {
 }
 
 /// Diagnostics for the last dictation's on-device screen read (Dev build only,
-/// kept strictly in native memory).
+/// kept strictly in native memory; never allocated or populated in release builds).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScreenWordsReport {
@@ -77,6 +95,7 @@ pub struct ScreenWordsReport {
     pub reason: Option<String>,
 }
 
+#[cfg(any(feature = "dev-build", test))]
 pub(crate) fn reason_for_read(result: &ScreenText, picked_count: usize) -> Option<String> {
     match result.how {
         ReadMethod::SkippedPrivateApp => {
@@ -102,114 +121,159 @@ pub(crate) fn reason_for_read(result: &ScreenText, picked_count: usize) -> Optio
     }
 }
 
+pub(crate) type ScreenWordsPayload = Option<(u64, Vec<String>)>;
+
 struct SessionEntry {
     id: String,
+    seq: u64,
     generation: u64,
-    /// `None` while the background read is running; `Some(words)` once ready.
+    /// `None` while the background read is running (or hasn't begun yet); `Some(words)` once ready.
     words: Option<Vec<String>>,
-    tx: watch::Sender<Option<Vec<String>>>,
+    tx: watch::Sender<ScreenWordsPayload>,
 }
 
 pub(crate) struct ScreenWordStore {
-    generation: u64,
+    next_seq: u64,
     sessions: Vec<SessionEntry>,
+    #[cfg(any(feature = "dev-build", test))]
     last_report: Option<ScreenWordsReport>,
+    #[cfg(any(feature = "dev-build", test))]
+    last_report_seq: u64,
 }
 
 impl ScreenWordStore {
     pub(crate) const fn new() -> Self {
         Self {
-            generation: 0,
+            next_seq: 0,
             sessions: Vec::new(),
+            #[cfg(any(feature = "dev-build", test))]
             last_report: None,
+            #[cfg(any(feature = "dev-build", test))]
+            last_report_seq: 0,
         }
     }
 
-    pub(crate) fn begin_session(&mut self, session_id: &str) -> Option<u64> {
-        if !valid_session_id(session_id) {
-            return None;
-        }
-        self.sessions.retain(|entry| entry.id != session_id);
+    fn alloc_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.next_seq
+    }
+
+    fn evict_if_full(&mut self) {
         while self.sessions.len() >= MAX_HELD_SESSIONS {
             self.sessions.remove(0);
         }
-        let (tx, _rx) = watch::channel(None);
-        let generation = self.generation;
+    }
+
+    /// Subscribes to screen words for `session_id`, creating a placeholder
+    /// entry if `read_screen_words` has not started yet so streams starting
+    /// before the microphone opens still receive words once ready.
+    pub(crate) fn subscribe(
+        &mut self,
+        session_id: &str,
+        current_gen: u64,
+    ) -> Option<watch::Receiver<ScreenWordsPayload>> {
+        if !valid_session_id(session_id) {
+            return None;
+        }
+        if let Some(entry) = self
+            .sessions
+            .iter()
+            .find(|e| e.id == session_id && e.generation == current_gen)
+        {
+            return Some(entry.tx.subscribe());
+        }
+        self.sessions.retain(|e| e.id != session_id);
+        self.evict_if_full();
+        let (tx, rx) = watch::channel(None);
         self.sessions.push(SessionEntry {
             id: session_id.to_owned(),
-            generation,
+            seq: 0,
+            generation: current_gen,
             words: None,
             tx,
         });
-        Some(generation)
+        Some(rx)
     }
 
-    pub(crate) fn complete_session(
+    /// Starts (or attaches to an existing placeholder for) a screen read for
+    /// `session_id`, returning its monotonic sequence number.
+    pub(crate) fn begin_session(&mut self, session_id: &str, current_gen: u64) -> Option<u64> {
+        if !valid_session_id(session_id) {
+            return None;
+        }
+        let seq = self.alloc_seq();
+        if let Some(entry) = self
+            .sessions
+            .iter_mut()
+            .find(|e| e.id == session_id && e.generation == current_gen)
+        {
+            entry.seq = seq;
+            entry.words = None;
+            return Some(seq);
+        }
+        self.sessions.retain(|e| e.id != session_id);
+        self.evict_if_full();
+        let (tx, _rx) = watch::channel(None);
+        self.sessions.push(SessionEntry {
+            id: session_id.to_owned(),
+            seq,
+            generation: current_gen,
+            words: None,
+            tx,
+        });
+        Some(seq)
+    }
+
+    /// Stores words picked outside the lock, verifying generation and session
+    /// ownership again under the lock. An older read finishing late never
+    /// overwrites a newer dictation's dev report.
+    pub(crate) fn store_picked_words(
         &mut self,
         session_id: &str,
         generation: u64,
-        result: &ScreenText,
-        known: &[String],
+        seq: u64,
+        current_gen: u64,
+        words: Vec<String>,
+        #[cfg(any(feature = "dev-build", test))] report: ScreenWordsReport,
     ) {
-        if generation != self.generation {
+        if generation != current_gen {
             return;
         }
         let Some(entry) = self
             .sessions
             .iter_mut()
-            .find(|e| e.id == session_id && e.generation == generation)
+            .find(|e| e.id == session_id && e.generation == generation && e.seq == seq)
         else {
             return;
         };
-        let words: Vec<String> = if result.text.is_empty() {
-            Vec::new()
-        } else {
-            pick_words(&result.text, known, MAX_SCREEN_WORDS)
-                .into_iter()
-                .filter(|w| valid_screen_word(w))
-                .collect()
-        };
-        let report = ScreenWordsReport {
-            words: words.clone(),
-            chars_read: result.text.chars().count(),
-            took_ms: result.took.as_millis() as u64,
-            reason: reason_for_read(result, words.len()),
-        };
         entry.words = Some(words.clone());
-        let _ = entry.tx.send(Some(words));
-        self.last_report = Some(report);
-    }
-
-    pub(crate) fn record_disabled(&mut self) {
-        self.last_report = Some(ScreenWordsReport {
-            words: Vec::new(),
-            chars_read: 0,
-            took_ms: 0,
-            reason: Some("Turned off in Settings.".into()),
-        });
-    }
-
-    pub(crate) fn subscribe(
-        &self,
-        session_id: &str,
-    ) -> (Vec<String>, Option<watch::Receiver<Option<Vec<String>>>>) {
-        let Some(entry) = self
-            .sessions
-            .iter()
-            .find(|e| e.id == session_id && e.generation == self.generation)
-        else {
-            return (Vec::new(), None);
-        };
-        match &entry.words {
-            Some(words) => (words.clone(), None),
-            None => (Vec::new(), Some(entry.tx.subscribe())),
+        // `send` would drop the value while no stream has subscribed yet.
+        entry.tx.send_replace(Some((generation, words)));
+        #[cfg(any(feature = "dev-build", test))]
+        if seq >= self.last_report_seq {
+            self.last_report_seq = seq;
+            self.last_report = Some(report);
         }
     }
 
-    pub(crate) fn words_for_session(&self, session_id: &str) -> Vec<String> {
+    #[cfg(any(feature = "dev-build", test))]
+    pub(crate) fn record_disabled(&mut self) {
+        let seq = self.alloc_seq();
+        if seq >= self.last_report_seq {
+            self.last_report_seq = seq;
+            self.last_report = Some(ScreenWordsReport {
+                words: Vec::new(),
+                chars_read: 0,
+                took_ms: 0,
+                reason: Some("Turned off in Settings.".into()),
+            });
+        }
+    }
+
+    pub(crate) fn words_for_session(&self, session_id: &str, current_gen: u64) -> Vec<String> {
         self.sessions
             .iter()
-            .find(|e| e.id == session_id && e.generation == self.generation)
+            .find(|e| e.id == session_id && e.generation == current_gen)
             .and_then(|e| e.words.clone())
             .unwrap_or_default()
     }
@@ -219,15 +283,14 @@ impl ScreenWordStore {
     }
 
     pub(crate) fn disable_and_clear(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
         self.sessions.clear();
-        self.last_report = None;
+        #[cfg(any(feature = "dev-build", test))]
+        {
+            self.last_report = None;
+        }
     }
 
-    #[cfg_attr(
-        not(any(feature = "dev-build", test)),
-        allow(dead_code) // Exposed only in `dev-build` via `last_screen_words` and tested in unit tests.
-    )]
+    #[cfg(any(feature = "dev-build", test))]
     pub(crate) fn last_report(&self) -> Option<ScreenWordsReport> {
         self.last_report.clone()
     }
@@ -235,64 +298,121 @@ impl ScreenWordStore {
 
 static STORE: Mutex<ScreenWordStore> = Mutex::new(ScreenWordStore::new());
 
+/// Picks valid single-word screen hints from `result` outside any store lock.
+pub(crate) fn pick_valid_words(result: &ScreenText, known: &[String]) -> Vec<String> {
+    if result.text.is_empty() {
+        return Vec::new();
+    }
+    pick_words(&result.text, known, MAX_SCREEN_WORDS)
+        .into_iter()
+        .filter(|w| valid_screen_word(w))
+        .collect()
+}
+
 /// Starts a non-blocking background read of the frontmost window for
-/// `session_id`. Never delays the caller, and never reads or wakes anything
-/// when `screenWords` is turned off.
-pub(crate) fn capture_for_session(session_id: String) {
+/// `session_id`, invoked once the microphone has actually started. Never delays
+/// the caller, and never reads or wakes anything when `screenWords` is off.
+#[tauri::command]
+pub fn read_screen_words(session_id: String) {
     if !crate::personalization::screen_words_enabled() {
+        #[cfg(any(feature = "dev-build", test))]
         if let Ok(mut store) = STORE.lock() {
             store.record_disabled();
         }
         return;
     }
-    let generation = {
+    let generation = current_generation();
+    let seq = {
         let Ok(mut store) = STORE.lock() else {
             return;
         };
-        let Some(gen_id) = store.begin_session(&session_id) else {
+        let Some(seq) = store.begin_session(&session_id, generation) else {
             return;
         };
-        gen_id
+        seq
     };
     let known = crate::personalization::known_term_texts();
     tauri::async_runtime::spawn(async move {
-        let result = crate::platform::screen_text::read_visible_text(ReadOptions {
+        // Checkpoint 1: before queued read starts.
+        if !crate::personalization::screen_words_enabled() || !generation_is_current(generation) {
+            return;
+        }
+        // Checkpoint 2: checked before waking an app and during walking.
+        let options = ReadOptions {
             wake: true,
+            is_cancelled: Some(Arc::new(move || {
+                !crate::personalization::screen_words_enabled()
+                    || !generation_is_current(generation)
+            })),
             ..Default::default()
-        })
-        .await;
-        if !crate::personalization::screen_words_enabled() {
+        };
+        let result = crate::platform::screen_text::read_visible_text(options).await;
+        // Checkpoint 3: when the read completes, before picking words.
+        if !crate::personalization::screen_words_enabled() || !generation_is_current(generation) {
+            return;
+        }
+        // Run `pick_words` outside the store lock.
+        let words = pick_valid_words(&result, &known);
+        #[cfg(any(feature = "dev-build", test))]
+        let report = ScreenWordsReport {
+            words: words.clone(),
+            chars_read: result.text.chars().count(),
+            took_ms: result.took.as_millis() as u64,
+            reason: reason_for_read(&result, words.len()),
+        };
+        // Re-check generation and switch before storing.
+        if !crate::personalization::screen_words_enabled() || !generation_is_current(generation) {
             return;
         }
         if let Ok(mut store) = STORE.lock() {
-            store.complete_session(&session_id, generation, &result, &known);
+            store.store_picked_words(
+                &session_id,
+                generation,
+                seq,
+                current_generation(),
+                words,
+                #[cfg(any(feature = "dev-build", test))]
+                report,
+            );
         }
     });
 }
 
-pub(crate) fn subscribe(
-    session_id: &str,
-) -> (Vec<String>, Option<watch::Receiver<Option<Vec<String>>>>) {
+pub(crate) fn subscribe(session_id: &str) -> Option<watch::Receiver<ScreenWordsPayload>> {
     if !crate::personalization::screen_words_enabled() {
-        return (Vec::new(), None);
+        return None;
     }
+    let generation = current_generation();
     STORE
         .lock()
-        .map(|store| store.subscribe(session_id))
-        .unwrap_or_default()
+        .ok()
+        .and_then(|mut store| store.subscribe(session_id, generation))
+}
+
+/// Tests that touch the shared store or its generation hold this.
+#[cfg(test)]
+pub(crate) fn test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static SHARED: Mutex<()> = Mutex::new(());
+    SHARED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 pub(crate) fn words_for_session(session_id: &str) -> Vec<String> {
     if !crate::personalization::screen_words_enabled() {
         return Vec::new();
     }
+    let generation = current_generation();
     STORE
         .lock()
-        .map(|store| store.words_for_session(session_id))
+        .map(|store| store.words_for_session(session_id, generation))
         .unwrap_or_default()
 }
 
 pub(crate) fn disable_and_clear() {
+    // Raise generation atomically first so in-flight reads, wakes, and streams
+    // observe revocation immediately even before acquiring the store lock.
+    GENERATION.fetch_add(1, Ordering::AcqRel);
     if let Ok(mut store) = STORE.lock() {
         store.disable_and_clear();
     }
@@ -318,6 +438,20 @@ pub fn last_screen_words() -> Option<ScreenWordsReport> {
     {
         None
     }
+}
+
+#[cfg(test)]
+pub(crate) fn seed_session_for_test(session_id: &str, words: Vec<String>) {
+    let generation = current_generation();
+    let mut store = STORE.lock().unwrap();
+    let seq = store.begin_session(session_id, generation).unwrap();
+    let report = ScreenWordsReport {
+        words: words.clone(),
+        chars_read: 100,
+        took_ms: 1,
+        reason: None,
+    };
+    store.store_picked_words(session_id, generation, seq, generation, words, report);
 }
 
 /// File extensions accepted when keeping a dotted file name intact.
@@ -748,7 +882,11 @@ pub fn pick_words_near(
     if limit == 0 || text.is_empty() {
         return Vec::new();
     }
-    let anchor = caret_byte.unwrap_or(text.len()).min(text.len());
+    // Scrub whole multi-token sensitive spans (recovery phrases, home paths
+    // with spaces, JSON/object secrets, standalone query strings, joined emails,
+    // Base32/license keys, IBANs) before any punctuation trimming or splitting.
+    let scrubbed = scrub_sensitive_text(text);
+    let anchor = caret_byte.unwrap_or(scrubbed.len()).min(scrubbed.len());
     let known_set: HashSet<String> = known
         .iter()
         .map(|w| w.trim().to_lowercase())
@@ -757,9 +895,10 @@ pub fn pick_words_near(
 
     let mut candidates: HashMap<String, Candidate> = HashMap::new();
     let mut in_pem_block = false;
+    let mut pending_secret_label = false;
     let mut offset = 0usize;
 
-    for raw_line in text.split('\n') {
+    for raw_line in scrubbed.split('\n') {
         let line_offset = offset;
         offset = offset.saturating_add(raw_line.len()).saturating_add(1);
         let line = raw_line.trim_end_matches('\r');
@@ -767,6 +906,7 @@ pub fn pick_words_near(
 
         if trimmed.contains("-----BEGIN ") {
             in_pem_block = true;
+            pending_secret_label = false;
             continue;
         }
         if in_pem_block {
@@ -776,6 +916,8 @@ pub fn pick_words_near(
             continue;
         }
         if trimmed.is_empty() {
+            // Preserve `pending_secret_label` across blank lines so a label on
+            // one line (or accessibility chunk) still redacts its value below.
             continue;
         }
 
@@ -792,6 +934,7 @@ pub fn pick_words_near(
             running_text,
             &known_set,
             &mut at_sentence_start,
+            &mut pending_secret_label,
             &mut candidates,
         );
     }
@@ -901,6 +1044,561 @@ fn is_running_text_line(line: &str) -> bool {
     lower_words >= 3 || (lower_words >= 2 && non_glue_lower >= 1)
 }
 
+/// Small English connecting words whose presence breaks a BIP-39 / recovery
+/// phrase run (chosen so none overlap with standard seed words).
+const RECOVERY_CONNECTORS: &[&str] = &[
+    "the", "and", "for", "are", "but", "not", "you", "with", "that", "this", "from", "have",
+    "they", "will", "what", "when", "your", "been", "into", "than", "them", "then", "were", "said",
+    "each", "which", "their", "there", "these", "those", "would", "could", "should", "does", "did",
+    "was", "has", "had", "his", "her", "its", "our", "she", "who", "how", "why",
+];
+
+fn blank_range(bytes: &mut [u8], start: usize, end: usize) {
+    for b in &mut bytes[start..end] {
+        if *b != b'\n' && *b != b'\r' {
+            *b = b' ';
+        }
+    }
+}
+
+/// Whole-text pre-pass that redacts multi-token and punctuation-sensitive
+/// secrets before any trimming or splitting occurs, preserving line breaks.
+fn scrub_sensitive_text(text: &str) -> String {
+    let mut bytes = text.as_bytes().to_vec();
+    scrub_recovery_phrases(text, &mut bytes);
+    let after_recovery = String::from_utf8(bytes).unwrap_or_else(|_| text.to_owned());
+    let mut out = String::with_capacity(after_recovery.len());
+    for (idx, raw_line) in after_recovery.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let has_cr = raw_line.ends_with('\r');
+        let line = raw_line.trim_end_matches('\r');
+        scrub_line_spans(line, &mut out);
+        if has_cr {
+            out.push('\r');
+        }
+    }
+    out
+}
+
+/// Blanks out runs of 12 or more plain lowercase 3..=8-letter words with no
+/// small connecting words (e.g. BIP-39 wallet recovery phrases, plain or numbered).
+fn scrub_recovery_phrases(text: &str, bytes: &mut [u8]) {
+    let mut run: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    let raw = text.as_bytes();
+    while i < raw.len() {
+        // Skip whitespace and commas between recovery words.
+        while i < raw.len() && matches!(raw[i], b' ' | b'\t' | b'\n' | b'\r' | b',') {
+            i += 1;
+        }
+        if i >= raw.len() {
+            break;
+        }
+        let start = i;
+        while i < raw.len() && !matches!(raw[i], b' ' | b'\t' | b'\n' | b'\r' | b',') {
+            i += 1;
+        }
+        let tok = &text[start..i];
+        // Allow optional list numbers (`1.`, `12)`, `03:`) inside a recovery list.
+        let num_trimmed = tok.trim_end_matches(['.', ')', ':']);
+        if !num_trimmed.is_empty()
+            && num_trimmed.len() <= 2
+            && num_trimmed.bytes().all(|b| b.is_ascii_digit())
+            && !run.is_empty()
+        {
+            continue;
+        }
+        let is_seed_word = (3..=8).contains(&tok.len())
+            && tok.bytes().all(|b| b.is_ascii_lowercase())
+            && !RECOVERY_CONNECTORS.contains(&tok);
+        if is_seed_word {
+            run.push((start, i));
+        } else {
+            if run.len() >= 12 {
+                for &(s, e) in &run {
+                    blank_range(bytes, s, e);
+                }
+            }
+            run.clear();
+        }
+    }
+    if run.len() >= 12 {
+        for &(s, e) in &run {
+            blank_range(bytes, s, e);
+        }
+    }
+}
+
+/// Applies whole-line span redactions (JSON/object secret values, home paths
+/// with spaces, query strings, joined `@` email chunks, Base32 groups, license
+/// keys, IBANs, and JWT chunks) BEFORE any punctuation trimming or splitting.
+fn scrub_line_spans(line: &str, out: &mut String) {
+    let mut bytes = line.as_bytes().to_vec();
+    scrub_home_paths(line, &mut bytes);
+    let stage1 = String::from_utf8(bytes).unwrap_or_else(|_| line.to_owned());
+    let mut bytes = stage1.as_bytes().to_vec();
+    scrub_structured_secret_values(&stage1, &mut bytes);
+    scrub_query_spans(&stage1, &mut bytes);
+    scrub_grouped_secrets(&stage1, &mut bytes);
+    let stage2 = String::from_utf8(bytes).unwrap_or(stage1);
+    out.push_str(&stage2);
+}
+
+/// Blanks `/Users/<name>`, `C:\Users\<name>`, `/home/<name>` including user
+/// names containing spaces (`C:\Users\Alice McDonald`, `/Users/Alice McDonald/notes`),
+/// preserving only a trailing filename basename when present.
+fn scrub_home_paths(line: &str, bytes: &mut [u8]) {
+    let lower = line.to_ascii_lowercase();
+    let lb = lower.as_bytes();
+    let raw = line.as_bytes();
+    let mut i = 0usize;
+    while i < lb.len() {
+        let prefix_len = if lb[i..].starts_with(b"\\users\\") || lb[i..].starts_with(b"/users/") {
+            7
+        } else if lb[i..].starts_with(b"\\home\\") || lb[i..].starts_with(b"/home/") {
+            6
+        } else {
+            i += 1;
+            continue;
+        };
+        // Include preceding drive prefix like `C:` if present.
+        let path_start = if i >= 2 && raw[i - 1] == b':' && raw[i - 2].is_ascii_alphabetic() {
+            i - 2
+        } else {
+            i
+        };
+        let after_prefix = i + prefix_len;
+        if after_prefix >= raw.len() {
+            i += prefix_len;
+            continue;
+        }
+        // Scan forward to find the end of this path (allowing spaces inside a
+        // username like `Alice McDonald`, stopping at delimiters or end of line).
+        let mut end = after_prefix;
+        let mut sep_positions: Vec<usize> = Vec::new();
+        while end < raw.len() {
+            let b = raw[end];
+            if matches!(
+                b,
+                b'"' | b'\'' | b'`' | b'<' | b'>' | b'|' | b';' | b',' | b')' | b']' | b'}' | b'?'
+            ) {
+                break;
+            }
+            if b == b'/' || b == b'\\' {
+                sep_positions.push(end);
+                end += 1;
+                continue;
+            }
+            if b == b' ' {
+                // Only keep consuming past a space when either:
+                // (a) another separator appears shortly (e.g. `/Users/Alice McDonald/notes`), or
+                // (b) we are still inside the username segment (no separator after prefix yet)
+                //     and the next word looks like a continuation of a person's name.
+                let rest = &line[end + 1..];
+                let next_word = rest
+                    .split(|c: char| {
+                        c.is_whitespace()
+                            || matches!(
+                                c,
+                                '/' | '\\' | '"' | '\'' | ',' | ';' | '>' | ')' | ']' | '}' | '.'
+                            )
+                    })
+                    .next()
+                    .unwrap_or("");
+                let next_low = next_word.to_ascii_lowercase();
+                let next_is_path_part = !next_word.is_empty()
+                    && rest
+                        .as_bytes()
+                        .get(next_word.len())
+                        .is_some_and(|&c| c == b'/' || c == b'\\');
+                let next_is_name_word = sep_positions.is_empty()
+                    && !next_word.is_empty()
+                    && next_word.chars().next().is_some_and(char::is_uppercase)
+                    && !COMMON.contains(&next_low.as_str());
+                if next_is_path_part || next_is_name_word {
+                    end += 1;
+                    continue;
+                }
+                break;
+            }
+            end += 1;
+        }
+        // Preserve ONLY a valid trailing filename after the last separator.
+        let redact_end = if let Some(&last_sep) = sep_positions.last() {
+            let tail = trim_token_edges(&line[last_sep + 1..end]);
+            if is_file_name(tail) {
+                last_sep + 1
+            } else {
+                end
+            }
+        } else {
+            end
+        };
+        if redact_end > path_start {
+            blank_range(bytes, path_start, redact_end);
+        }
+        i = end.max(after_prefix);
+    }
+}
+
+/// Blanks values assigned to sensitive keys inside JSON/dict/object/query
+/// syntax, e.g. `{"id":1,"token":"DemoSunset42"}`, `{'token': 'DemoSunset42'}`,
+/// `{ token : "DemoSunset42" }`.
+fn scrub_structured_secret_values(line: &str, bytes: &mut [u8]) {
+    let raw = line.as_bytes();
+    let mut i = 0usize;
+    while i < raw.len() {
+        let b = raw[i];
+        if b != b':' && b != b'=' {
+            i += 1;
+            continue;
+        }
+        // Skip URL schemes `://` and Rust paths `::`.
+        if b == b':'
+            && ((i + 1 < raw.len() && raw[i + 1] == b':')
+                || (i > 0 && raw[i - 1] == b':')
+                || raw[i..].starts_with(b"://"))
+        {
+            i += 1;
+            continue;
+        }
+        // Walk backwards from `i` skipping spaces and optional closing quote to read the key.
+        let mut key_end = i;
+        while key_end > 0 && matches!(raw[key_end - 1], b' ' | b'\t') {
+            key_end -= 1;
+        }
+        let quoted_key = key_end > 0 && matches!(raw[key_end - 1], b'"' | b'\'' | b'`');
+        if quoted_key {
+            key_end -= 1;
+        }
+        let mut key_start = key_end;
+        while key_start > 0
+            && (raw[key_start - 1].is_ascii_alphanumeric()
+                || matches!(raw[key_start - 1], b'_' | b'-'))
+        {
+            key_start -= 1;
+        }
+        let key = &line[key_start..key_end];
+        let is_secret_key = is_strong_secret_label(key) || is_key_secret_label(key);
+        if !is_secret_key {
+            i += 1;
+            continue;
+        }
+        // Walk forward past `:`/`=` and whitespace to redact the value span.
+        let mut val_start = i + 1;
+        while val_start < raw.len() && matches!(raw[val_start], b' ' | b'\t') {
+            val_start += 1;
+        }
+        if val_start >= raw.len() {
+            i += 1;
+            continue;
+        }
+        let val_end = if matches!(raw[val_start], b'"' | b'\'' | b'`') {
+            let quote = raw[val_start];
+            let mut j = val_start + 1;
+            while j < raw.len() {
+                if raw[j] == b'\\' && j + 1 < raw.len() {
+                    j += 2;
+                    continue;
+                }
+                if raw[j] == quote {
+                    j += 1;
+                    break;
+                }
+                j += 1;
+            }
+            j
+        } else {
+            let mut j = val_start;
+            while j < raw.len()
+                && !matches!(
+                    raw[j],
+                    b' ' | b'\t' | b',' | b'}' | b']' | b')' | b';' | b'"' | b'\''
+                )
+            {
+                j += 1;
+            }
+            j
+        };
+        if val_end > val_start {
+            // In a shell's `NAME=value command`, the word after the value is a
+            // command. Blank the name too, or it would be taken for the value.
+            let shell_assignment = b == b'='
+                && !quoted_key
+                && key_end == i
+                && val_start == i + 1
+                && key.contains('_')
+                && !key.bytes().any(|c| c.is_ascii_lowercase());
+            let from = if shell_assignment {
+                key_start
+            } else {
+                val_start
+            };
+            blank_range(bytes, from, val_end);
+        }
+        i = val_end.max(i + 1);
+    }
+}
+
+/// Blanks standalone or trailing query strings (`?csrf=DemoSunset42`, `?a=b&c=d`)
+/// before any punctuation trimming removes the leading `?`.
+fn scrub_query_spans(line: &str, bytes: &mut [u8]) {
+    let raw = line.as_bytes();
+    let mut i = 0usize;
+    while i < raw.len() {
+        if raw[i] != b'?' {
+            i += 1;
+            continue;
+        }
+        let mut end = i + 1;
+        let mut saw_eq = false;
+        while end < raw.len()
+            && !matches!(
+                raw[end],
+                b' ' | b'\t' | b'"' | b'\'' | b'`' | b'<' | b'>' | b')' | b']' | b'}'
+            )
+        {
+            if raw[end] == b'=' {
+                saw_eq = true;
+            }
+            end += 1;
+        }
+        if saw_eq && end > i + 2 {
+            blank_range(bytes, i, end);
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn is_base32_upper_group(tok: &str) -> bool {
+    tok.len() == 4 && tok.bytes().all(|b| matches!(b, b'A'..=b'Z' | b'2'..=b'7'))
+}
+
+fn is_base32_lower_group(tok: &str) -> bool {
+    tok.len() == 4 && tok.bytes().all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7'))
+}
+
+fn is_license_group(tok: &str) -> bool {
+    (4..=6).contains(&tok.len())
+        && tok
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+fn is_iban_start(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    b.len() >= 4
+        && b[0].is_ascii_uppercase()
+        && b[1].is_ascii_uppercase()
+        && b[2].is_ascii_digit()
+        && b[3].is_ascii_digit()
+        && b[4..]
+            .iter()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+}
+
+fn is_iban_group(tok: &str) -> bool {
+    (2..=4).contains(&tok.len())
+        && tok
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+/// Blanks multi-token grouped secrets (IBANs with spaces, Base32 setup keys in
+/// 4-char groups, space-separated license keys, hyphen-separated license/Base32
+/// keys, joined `@` email chunks, and whole JWT chunks) on raw whitespace spans.
+fn scrub_grouped_secrets(line: &str, bytes: &mut [u8]) {
+    let chunks: Vec<(usize, usize, &str)> = split_whitespace_with_offsets(line)
+        .map(|(start, s)| (start, start + s.len(), s))
+        .collect();
+    if chunks.is_empty() {
+        return;
+    }
+
+    // 1. Per-chunk whole-span checks BEFORE any punctuation trimming/splitting.
+    for &(start, end, raw_tok) in &chunks {
+        let stripped = raw_tok.trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';'
+            )
+        });
+        // Anything joined to an `@` email address goes (`AliceSmith@example.org,BobJones@example.org`).
+        if contains_email_address(raw_tok) {
+            blank_range(bytes, start, end);
+            continue;
+        }
+        // Whole JWT chunk (even with a short mixed-case signature) goes before dot-splitting.
+        if looks_like_jwt_chunk(stripped) {
+            blank_range(bytes, start, end);
+            continue;
+        }
+        // Hyphen-separated license key or Base32 key (e.g. `ABCDE-12345-FGHIJ-67890-KLMNO`,
+        // `JBSW-Y3DP-EHPK-3PXP`).
+        let parts: Vec<&str> = stripped.split('-').collect();
+        if (parts.len() >= 3 && parts.iter().all(|p| is_license_group(p)))
+            || (parts.len() >= 4
+                && (parts.iter().all(|p| is_base32_upper_group(p))
+                    || (parts.iter().all(|p| is_base32_lower_group(p))
+                        && parts.iter().any(|p| p.bytes().any(|b| b.is_ascii_digit())))))
+        {
+            blank_range(bytes, start, end);
+            continue;
+        }
+        // Contiguous IBAN (`GB82WEST12345698765432`).
+        if is_iban_start(stripped)
+            && (15..=34).contains(&stripped.len())
+            && stripped.bytes().filter(|b| b.is_ascii_digit()).count() >= 8
+        {
+            blank_range(bytes, start, end);
+            continue;
+        }
+        // Whole Base32 setup key (`JBSWY3DPEHPK3PXP`).
+        if looks_like_base32_key(stripped) {
+            blank_range(bytes, start, end);
+            continue;
+        }
+    }
+
+    // 2. Multi-chunk runs separated by whitespace (IBANs, grouped Base32, spaced license keys).
+    fn clean_chunk(s: &str) -> &str {
+        s.trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '.' | ':'
+            )
+        })
+    }
+
+    let mut idx = 0usize;
+    while idx < chunks.len() {
+        let tok = clean_chunk(chunks[idx].2);
+
+        // IBAN with spaces: `GB82 WEST 1234 5698 7654 32`.
+        if is_iban_start(tok) {
+            let mut end_idx = idx + 1;
+            let mut total_chars = tok.len();
+            let mut total_digits = tok.bytes().filter(|b| b.is_ascii_digit()).count();
+            while end_idx < chunks.len() {
+                let next = clean_chunk(chunks[end_idx].2);
+                if !is_iban_group(next) || total_chars + next.len() > 34 {
+                    break;
+                }
+                total_chars += next.len();
+                total_digits += next.bytes().filter(|b| b.is_ascii_digit()).count();
+                end_idx += 1;
+            }
+            if end_idx - idx >= 4 && (15..=34).contains(&total_chars) && total_digits >= 8 {
+                blank_range(bytes, chunks[idx].0, chunks[end_idx - 1].1);
+                idx = end_idx;
+                continue;
+            }
+        }
+
+        // Base32 setup key in 4-char groups (`JBSW Y3DP EHPK 3PXP` or `jbsw y3dp ehpk 3pxp`).
+        if is_base32_upper_group(tok) || is_base32_lower_group(tok) {
+            let upper = is_base32_upper_group(tok);
+            let mut end_idx = idx + 1;
+            let mut any_digit = tok.bytes().any(|b| b.is_ascii_digit());
+            while end_idx < chunks.len() {
+                let next = clean_chunk(chunks[end_idx].2);
+                let ok = if upper {
+                    is_base32_upper_group(next)
+                } else {
+                    is_base32_lower_group(next)
+                };
+                if !ok {
+                    break;
+                }
+                any_digit |= next.bytes().any(|b| b.is_ascii_digit());
+                end_idx += 1;
+            }
+            if end_idx - idx >= 4 && (upper || any_digit) {
+                blank_range(bytes, chunks[idx].0, chunks[end_idx - 1].1);
+                idx = end_idx;
+                continue;
+            }
+        }
+
+        // Space-separated license keys (4+ groups of 4..=6 uppercase/digits).
+        if is_license_group(tok) {
+            let mut end_idx = idx + 1;
+            let mut uniform_len = tok.len();
+            let mut same_len = true;
+            while end_idx < chunks.len() {
+                let next = clean_chunk(chunks[end_idx].2);
+                if !is_license_group(next) {
+                    break;
+                }
+                if next.len() != uniform_len {
+                    same_len = false;
+                }
+                uniform_len = next.len();
+                end_idx += 1;
+            }
+            if end_idx - idx >= 4 && same_len {
+                blank_range(bytes, chunks[idx].0, chunks[end_idx - 1].1);
+                idx = end_idx;
+                continue;
+            }
+        }
+
+        idx += 1;
+    }
+}
+
+fn contains_email_address(raw: &str) -> bool {
+    if !raw.contains('@') {
+        return false;
+    }
+    for part in raw.split([',', ';', '<', '>', '(', ')', '"', '\'']) {
+        if looks_like_email(part.trim()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn looks_like_jwt_chunk(s: &str) -> bool {
+    if s.matches('.').count() != 2 {
+        return false;
+    }
+    let parts: Vec<&str> = s.split('.').collect();
+    if parts.len() != 3 {
+        return false;
+    }
+    let b64url = |p: &str| {
+        !p.is_empty()
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    if !parts.iter().all(|p| b64url(p)) {
+        return false;
+    }
+    (parts[0].starts_with("eyJ") && parts[1].len() >= 4 && parts[2].len() >= 3)
+        || (parts[0].len() >= 10 && parts[1].len() >= 10 && parts[2].len() >= 4)
+}
+
+fn looks_like_base32_key(s: &str) -> bool {
+    let trimmed = s.trim_end_matches('=');
+    if trimmed.len() < 16 {
+        return false;
+    }
+    let upper_b32 = trimmed
+        .bytes()
+        .all(|b| matches!(b, b'A'..=b'Z' | b'2'..=b'7'));
+    let lower_b32 = trimmed
+        .bytes()
+        .all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7'))
+        && trimmed.bytes().any(|b| b.is_ascii_digit());
+    upper_b32 || lower_b32
+}
+
+#[allow(clippy::too_many_arguments)]
 fn scan_line(
     line: &str,
     line_offset: usize,
@@ -908,9 +1606,10 @@ fn scan_line(
     running_text: bool,
     known: &HashSet<String>,
     at_sentence_start: &mut bool,
+    pending_secret_label: &mut bool,
     candidates: &mut HashMap<String, Candidate>,
 ) {
-    let mut redact_next = false;
+    let mut redact_next = *pending_secret_label;
     let mut redact_quote: Option<char> = None;
 
     for (chunk_rel, raw_chunk) in split_whitespace_with_offsets(line) {
@@ -938,11 +1637,6 @@ fn scan_line(
                 } else if let Some(open_q) = unclosed_quote(rhs) {
                     redact_quote = Some(open_q);
                 }
-                // Check if LHS itself is a normal code identifier (never emit if
-                // it looks like a secret value or plain word).
-                if !redact_next && !is_strong_secret_label(lhs_clean) {
-                    // Only redact the value, not the variable name unless it's plain.
-                }
                 let _ = sep;
                 update_sentence_state(raw_chunk, at_sentence_start);
                 continue;
@@ -957,6 +1651,14 @@ fn scan_line(
                 || trimmed.eq_ignore_ascii_case("was")
                 || trimmed.eq_ignore_ascii_case("bearer")
                 || trimmed.eq_ignore_ascii_case("basic")
+            {
+                update_sentence_state(raw_chunk, at_sentence_start);
+                continue;
+            }
+            // If another secret label appears directly after a label, keep redacting.
+            let probe = trim_edge_punct(raw_chunk);
+            if is_strong_secret_label(probe)
+                && (raw_chunk.ends_with(':') || raw_chunk.ends_with('='))
             {
                 update_sentence_state(raw_chunk, at_sentence_start);
                 continue;
@@ -990,6 +1692,8 @@ fn scan_line(
             candidates,
         );
     }
+
+    *pending_secret_label = redact_next;
 }
 
 fn split_whitespace_with_offsets(line: &str) -> impl Iterator<Item = (usize, &str)> {
@@ -1215,6 +1919,18 @@ fn process_chunk(
                 | '；'
         )
     });
+    // 0. Whole-chunk checks BEFORE trimming `?` or splitting on `.` / `,`.
+    if raw_chunk.starts_with('?') && raw_chunk.contains('=') {
+        *at_sentence_start = false;
+        update_sentence_state(raw_chunk, at_sentence_start);
+        return;
+    }
+    if contains_email_address(raw_chunk) {
+        *at_sentence_start = false;
+        update_sentence_state(raw_chunk, at_sentence_start);
+        return;
+    }
+
     let core = trimmed.trim_matches('`').trim_end_matches(['.', ':']);
 
     if core.is_empty() {
@@ -1222,8 +1938,11 @@ fn process_chunk(
         return;
     }
 
-    // 1. Drop email addresses completely (never leak local-part or domain).
-    if looks_like_email(core) {
+    // 1. Drop email addresses, JWTs, and known-prefix secrets on the whole chunk.
+    if looks_like_email(core)
+        || looks_like_jwt_chunk(core)
+        || SECRET_PREFIXES.iter().any(|p| core.starts_with(p))
+    {
         *at_sentence_start = false;
         update_sentence_state(raw_chunk, at_sentence_start);
         return;
@@ -2458,6 +3177,17 @@ mod tests {
     }
 
     #[test]
+    fn a_shell_assignment_hides_its_value_but_not_the_command_after_it() {
+        let words = pick_words(
+            "DB_PASSWORD=DemoSunset42 kubectl get pods\npassword: Demo Sunset42\n",
+            &[],
+            20,
+        );
+        assert!(words.iter().any(|w| w == "kubectl"), "{words:?}");
+        assert!(!words.iter().any(|w| w.contains("Sunset")), "{words:?}");
+    }
+
+    #[test]
     #[ignore = "prints synthetic fixture yield for docs/dev/verification/screen-words.md"]
     fn print_synthetic_fixture_yield() {
         let fixtures: &[(&str, &str)] = &[
@@ -2565,16 +3295,140 @@ See also Node.js, tokio-tungstenite, and reqwest.\n",
     }
 
     #[test]
-    fn store_isolates_overlapping_sessions_bounds_memory_and_drops_on_disable() {
+    fn redacts_all_round1_sensitive_inputs_without_leaking_any_part() {
+        let cases: &[(&str, &str, &[&str])] = &[
+            (
+                "password on next line with blank line",
+                "Password:\n\nDemoSunset42!\nSafeSymbolOne",
+                &["DemoSunset42", "DemoSunset"],
+            ),
+            (
+                "password and value as separate chunks",
+                "Password:\nDemoSunset42!\nSafeSymbolOne",
+                &["DemoSunset42"],
+            ),
+            (
+                "json token double quotes",
+                r#"{"id":1,"token":"DemoSunset42"} SafeSymbolOne"#,
+                &["DemoSunset42"],
+            ),
+            (
+                "json token single quotes and spaces",
+                "{ 'id' : 1 , 'token' : 'DemoSunset42' } SafeSymbolOne",
+                &["DemoSunset42"],
+            ),
+            (
+                "standalone csrf query string",
+                "?csrf=DemoSunset42 SafeSymbolOne",
+                &["csrf", "DemoSunset42"],
+            ),
+            (
+                "standalone multi-param query string",
+                "?alphaParam=SecretOne&betaParam=SecretTwo SafeSymbolOne",
+                &["alphaParam", "SecretOne", "betaParam", "SecretTwo"],
+            ),
+            (
+                "comma joined emails",
+                "AliceSmith@example.org,BobJones@example.org SafeSymbolOne",
+                &["AliceSmith", "BobJones", "example.org"],
+            ),
+            (
+                "base32 setup key whole",
+                "Setup key JBSWY3DPEHPK3PXP SafeSymbolOne",
+                &["JBSWY3DPEHPK3PXP"],
+            ),
+            (
+                "base32 setup key in groups of 4",
+                "Setup key JBSW Y3DP EHPK 3PXP SafeSymbolOne",
+                &["JBSW", "Y3DP", "EHPK", "3PXP"],
+            ),
+            (
+                "license key with hyphens",
+                "License X7K9P-2M4NQ-8R3TV-6W5YZ-9B2CD SafeSymbolOne",
+                &["X7K9P", "2M4NQ", "8R3TV", "6W5YZ", "9B2CD"],
+            ),
+            (
+                "license key with spaces",
+                "License X7K9P 2M4NQ 8R3TV 6W5YZ 9B2CD SafeSymbolOne",
+                &["X7K9P", "2M4NQ", "8R3TV", "6W5YZ", "9B2CD"],
+            ),
+            (
+                "IBAN with spaces",
+                "Account GB82 WEST 1234 5698 7654 32 SafeSymbolOne",
+                &["GB82", "WEST", "1234", "5698", "7654"],
+            ),
+            (
+                "windows user path with space",
+                r"Folder C:\Users\Alice McDonald and SafeSymbolOne",
+                &["Alice", "McDonald"],
+            ),
+            (
+                "macos user path with space and subpath",
+                "Open /Users/Alice McDonald/notes and SafeSymbolOne",
+                &["Alice", "McDonald", "notes"],
+            ),
+            (
+                "linux home path with space",
+                "Open /home/Alice McDonald/docs and SafeSymbolOne",
+                &["Alice", "McDonald"],
+            ),
+            (
+                "jwt with short mixed-case signature",
+                "SafeSymbolOne Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.AbCd12",
+                &["eyJhbGci", "eyJzdWI", "AbCd12"],
+            ),
+            (
+                "jwt without bearer and short mixed-case signature",
+                "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.XyZ9aB SafeSymbolOne",
+                &["eyJhbGci", "eyJzdWI", "XyZ9aB"],
+            ),
+            (
+                "12-word recovery phrase with rare seed words",
+                "quartz oxygen wizard sphinx crypto zephyr velvet bamboo galaxy marble orchard bronze SafeSymbolOne",
+                &[
+                    "quartz", "oxygen", "wizard", "sphinx", "crypto", "zephyr", "velvet",
+                    "bamboo", "galaxy", "marble", "orchard", "bronze",
+                ],
+            ),
+            (
+                "numbered 12-word recovery phrase across lines",
+                "1. quartz 2. oxygen 3. wizard 4. sphinx\n5. crypto 6. zephyr 7. velvet 8. bamboo\n9. galaxy 10. marble 11. orchard 12. bronze\nSafeSymbolOne",
+                &[
+                    "quartz", "oxygen", "wizard", "sphinx", "crypto", "zephyr", "velvet",
+                    "bamboo", "galaxy", "marble", "orchard", "bronze",
+                ],
+            ),
+        ];
+
+        for (label, input, forbidden) in cases {
+            let picked = pick_words(input, &[], 50);
+            assert!(
+                picked.iter().any(|w| w == "SafeSymbolOne"),
+                "{label}: expected SafeSymbolOne in {picked:?}"
+            );
+            for bad in *forbidden {
+                assert!(
+                    !picked
+                        .iter()
+                        .any(|w| w.to_ascii_lowercase().contains(&bad.to_ascii_lowercase())),
+                    "{label}: leaked {bad:?} in {picked:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn store_supports_subscribe_before_read_64_sessions_report_ordering_and_revocation() {
         let mut store = ScreenWordStore::new();
-        let gen_a = store.begin_session("sess-a").unwrap();
-        let gen_b = store.begin_session("sess-b").unwrap();
+        let gen1 = 1u64;
 
-        let (init_a, mut rx_a) = store.subscribe("sess-a");
-        assert!(init_a.is_empty());
-        assert!(rx_a.is_some());
+        // 1. Live stream subscribes BEFORE `read_screen_words` starts.
+        let rx_a = store.subscribe("sess-a", gen1).unwrap();
+        assert!(rx_a.borrow().is_none());
+        let seq_a = store.begin_session("sess-a", gen1).unwrap();
 
-        // Complete A and B with distinct screen text; they must never mix.
+        // Overlapping session B starts right after A.
+        let seq_b = store.begin_session("sess-b", gen1).unwrap();
         let text_a = ScreenText {
             text: "Editing liveTranscription.ts for Priya".into(),
             took: std::time::Duration::from_millis(12),
@@ -2589,50 +3443,85 @@ See also Node.js, tokio-tungstenite, and reqwest.\n",
             how: ReadMethod::FocusedVisibleRange,
             elements_visited: 1,
         };
-        store.complete_session("sess-a", gen_a, &text_a, &[]);
-        store.complete_session("sess-b", gen_b, &text_b, &[]);
 
-        let words_a = store.words_for_session("sess-a");
-        let words_b = store.words_for_session("sess-b");
-        assert!(words_a.iter().any(|w| w == "liveTranscription.ts"));
-        assert!(!words_a.iter().any(|w| w == "Kubernetes"));
-        assert!(words_b.iter().any(|w| w == "Kubernetes"));
-        assert!(!words_b.iter().any(|w| w == "liveTranscription.ts"));
+        // B finishes BEFORE A: B's dev report is recorded first, and when older
+        // A finishes late it must NOT overwrite B's newer dev report!
+        let words_b = pick_valid_words(&text_b, &[]);
+        let report_b = ScreenWordsReport {
+            words: words_b.clone(),
+            chars_read: text_b.text.chars().count(),
+            took_ms: 18,
+            reason: None,
+        };
+        store.store_picked_words("sess-b", gen1, seq_b, gen1, words_b.clone(), report_b);
 
-        // Subscriber for A received A's words via watch channel.
-        let received = rx_a.as_mut().unwrap().borrow().clone().unwrap();
-        assert_eq!(received, words_a);
+        let words_a = pick_valid_words(&text_a, &[]);
+        let report_a = ScreenWordsReport {
+            words: words_a.clone(),
+            chars_read: text_a.text.chars().count(),
+            took_ms: 12,
+            reason: None,
+        };
+        store.store_picked_words("sess-a", gen1, seq_a, gen1, words_a.clone(), report_a);
 
-        // Subscribing after completion returns words immediately and no watcher.
-        let (ready_b, rx_b) = store.subscribe("sess-b");
-        assert_eq!(ready_b, words_b);
-        assert!(rx_b.is_none());
+        // Pre-existing subscriber for A received A's words with gen1.
+        assert_eq!(rx_a.borrow().clone(), Some((gen1, words_a.clone())));
+        assert_eq!(store.words_for_session("sess-a", gen1), words_a);
+        assert_eq!(store.words_for_session("sess-b", gen1), words_b);
+        // Newer report (B) was NOT overwritten by older late-finishing A.
+        assert_eq!(store.last_report().unwrap().words, words_b);
 
-        // Forgetting A frees A without touching B.
-        store.forget_session("sess-a");
-        assert!(store.words_for_session("sess-a").is_empty());
-        assert_eq!(store.words_for_session("sess-b"), words_b);
+        // 2. Retry after 8+ other sessions still finds sess-a (64-session capacity).
+        for i in 0..15 {
+            let id = format!("other-{i}");
+            let s = store.begin_session(&id, gen1).unwrap();
+            let rep = ScreenWordsReport {
+                words: words_b.clone(),
+                chars_read: 10,
+                took_ms: 1,
+                reason: None,
+            };
+            store.store_picked_words(&id, gen1, s, gen1, words_b.clone(), rep);
+        }
+        assert_eq!(
+            store.words_for_session("sess-a", gen1),
+            words_a,
+            "session kept for retry must survive 15 other sessions"
+        );
 
-        // Holding more than MAX_HELD_SESSIONS evicts oldest sessions.
+        // Exceeding MAX_HELD_SESSIONS (64) evicts oldest sessions.
         for i in 0..(MAX_HELD_SESSIONS + 4) {
-            let id = format!("sess-{i}");
-            let g = store.begin_session(&id).unwrap();
-            store.complete_session(&id, g, &text_a, &[]);
+            let id = format!("cap-{i}");
+            let s = store.begin_session(&id, gen1).unwrap();
+            let rep = ScreenWordsReport {
+                words: words_a.clone(),
+                chars_read: 10,
+                took_ms: 1,
+                reason: None,
+            };
+            store.store_picked_words(&id, gen1, s, gen1, words_a.clone(), rep);
         }
         assert!(store.sessions.len() <= MAX_HELD_SESSIONS);
-        assert!(store.words_for_session("sess-0").is_empty());
+        assert!(store.words_for_session("cap-0", gen1).is_empty());
         assert!(!store
-            .words_for_session(&format!("sess-{}", MAX_HELD_SESSIONS + 3))
+            .words_for_session(&format!("cap-{}", MAX_HELD_SESSIONS + 3), gen1)
             .is_empty());
 
-        // Turning off immediately drops running reads and clears collected words.
-        let pending_gen = store.begin_session("sess-pending").unwrap();
+        // 3. Turning off clears and bumps generation: even if turned quickly back
+        // on (gen2), an old completion or old receiver carrying gen1 cannot revive words.
+        let pending_seq = store.begin_session("sess-pending", gen1).unwrap();
         store.disable_and_clear();
+        let gen2 = gen1 + 1;
         assert!(store.sessions.is_empty());
         assert!(store.last_report().is_none());
-        // Late completion from before disable must be ignored.
-        store.complete_session("sess-pending", pending_gen, &text_b, &[]);
-        assert!(store.words_for_session("sess-pending").is_empty());
+        let rep = ScreenWordsReport {
+            words: words_b.clone(),
+            chars_read: 10,
+            took_ms: 1,
+            reason: None,
+        };
+        store.store_picked_words("sess-pending", gen1, pending_seq, gen2, words_b, rep);
+        assert!(store.words_for_session("sess-pending", gen2).is_empty());
         assert!(store.last_report().is_none());
     }
 
@@ -2668,16 +3557,24 @@ See also Node.js, tokio-tungstenite, and reqwest.\n",
     #[cfg(not(feature = "dev-build"))]
     #[test]
     fn last_screen_words_command_returns_none_in_normal_builds() {
+        let _shared = test_guard();
+        let gen_id = current_generation();
         let mut store = STORE.lock().unwrap();
-        let g = store.begin_session("dev-check-normal").unwrap();
-        let sample = ScreenText {
-            text: "liveTranscription.ts".into(),
-            took: std::time::Duration::from_millis(5),
-            truncated: false,
-            how: ReadMethod::TreeWalk,
-            elements_visited: 1,
+        let seq = store.begin_session("dev-check-normal", gen_id).unwrap();
+        let rep = ScreenWordsReport {
+            words: vec!["liveTranscription.ts".into()],
+            chars_read: 20,
+            took_ms: 5,
+            reason: None,
         };
-        store.complete_session("dev-check-normal", g, &sample, &[]);
+        store.store_picked_words(
+            "dev-check-normal",
+            gen_id,
+            seq,
+            gen_id,
+            vec!["liveTranscription.ts".into()],
+            rep,
+        );
         assert!(store.last_report().is_some());
         drop(store);
         assert_eq!(last_screen_words(), None);

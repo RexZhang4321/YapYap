@@ -107,6 +107,7 @@ pub fn run() {
         personalization::capture_dictation_context,
         personalization::personalize_transcript,
         personalization::forget_learned,
+        screen_words::read_screen_words,
         screen_words::forget_screen_words,
         screen_words::last_screen_words,
         correction_watch::watch_corrections,
@@ -250,6 +251,7 @@ mod tests {
             "request_access",
             "update_overlay",
             "claim_overlay",
+            "read_screen_words",
             "forget_screen_words",
             "last_screen_words",
         ] {

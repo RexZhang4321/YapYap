@@ -36,53 +36,79 @@ mod imp;
 
 /// Default maximum characters read from the frontmost window.
 pub const DEFAULT_MAX_CHARS: usize = 20_000;
-/// Default overall time limit for a screen read.
+/// Default overall walk time limit for a screen read.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(400);
+/// Extra grace the caller waits after the walk budget so the worker can finish
+/// its final front-window check and hand over partial text (~600 ms total).
+pub(crate) const CALLER_GRACE: Duration = Duration::from_millis(200);
 /// Default maximum accessibility elements visited during a window walk.
 pub const DEFAULT_MAX_ELEMENTS: usize = 2_000;
 /// Maximum tree depth during a content walk.
 pub(crate) const MAX_WALK_DEPTH: usize = 32;
-/// Maximum lines kept when falling back without a visible range (e.g., terminal scrollback).
-pub(crate) const FALLBACK_MAX_LINES: usize = 60;
-/// Maximum characters kept when falling back without a visible range.
-pub(crate) const FALLBACK_MAX_CHARS: usize = 4_000;
+/// Without a visible range, a text box may be read only if its whole text fits
+/// within this character limit; longer documents are skipped.
+pub(crate) const MAX_WHOLE_TEXT_FALLBACK_CHARS: usize = 4_000;
 
 /// Single-flight gate so at most one screen read runs at a time.
 static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
-/// Maximum Chromium/Electron PIDs remembered for wake-once-per-process tracking.
-const MAX_WOKEN_PIDS: usize = 64;
+/// Identifies a running process across PID reuse by pairing PID with start time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(
     not(any(windows, target_os = "macos", test)),
     allow(dead_code) // Unsupported stub never wakes Chromium/Electron processes.
 )]
-static WOKEN_PIDS: Mutex<VecDeque<u32>> = Mutex::new(VecDeque::new());
+pub(crate) struct ProcessKey {
+    pub pid: u32,
+    pub start_time: u64,
+}
 
-fn claim_wake_in(woken: &Mutex<VecDeque<u32>>, pid: u32) -> bool {
-    if pid == 0 {
+/// Maximum Chromium/Electron processes remembered for wake-once tracking.
+const MAX_WOKEN_PROCESSES: usize = 1_024;
+#[cfg_attr(
+    not(any(windows, target_os = "macos", test)),
+    allow(dead_code) // Unsupported stub never wakes Chromium/Electron processes.
+)]
+static WOKEN_PROCESSES: Mutex<VecDeque<ProcessKey>> = Mutex::new(VecDeque::new());
+
+fn claim_wake_in(woken: &Mutex<VecDeque<ProcessKey>>, key: ProcessKey) -> bool {
+    if key.pid == 0 {
         return false;
     }
     let Ok(mut guard) = woken.lock() else {
         return false;
     };
-    if guard.contains(&pid) {
+    if guard.contains(&key) {
         return false;
     }
-    while guard.len() >= MAX_WOKEN_PIDS {
+    while guard.len() >= MAX_WOKEN_PROCESSES {
         guard.pop_front();
     }
-    guard.push_back(pid);
+    guard.push_back(key);
     true
 }
 
-/// Records a Chromium/Electron wake attempt for `pid`, returning `true` only on
-/// the first wake for that process during this YapYap run.
+/// Records a Chromium/Electron wake attempt for `(pid, start_time)`, returning
+/// `true` only on the first wake for that process instance during this run.
 #[cfg_attr(
     not(any(windows, target_os = "macos", test)),
     allow(dead_code) // Unsupported stub never wakes Chromium/Electron processes.
 )]
-pub(crate) fn claim_process_wake(pid: u32) -> bool {
-    claim_wake_in(&WOKEN_PIDS, pid)
+pub(crate) fn claim_process_wake(key: ProcessKey) -> bool {
+    claim_wake_in(&WOKEN_PROCESSES, key)
+}
+
+/// True for any YapYap build (released or YapYap Dev) on Windows or macOS.
+pub(crate) fn is_yapyap_app(app_id: &str) -> bool {
+    let id = app_id.trim().to_ascii_lowercase();
+    matches!(
+        id.as_str(),
+        "yapyap.exe"
+            | "yapyap-dev.exe"
+            | "yapyap dev.exe"
+            | "com.jingxuan-zhang.yapyap"
+            | "com.jingxuan-zhang.yapyap.dev"
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,7 +150,7 @@ impl ReadMethod {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct ReadOptions {
     pub max_chars: usize,
     pub timeout: Duration,
@@ -132,6 +158,26 @@ pub struct ReadOptions {
     /// When `true`, explicitly wakes lazy Chromium/Electron accessibility trees.
     /// Once woken, Chromium keeps accessibility enabled for that process.
     pub wake: bool,
+    /// Optional cancellation predicate (e.g. switch turned off while reading).
+    pub is_cancelled: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+}
+
+impl ReadOptions {
+    pub(crate) fn cancelled(&self) -> bool {
+        self.is_cancelled.as_ref().is_some_and(|f| f())
+    }
+}
+
+impl fmt::Debug for ReadOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReadOptions")
+            .field("max_chars", &self.max_chars)
+            .field("timeout", &self.timeout)
+            .field("max_elements", &self.max_elements)
+            .field("wake", &self.wake)
+            .field("has_cancel", &self.is_cancelled.is_some())
+            .finish()
+    }
 }
 
 impl Default for ReadOptions {
@@ -141,6 +187,7 @@ impl Default for ReadOptions {
             timeout: DEFAULT_TIMEOUT,
             max_elements: DEFAULT_MAX_ELEMENTS,
             wake: false,
+            is_cancelled: None,
         }
     }
 }
@@ -299,11 +346,8 @@ impl TextCollector {
         true
     }
 
-    pub(crate) fn remaining_elements(&self) -> usize {
-        self.inner
-            .lock()
-            .map(|b| b.max_elements.saturating_sub(b.elements_visited))
-            .unwrap_or(0)
+    pub(crate) fn max_elements(&self) -> usize {
+        self.inner.lock().map(|b| b.max_elements).unwrap_or(0)
     }
 
     pub(crate) fn remaining_chars(&self) -> usize {
@@ -371,13 +415,6 @@ impl TextCollector {
         buf.char_count < buf.max_chars
     }
 
-    pub(crate) fn snapshot(&self) -> (String, usize, bool) {
-        let Ok(buf) = self.inner.lock() else {
-            return (String::new(), 0, true);
-        };
-        (buf.text.clone(), buf.elements_visited, buf.truncated)
-    }
-
     pub(crate) fn take(&self) -> (String, usize, bool) {
         let Ok(mut buf) = self.inner.lock() else {
             return (String::new(), 0, true);
@@ -400,6 +437,12 @@ pub(crate) trait ScreenTextSource: Send + 'static {
     fn has_permission(&self) -> bool;
     fn app_id(&self) -> Option<String>;
     fn is_shell_or_desktop(&self) -> bool;
+    /// Optional top-level window title used ONLY to filter out title-bar text
+    /// that an accessibility tree exposes as a static-text child. Never returned
+    /// or logged.
+    fn window_title(&self) -> Option<&str> {
+        None
+    }
     /// Called at the end of a read: returns `false` if a foreground read's
     /// target window/app is no longer in front (so collected text is dropped).
     fn still_frontmost(&self) -> bool;
@@ -470,59 +513,27 @@ pub(crate) fn truncate_head(text: &str, max_chars: usize) -> (String, bool) {
     (text.to_owned(), false)
 }
 
-/// Keeps the last `max_chars` Unicode scalar values of `text`.
-pub(crate) fn truncate_tail(text: &str, max_chars: usize) -> (String, bool) {
-    if max_chars == 0 {
-        return (String::new(), !text.is_empty());
-    }
-    let total = text.chars().count();
-    if total <= max_chars {
-        return (text.to_owned(), false);
-    }
-    let skip = total - max_chars;
-    let start_byte = text
-        .char_indices()
-        .nth(skip)
-        .map_or(text.len(), |(idx, _)| idx);
-    (text[start_byte..].to_owned(), true)
-}
-
-/// Keeps at most the last `max_lines` lines and at most `max_chars` characters
-/// (used when a terminal/editor exposes no visible range so off-screen
-/// scrollback is capped to roughly the last screenful).
-pub(crate) fn truncate_last_screenful(
-    text: &str,
-    max_lines: usize,
-    max_chars: usize,
-) -> (String, bool) {
-    if max_lines == 0 || max_chars == 0 {
-        return (String::new(), !text.is_empty());
-    }
-    let lines: Vec<&str> = text.lines().collect();
-    let (slice, lines_cut) = if lines.len() > max_lines {
-        (&lines[lines.len() - max_lines..], true)
-    } else {
-        (&lines[..], false)
-    };
-    let joined = slice.join("\n");
-    let (tail, chars_cut) = truncate_tail(&joined, max_chars);
-    (tail, lines_cut || chars_cut)
-}
-
 /// Shared bounded DFS over a `ScreenTextSource` tree. Prunes chrome, offscreen,
-/// and secure/unknown subtrees; never reads window titles; reports
-/// `truncated = true` whenever the element cap, char cap, or deadline stops
-/// traversal early.
+/// and secure/unknown subtrees; never reads window titles (skipping direct
+/// `TextLeaf` children of `Window` and any text equal to `window_title`); counts
+/// queued children against the element cap; reports `truncated = true` whenever
+/// the element cap, char cap, or deadline stops traversal early.
 pub(crate) fn walk_source_tree<S: ScreenTextSource>(
     source: &mut S,
     root: S::Node,
+    options: &ReadOptions,
     deadline: Instant,
     sink: &TextCollector,
 ) {
-    let mut stack: Vec<(S::Node, usize, bool)> = Vec::with_capacity(64);
-    stack.push((root, 0, true));
+    let max_elements = sink.max_elements();
+    let mut enqueued: usize = 1;
+    let mut stack: Vec<(S::Node, usize, bool, bool)> = Vec::with_capacity(64);
+    stack.push((root, 0, true, false));
 
-    while let Some((node, depth, is_root)) = stack.pop() {
+    while let Some((node, depth, is_root, parent_is_window)) = stack.pop() {
+        if options.cancelled() {
+            break;
+        }
         if Instant::now() >= deadline {
             sink.mark_truncated();
             break;
@@ -554,13 +565,27 @@ pub(crate) fn walk_source_tree<S: ScreenTextSource>(
             | NodeKind::TextArea
             | NodeKind::TextLeaf
             | NodeKind::Container => {
-                if let Some((text, cut)) = info.text {
-                    if cut {
-                        sink.mark_truncated();
-                    }
-                    if !text.trim().is_empty() && !sink.push_chunk(&text) {
-                        // Character cap reached.
-                        break;
+                // Direct static-text children of AXWindow/Window are title-bar labels
+                // (e.g. AppKit window title exposed as AXStaticText).
+                let is_direct_window_title_leaf =
+                    parent_is_window && info.kind == NodeKind::TextLeaf;
+                if !is_direct_window_title_leaf {
+                    if let Some((text, cut)) = info.text {
+                        let trimmed = text.trim();
+                        let matches_window_title = source
+                            .window_title()
+                            .map(str::trim)
+                            .filter(|t| !t.is_empty())
+                            .is_some_and(|title| trimmed == title);
+                        if !matches_window_title {
+                            if cut {
+                                sink.mark_truncated();
+                            }
+                            if !trimmed.is_empty() && !sink.push_chunk(trimmed) {
+                                // Character cap reached.
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -570,23 +595,25 @@ pub(crate) fn walk_source_tree<S: ScreenTextSource>(
             continue;
         }
 
-        let remaining_elements = sink.remaining_elements();
-        if remaining_elements == 0 {
-            // We cannot visit any children of this node; probe if at least one
-            // child exists so hitting the exact element cap sets `truncated`.
+        let remaining_to_enqueue = max_elements.saturating_sub(enqueued);
+        if remaining_to_enqueue == 0 {
+            // Cannot enqueue any more children; probe if at least one exists so
+            // hitting the element cap sets `truncated = true`.
             let (probe, capped) = source.children(&node, 1, deadline);
             if capped || !probe.is_empty() {
                 sink.mark_truncated();
             }
-            break;
+            continue;
         }
 
-        let (children, capped) = source.children(&node, remaining_elements, deadline);
+        let (children, capped) = source.children(&node, remaining_to_enqueue, deadline);
         if capped {
             sink.mark_truncated();
         }
+        let child_parent_is_window = info.kind == NodeKind::Window;
+        enqueued = enqueued.saturating_add(children.len());
         for child in children.into_iter().rev() {
-            stack.push((child, depth + 1, false));
+            stack.push((child, depth + 1, false, child_parent_is_window));
         }
     }
 }
@@ -615,6 +642,9 @@ pub(crate) fn run_source_sync<S: ScreenTextSource>(
     deadline: Instant,
     collector: &TextCollector,
 ) -> ScreenText {
+    if options.cancelled() {
+        return ScreenText::empty(ReadMethod::Empty, started.elapsed());
+    }
     if !source.has_permission() {
         return ScreenText::empty(ReadMethod::NoPermission, started.elapsed());
     }
@@ -624,6 +654,9 @@ pub(crate) fn run_source_sync<S: ScreenTextSource>(
     let Some(app_id) = source.app_id() else {
         return ScreenText::empty(ReadMethod::SkippedUnknownApp, started.elapsed());
     };
+    if is_yapyap_app(&app_id) {
+        return ScreenText::empty(ReadMethod::SkippedSelf, started.elapsed());
+    }
     if crate::correction_watch::private_app(&app_id) {
         return ScreenText::empty(ReadMethod::SkippedPrivateApp, started.elapsed());
     }
@@ -642,6 +675,9 @@ pub(crate) fn run_source_sync<S: ScreenTextSource>(
             return ScreenText::empty(ReadMethod::SkippedPassword, started.elapsed());
         }
         FocusedRead::Text { text, truncated } if !text.trim().is_empty() => {
+            if options.cancelled() {
+                return ScreenText::empty(ReadMethod::Empty, started.elapsed());
+            }
             if !source.still_frontmost() {
                 return ScreenText::empty(ReadMethod::FocusChanged, started.elapsed());
             }
@@ -657,6 +693,9 @@ pub(crate) fn run_source_sync<S: ScreenTextSource>(
         FocusedRead::Text { .. } | FocusedRead::Unavailable => {}
     }
 
+    if options.cancelled() {
+        return ScreenText::empty(ReadMethod::Empty, started.elapsed());
+    }
     if Instant::now() >= deadline {
         return ScreenText {
             text: String::new(),
@@ -670,6 +709,9 @@ pub(crate) fn run_source_sync<S: ScreenTextSource>(
     let w_deadline = wake_deadline(options.timeout, Instant::now(), deadline);
     source.prepare_for_walk(options, w_deadline);
 
+    if options.cancelled() {
+        return ScreenText::empty(ReadMethod::Empty, started.elapsed());
+    }
     if Instant::now() >= deadline {
         return ScreenText {
             text: String::new(),
@@ -681,9 +723,13 @@ pub(crate) fn run_source_sync<S: ScreenTextSource>(
     }
 
     if let Some(root) = source.content_root(deadline) {
-        walk_source_tree(&mut source, root, deadline, collector);
+        walk_source_tree(&mut source, root, options, deadline, collector);
     }
 
+    if options.cancelled() {
+        let _ = collector.take();
+        return ScreenText::empty(ReadMethod::Empty, started.elapsed());
+    }
     if !source.still_frontmost() {
         let _ = collector.take();
         return ScreenText::empty(ReadMethod::FocusChanged, started.elapsed());
@@ -771,24 +817,21 @@ where
         return ScreenText::empty(ReadMethod::Unavailable, started.elapsed());
     }
 
-    match tokio::time::timeout(options.timeout, rx).await {
+    // Worker stops walking at `options.timeout`, verifies the front window, and
+    // sends back any partial text; caller waits a small grace period and drops
+    // everything if the worker is genuinely stuck (never returning unverified
+    // partial text).
+    let caller_timeout = options.timeout.saturating_add(CALLER_GRACE);
+    match tokio::time::timeout(caller_timeout, rx).await {
         Ok(Ok(result)) => result,
         Ok(Err(_)) => ScreenText::empty(ReadMethod::Unavailable, started.elapsed()),
-        Err(_) => {
-            let (text, elements_visited, _) = collector.snapshot();
-            let how = if text.is_empty() {
-                ReadMethod::TimedOut
-            } else {
-                ReadMethod::TreeWalk
-            };
-            ScreenText {
-                text,
-                took: started.elapsed(),
-                truncated: true,
-                how,
-                elements_visited,
-            }
-        }
+        Err(_) => ScreenText {
+            text: String::new(),
+            took: started.elapsed(),
+            truncated: true,
+            how: ReadMethod::TimedOut,
+            elements_visited: 0,
+        },
     }
 }
 
@@ -838,12 +881,14 @@ mod tests {
         permission: bool,
         shell: bool,
         app: Option<String>,
+        title: Option<String>,
         still_front: Arc<AtomicBool>,
         flip_focus_on_walk: bool,
         focused: Option<FocusedRead>,
         root: Option<FakeNode>,
         wake_delay: Duration,
         walk_called: Arc<AtomicBool>,
+        children_copied: Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl FakeSource {
@@ -852,12 +897,14 @@ mod tests {
                 permission: true,
                 shell: false,
                 app: app.map(str::to_owned),
+                title: None,
                 still_front: Arc::new(AtomicBool::new(true)),
                 flip_focus_on_walk: false,
                 focused: None,
                 root: None,
                 wake_delay: Duration::ZERO,
                 walk_called: Arc::new(AtomicBool::new(false)),
+                children_copied: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             }
         }
     }
@@ -875,6 +922,10 @@ mod tests {
 
         fn is_shell_or_desktop(&self) -> bool {
             self.shell
+        }
+
+        fn window_title(&self) -> Option<&str> {
+            self.title.as_deref()
         }
 
         fn still_frontmost(&self) -> bool {
@@ -938,10 +989,10 @@ mod tests {
             _deadline: Instant,
         ) -> (Vec<FakeNode>, bool) {
             let capped = node.children.len() > max_children;
-            (
-                node.children.iter().take(max_children).cloned().collect(),
-                capped,
-            )
+            let taken: Vec<FakeNode> = node.children.iter().take(max_children).cloned().collect();
+            self.children_copied
+                .fetch_add(taken.len(), Ordering::SeqCst);
+            (taken, capped)
         }
     }
 
@@ -1201,27 +1252,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn timeout_returns_partial_text_promptly_and_blocks_concurrent_read() {
-        static GATE_SLOW: AtomicBool = AtomicBool::new(false);
+    async fn timeout_verifies_front_window_for_partial_text_and_drops_when_worker_is_stuck() {
+        // 1. Worker hits walk budget, verifies front window, and returns partial text.
+        static GATE_PARTIAL: AtomicBool = AtomicBool::new(false);
         let opts = ReadOptions {
-            timeout: Duration::from_millis(90),
+            timeout: Duration::from_millis(80),
             ..Default::default()
         };
-        let first = tokio::spawn(read_visible_text_with(&GATE_SLOW, opts.clone(), || {
+        let first = tokio::spawn(read_visible_text_with(&GATE_PARTIAL, opts.clone(), || {
             let mut s = FakeSource::new(Some("code.exe"));
             s.root = Some(FakeNode::container(
                 NodeKind::ContentContainer,
                 vec![
-                    FakeNode::leaf(NodeKind::TextLeaf, "PartialVisibleWord"),
-                    FakeNode::leaf(NodeKind::TextLeaf, "TooSlowWord")
-                        .with_delay(Duration::from_millis(250)),
+                    FakeNode::leaf(NodeKind::TextLeaf, "PartialVisibleWord")
+                        .with_delay(Duration::from_millis(50)),
+                    FakeNode::leaf(NodeKind::TextLeaf, "SecondNode")
+                        .with_delay(Duration::from_millis(50)),
+                    FakeNode::leaf(NodeKind::TextLeaf, "UnreachedWord"),
                 ],
             ));
             Some(s)
         }));
 
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        let second = read_visible_text_with(&GATE_SLOW, opts, || {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let second = read_visible_text_with(&GATE_PARTIAL, opts, || {
             Some(FakeSource::new(Some("notepad.exe")))
         })
         .await;
@@ -1230,9 +1284,132 @@ mod tests {
 
         let first_res = first.await.unwrap();
         assert_eq!(first_res.how, ReadMethod::TreeWalk);
-        assert_eq!(first_res.text, "PartialVisibleWord");
+        assert!(first_res.text.contains("PartialVisibleWord"));
+        assert!(!first_res.text.contains("UnreachedWord"));
         assert!(first_res.truncated);
-        assert!(first_res.took < Duration::from_millis(240));
+
+        // 2. Worker genuinely stuck past timeout + caller grace returns NOTHING (no unverified partial text).
+        static GATE_STUCK: AtomicBool = AtomicBool::new(false);
+        let stuck_opts = ReadOptions {
+            timeout: Duration::from_millis(50),
+            ..Default::default()
+        };
+        let stuck_res = read_visible_text_with(&GATE_STUCK, stuck_opts, || {
+            let mut s = FakeSource::new(Some("code.exe"));
+            s.root = Some(FakeNode::container(
+                NodeKind::ContentContainer,
+                vec![
+                    FakeNode::leaf(NodeKind::TextLeaf, "UnverifiedPartial"),
+                    FakeNode::leaf(NodeKind::TextLeaf, "HungForever")
+                        .with_delay(Duration::from_millis(600)),
+                ],
+            ));
+            Some(s)
+        })
+        .await;
+        assert_eq!(stuck_res.how, ReadMethod::TimedOut);
+        assert!(stuck_res.text.is_empty());
+        assert!(stuck_res.truncated);
+    }
+
+    #[tokio::test]
+    async fn skips_both_released_and_dev_yapyap_builds() {
+        for app in [
+            "yapyap.exe",
+            "YapYap.exe",
+            "yapyap-dev.exe",
+            "YapYap Dev.exe",
+            "com.jingxuan-zhang.yapyap",
+            "com.jingxuan-zhang.yapyap.dev",
+        ] {
+            static GATE_YAPYAP: AtomicBool = AtomicBool::new(false);
+            let called = Arc::new(AtomicBool::new(false));
+            let flag = called.clone();
+            let id = app.to_owned();
+            let res = read_visible_text_with(&GATE_YAPYAP, ReadOptions::default(), move || {
+                let mut s = FakeSource::new(Some(&id));
+                s.walk_called = flag;
+                Some(s)
+            })
+            .await;
+            assert_eq!(res.how, ReadMethod::SkippedSelf, "app={app}");
+            assert!(res.text.is_empty());
+            assert!(!called.load(Ordering::SeqCst));
+        }
+    }
+
+    #[tokio::test]
+    async fn skips_window_title_element_direct_static_text_and_matching_title() {
+        static GATE_TITLE: AtomicBool = AtomicBool::new(false);
+        let tree = FakeNode::container(
+            NodeKind::Window,
+            vec![
+                // Direct AXStaticText child of AXWindow (AppKit window title).
+                FakeNode::leaf(NodeKind::TextLeaf, "SecretDocumentName.rs"),
+                // AXTitleUIElement marked as Chrome.
+                FakeNode::leaf(NodeKind::Chrome, "TitleElementText"),
+                // Nested content container containing both a duplicate of the window
+                // title and actual document content.
+                FakeNode::container(
+                    NodeKind::ContentContainer,
+                    vec![
+                        FakeNode::leaf(NodeKind::TextLeaf, "SecretDocumentName.rs"),
+                        FakeNode::leaf(NodeKind::TextLeaf, "ActualDocumentBody"),
+                    ],
+                ),
+            ],
+        )
+        .with_text("SecretDocumentName.rs");
+
+        let res = read_visible_text_with(&GATE_TITLE, ReadOptions::default(), move || {
+            let mut s = FakeSource::new(Some("com.apple.textedit"));
+            s.title = Some("SecretDocumentName.rs".into());
+            s.root = Some(tree);
+            Some(s)
+        })
+        .await;
+        assert_eq!(res.how, ReadMethod::TreeWalk);
+        assert_eq!(res.text, "ActualDocumentBody");
+        assert!(!res.text.contains("SecretDocumentName"));
+        assert!(!res.text.contains("TitleElementText"));
+    }
+
+    #[tokio::test]
+    async fn queued_children_count_against_element_limit() {
+        static GATE_QUEUE: AtomicBool = AtomicBool::new(false);
+        let copied = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let copied_clone = copied.clone();
+        // Root has 4 container children, each with 10 leaves. With max_elements = 5,
+        // enqueuing root (1) + 4 children fills the budget; descending into those
+        // containers must NOT copy another 4*4 children.
+        let tree = FakeNode::container(
+            NodeKind::ContentContainer,
+            (0..4)
+                .map(|i| {
+                    FakeNode::container(
+                        NodeKind::Container,
+                        (0..10)
+                            .map(|j| FakeNode::leaf(NodeKind::TextLeaf, &format!("Leaf{i}_{j}")))
+                            .collect(),
+                    )
+                })
+                .collect(),
+        );
+        let opts = ReadOptions {
+            max_elements: 5,
+            ..Default::default()
+        };
+        let res = read_visible_text_with(&GATE_QUEUE, opts, move || {
+            let mut s = FakeSource::new(Some("code.exe"));
+            s.root = Some(tree);
+            s.children_copied = copied_clone;
+            Some(s)
+        })
+        .await;
+        assert!(res.truncated);
+        assert!(res.elements_visited <= 5);
+        // 4 real children + at most 4 1-element probes = 8 (never 4 + 40).
+        assert!(copied.load(Ordering::SeqCst) <= 8);
     }
 
     #[test]
@@ -1250,36 +1427,41 @@ mod tests {
     }
 
     #[test]
-    fn truncate_last_screenful_caps_lines_and_chars() {
-        let lines: Vec<String> = (1..=100).map(|i| format!("line-{i:03}")).collect();
-        let big = lines.join("\n");
-        let (screenful, cut) =
-            truncate_last_screenful(&big, FALLBACK_MAX_LINES, FALLBACK_MAX_CHARS);
-        assert!(cut);
-        assert_eq!(screenful.lines().count(), FALLBACK_MAX_LINES);
-        assert!(screenful.starts_with("line-041"));
-        assert!(screenful.ends_with("line-100"));
-
-        // Also enforces char cap when lines are huge.
-        let long_line = "x".repeat(6_000);
-        let (clamped, cut2) =
-            truncate_last_screenful(&long_line, FALLBACK_MAX_LINES, FALLBACK_MAX_CHARS);
-        assert!(cut2);
-        assert_eq!(clamped.chars().count(), FALLBACK_MAX_CHARS);
-    }
-
-    #[test]
-    fn claim_process_wake_wakes_each_pid_at_most_once_and_bounds_cache() {
+    fn claim_process_wake_keys_on_pid_plus_start_time_and_bounds_cache() {
         let woken = Mutex::new(VecDeque::new());
-        assert!(!claim_wake_in(&woken, 0));
-        assert!(claim_wake_in(&woken, 4242));
-        assert!(!claim_wake_in(&woken, 4242));
-        assert!(claim_wake_in(&woken, 4243));
-        assert!(!claim_wake_in(&woken, 4243));
-        for pid in 100..200 {
-            assert!(claim_wake_in(&woken, pid));
+        assert!(!claim_wake_in(
+            &woken,
+            ProcessKey {
+                pid: 0,
+                start_time: 1
+            }
+        ));
+        let k1 = ProcessKey {
+            pid: 4242,
+            start_time: 100,
+        };
+        let k1_reused = ProcessKey {
+            pid: 4242,
+            start_time: 200,
+        };
+        assert!(claim_wake_in(&woken, k1));
+        assert!(!claim_wake_in(&woken, k1));
+        // Same PID with a new process start time counts as a new process.
+        assert!(claim_wake_in(&woken, k1_reused));
+        assert!(!claim_wake_in(&woken, k1_reused));
+
+        for i in 0..(MAX_WOKEN_PROCESSES + 10) {
+            assert!(claim_wake_in(
+                &woken,
+                ProcessKey {
+                    pid: 10_000 + i as u32,
+                    start_time: i as u64,
+                }
+            ));
         }
-        assert!(woken.lock().unwrap().len() <= MAX_WOKEN_PIDS);
+        assert_eq!(woken.lock().unwrap().len(), MAX_WOKEN_PROCESSES);
+        // Oldest entries were evicted so k1 can be claimed again.
+        assert!(claim_wake_in(&woken, k1));
     }
 
     #[tokio::test]
