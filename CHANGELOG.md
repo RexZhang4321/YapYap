@@ -9,10 +9,6 @@ All notable changes to YapYap are recorded here. The format follows [Keep a Chan
 - Recognises AI coding assistants (T3 Code, ChatGPT, Codex, Claude Desktop, Antigravity, Grok Bot) and more code editors and terminals (VSCodium, Kiro, Neovide, Arduino IDE, Tabby, Hyper) when **Match the app I'm in** is on.
 - Sends a built-in list of common programming terms as transcription spelling hints in code editors, terminals and coding assistants. Your own vocabulary always comes first.
 
-### Changed
-
-- Reuses a shared HTTPS client across OpenAI requests instead of building a new client each time.
-
 ### Fixed
 
 - Each dictation now checks the app in front once and keeps that same app context across live words, full-recording uploads, retries and cleanup, instead of picking up the previous or next dictation's app when switching quickly. Turning **Match the app I'm in** off also takes effect right away for retries and cleanup.

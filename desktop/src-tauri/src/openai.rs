@@ -13,10 +13,6 @@ fn validation_status(status: u32) -> Result<(), String> {
 
 const MAX_RESPONSE_BYTES: u64 = 1024 * 1024;
 const PROVIDER_BASE: &str = "https://api.openai.com";
-/// Keep idle pooled connections only briefly so dead sockets don't linger.
-const POOL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-/// Wall-clock gap after which pooled connections are not trusted (sleep, network change).
-const CLIENT_STALE: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub fn validate_key(key: &str) -> Result<(), String> {
     request(
@@ -67,63 +63,6 @@ fn network_error(error: reqwest::Error) -> String {
     .into()
 }
 
-struct SharedClient {
-    client: reqwest::blocking::Client,
-    last_used: std::time::SystemTime,
-    generation: u64,
-}
-
-static CLIENT: std::sync::Mutex<Option<SharedClient>> = std::sync::Mutex::new(None);
-static CLIENT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-fn client_fresh(last_used: std::time::SystemTime, now: std::time::SystemTime) -> bool {
-    now.duration_since(last_used)
-        .is_ok_and(|age| age <= CLIENT_STALE)
-}
-
-fn shared_client() -> Result<(reqwest::blocking::Client, u64), String> {
-    let now = std::time::SystemTime::now();
-    let mut guard = CLIENT
-        .lock()
-        .map_err(|_| "validation_network_failed".to_string())?;
-    if let Some(shared) = guard.as_mut() {
-        if client_fresh(shared.last_used, now) {
-            shared.last_used = now;
-            return Ok((shared.client.clone(), shared.generation));
-        }
-    }
-    let client = reqwest::blocking::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
-        .user_agent("YapYap/0.1")
-        .build()
-        .map_err(network_error)?;
-    let generation = CLIENT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
-    *guard = Some(SharedClient {
-        client: client.clone(),
-        last_used: now,
-        generation,
-    });
-    Ok((client, generation))
-}
-
-fn touch_shared_client(generation: u64) {
-    if let Ok(mut guard) = CLIENT.lock() {
-        if let Some(shared) = guard.as_mut().filter(|s| s.generation == generation) {
-            shared.last_used = std::time::SystemTime::now();
-        }
-    }
-}
-
-fn drop_shared_client(generation: u64) {
-    if let Ok(mut guard) = CLIENT.lock() {
-        if guard.as_ref().is_some_and(|s| s.generation == generation) {
-            *guard = None;
-        }
-    }
-}
-
 fn request_url(
     url: &str,
     key: &str,
@@ -135,7 +74,13 @@ fn request_url(
     timeout: std::time::Duration,
 ) -> Result<Vec<u8>, String> {
     use std::io::Read;
-    let (client, generation) = shared_client()?;
+    let client = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(timeout)
+        .user_agent("YapYap/0.1")
+        .build()
+        .map_err(network_error)?;
     let method = reqwest::Method::from_bytes(method.as_bytes())
         .map_err(|_| "validation_network_failed".to_string())?;
     let auth = zeroize::Zeroizing::new(format!("Bearer {key}"));
@@ -144,7 +89,6 @@ fn request_url(
     header.set_sensitive(true);
     let mut request = client
         .request(method, url)
-        .timeout(timeout)
         .header(reqwest::header::AUTHORIZATION, header);
     if let Some(value) = content_type {
         request = request.header(reqwest::header::CONTENT_TYPE, value);
@@ -152,13 +96,9 @@ fn request_url(
     if !body.is_empty() {
         request = request.body(body.to_vec());
     }
-    let response = request.send().map_err(|error| {
-        drop_shared_client(generation);
-        network_error(error)
-    })?;
+    let response = request.send().map_err(network_error)?;
     check_status(u32::from(response.status().as_u16()))?;
     if !read_body {
-        touch_shared_client(generation);
         return Ok(Vec::new());
     }
     let mut result = Vec::new();
@@ -166,7 +106,6 @@ fn request_url(
         .take(MAX_RESPONSE_BYTES + 1)
         .read_to_end(&mut result)
         .map_err(|error| {
-            drop_shared_client(generation);
             if error.kind() == std::io::ErrorKind::TimedOut
                 || error
                     .get_ref()
@@ -181,7 +120,6 @@ fn request_url(
     if result.len() as u64 > MAX_RESPONSE_BYTES {
         return Err("transcription_response_too_large".into());
     }
-    touch_shared_client(generation);
     Ok(result)
 }
 
@@ -348,132 +286,6 @@ mod tests {
         );
         peer.join().unwrap();
         assert_eq!(result.unwrap(), b"ok");
-    }
-
-    #[test]
-    fn shared_http_client_reuses_connections_and_sends_key_per_request() {
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/v1/test", listener.local_addr().unwrap());
-        let peer = std::thread::spawn(move || {
-            // Accept only ONE TCP connection for two sequential requests.
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
-                .unwrap();
-            for expected_key in ["sk-fixture-one", "sk-fixture-two"] {
-                let mut request = Vec::new();
-                let mut buf = [0u8; 1024];
-                loop {
-                    let read = stream.read(&mut buf).unwrap();
-                    assert_ne!(read, 0);
-                    request.extend_from_slice(&buf[..read]);
-                    if request.windows(4).any(|w| w == b"\r\n\r\n") {
-                        break;
-                    }
-                }
-                let text = String::from_utf8_lossy(&request).to_lowercase();
-                assert!(text.contains(&format!("authorization: bearer {expected_key}\r\n")));
-                stream
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-                    .unwrap();
-            }
-        });
-        for key in ["sk-fixture-one", "sk-fixture-two"] {
-            let result = request_url(
-                &url,
-                key,
-                "GET",
-                &[],
-                None,
-                validation_status,
-                true,
-                std::time::Duration::from_secs(5),
-            );
-            assert_eq!(result.unwrap(), b"ok");
-        }
-        peer.join().unwrap();
-    }
-
-    #[test]
-    fn client_fresh_rejects_wall_clock_gaps_and_backward_jumps() {
-        let now = std::time::SystemTime::now();
-        assert!(client_fresh(now, now));
-        assert!(client_fresh(now - std::time::Duration::from_secs(10), now));
-        assert!(client_fresh(now - CLIENT_STALE, now));
-        assert!(!client_fresh(
-            now - CLIENT_STALE - std::time::Duration::from_secs(1),
-            now
-        ));
-        assert!(!client_fresh(now + std::time::Duration::from_secs(5), now));
-    }
-
-    #[test]
-    fn shared_http_client_is_replaced_after_timeout_or_network_failure() {
-        let current_gen = || CLIENT.lock().unwrap().as_ref().map(|s| s.generation);
-
-        let (url, peer) = fixture(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
-            std::time::Duration::ZERO,
-        );
-        assert_eq!(
-            request_url(
-                &url,
-                "sk-fixture-only",
-                "GET",
-                &[],
-                None,
-                validation_status,
-                true,
-                std::time::Duration::from_secs(5),
-            )
-            .unwrap(),
-            b"ok"
-        );
-        peer.join().unwrap();
-        let before = current_gen().expect("client cached after success");
-
-        let (slow_url, slow_peer) = fixture(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec(),
-            std::time::Duration::from_millis(250),
-        );
-        assert_eq!(
-            request_url(
-                &slow_url,
-                "sk-fixture-only",
-                "GET",
-                &[],
-                None,
-                validation_status,
-                true,
-                std::time::Duration::from_millis(80),
-            )
-            .unwrap_err(),
-            "validation_timeout"
-        );
-        slow_peer.join().unwrap();
-
-        let (url2, peer2) = fixture(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
-            std::time::Duration::ZERO,
-        );
-        assert_eq!(
-            request_url(
-                &url2,
-                "sk-fixture-only",
-                "GET",
-                &[],
-                None,
-                validation_status,
-                true,
-                std::time::Duration::from_secs(5),
-            )
-            .unwrap(),
-            b"ok"
-        );
-        peer2.join().unwrap();
-        let after = current_gen().expect("fresh client cached after recovery");
-        assert!(after > before, "failed client must be replaced");
     }
     #[test]
     fn validation_distinguishes_auth_permissions_rate_limits_and_provider_failure() {

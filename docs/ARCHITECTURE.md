@@ -59,7 +59,7 @@ OS Hardware / Security / Accessibility        Overlay Webview (overlay.html)
 | Stage | Constant | Model ID | Transport & Key Options |
 | :--- | :--- | :--- | :--- |
 | Live words while speaking | `LIVE_STT` | `gpt-live-transcribe` | `wss://api.openai.com/v1/realtime?intent=transcription`, 24 kHz PCM16, `delay: "low"` |
-| Full-recording transcription | `FINAL_STT` | `gpt-transcribe` | Multipart HTTPS `/v1/audio/transcriptions` from in-memory WAV (shared blocking HTTP client with 30 s idle/staleness cap) |
+| Full-recording transcription | `FINAL_STT` | `gpt-transcribe` | Multipart HTTPS `/v1/audio/transcriptions` from in-memory WAV |
 | Transcript tidy-up | `CLEANUP` | `gpt-6-luna` | HTTPS `/v1/responses`, `service_tier: "fast"`, `reasoning.effort: "none"` |
 | Single-step realtime (Dev build only) | `REALTIME_MINI` / `REALTIME` | `gpt-realtime-2.1-mini` / `gpt-realtime-2.1` | `wss://api.openai.com/v1/realtime?model=…`, 24 kHz PCM16, `output_modalities: ["text"]`, `turn_detection: null`, `reasoning.effort: "minimal"` |
 
