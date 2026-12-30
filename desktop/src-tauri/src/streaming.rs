@@ -2250,4 +2250,537 @@ mod tests {
         .expect("fixed configuration error");
         let _ = timeout(Duration::from_millis(500), socket.close(None)).await;
     }
+
+    // ---- Opt-in realtime API probe & deterministic unit tests ----
+
+    const PROBE_SAMPLE_RATE: u32 = 24_000;
+    const PROBE_BYTES_PER_SEC: usize = PROBE_SAMPLE_RATE as usize * 2;
+    const PROBE_DEFAULT_MAX_USD: f64 = 0.10;
+
+    fn parse_probe_engine(raw: Option<&str>) -> Result<StreamKind, String> {
+        let value = raw.map(str::trim).filter(|s| !s.is_empty());
+        match value {
+            None | Some("realtime-mini") => Ok(StreamKind::RealtimeMini),
+            Some("realtime") => Ok(StreamKind::Realtime),
+            Some(_) => Err("probe_invalid_engine".into()),
+        }
+    }
+
+    fn parse_probe_max_usd(raw: Option<&str>) -> Result<f64, String> {
+        let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(PROBE_DEFAULT_MAX_USD);
+        };
+        let value: f64 = raw
+            .parse()
+            .map_err(|_| "probe_invalid_max_usd".to_string())?;
+        if !value.is_finite() || value <= 0.0 {
+            return Err("probe_invalid_max_usd".into());
+        }
+        Ok(value)
+    }
+
+    fn estimate_realtime_probe_cost_usd(kind: StreamKind, pcm_bytes: usize) -> f64 {
+        let secs = (pcm_bytes as f64 / PROBE_BYTES_PER_SEC as f64).max(1.0);
+        // Cautious audio-length estimate matching the benchmark pricing rates.
+        let audio_in = secs * 12.5;
+        match kind {
+            StreamKind::RealtimeMini => {
+                (audio_in / 1_000_000.0) * 10.0
+                    + (700.0 / 1_000_000.0) * 0.60
+                    + (250.0 / 1_000_000.0) * 2.40
+            }
+            StreamKind::Realtime => {
+                (audio_in / 1_000_000.0) * 32.0
+                    + (700.0 / 1_000_000.0) * 4.00
+                    + (250.0 / 1_000_000.0) * 24.00
+            }
+            StreamKind::Live => (secs / 60.0) * 0.017,
+        }
+    }
+
+    fn parse_pcm16_24k_mono_wav(bytes: &[u8]) -> Result<Vec<u8>, String> {
+        if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+            return Err("probe_invalid_wav".into());
+        }
+        let mut offset = 12usize;
+        let mut fmt_ok = false;
+        let mut data: Option<&[u8]> = None;
+        while offset + 8 <= bytes.len() {
+            let id = &bytes[offset..offset + 4];
+            let size = u32::from_le_bytes(
+                bytes[offset + 4..offset + 8]
+                    .try_into()
+                    .map_err(|_| "probe_invalid_wav".to_string())?,
+            ) as usize;
+            let body_start = offset + 8;
+            let body_end = body_start
+                .checked_add(size)
+                .ok_or_else(|| "probe_invalid_wav".to_string())?;
+            if body_end > bytes.len() {
+                return Err("probe_invalid_wav".into());
+            }
+            let body = &bytes[body_start..body_end];
+            if id == b"fmt " {
+                if body.len() < 16 {
+                    return Err("probe_invalid_wav".into());
+                }
+                let audio_format = u16::from_le_bytes([body[0], body[1]]);
+                let channels = u16::from_le_bytes([body[2], body[3]]);
+                let sample_rate = u32::from_le_bytes([body[4], body[5], body[6], body[7]]);
+                let bits_per_sample = u16::from_le_bytes([body[14], body[15]]);
+                if audio_format != 1
+                    || channels != 1
+                    || sample_rate != PROBE_SAMPLE_RATE
+                    || bits_per_sample != 16
+                {
+                    return Err("probe_unsupported_wav_format".into());
+                }
+                fmt_ok = true;
+            } else if id == b"data" {
+                data = Some(body);
+            }
+            offset = body_end + (size % 2);
+        }
+        let pcm = data.ok_or_else(|| "probe_invalid_wav".to_string())?;
+        if !fmt_ok || pcm.is_empty() || pcm.len() % 2 != 0 {
+            return Err("probe_invalid_wav".into());
+        }
+        Ok(pcm.to_vec())
+    }
+
+    fn samples_to_pcm16(samples: &[f32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(samples.len() * 2);
+        for &sample in samples {
+            let clamped = sample.clamp(-1.0, 1.0);
+            let quantized = (clamped * i16::MAX as f32).round() as i16;
+            out.extend_from_slice(&quantized.to_le_bytes());
+        }
+        out
+    }
+
+    fn pcm16_rms(pcm: &[u8]) -> f64 {
+        let count = pcm.len() / 2;
+        if count == 0 {
+            return 0.0;
+        }
+        let sum_sq: f64 = pcm
+            .chunks_exact(2)
+            .map(|pair| {
+                let v = i16::from_le_bytes([pair[0], pair[1]]) as f64 / i16::MAX as f64;
+                v * v
+            })
+            .sum();
+        (sum_sq / count as f64).sqrt()
+    }
+
+    fn synthetic_low_noise_2s() -> Vec<u8> {
+        let count = PROBE_SAMPLE_RATE as usize * 2;
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut raw = Vec::with_capacity(count);
+        for _ in 0..count {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            // Uniform in [-1.0, 1.0]
+            let unit = (state as f64 / u64::MAX as f64) * 2.0 - 1.0;
+            raw.push(unit);
+        }
+        let rms = (raw.iter().map(|x| x * x).sum::<f64>() / count as f64).sqrt();
+        let scale = 0.01 / rms.max(1e-9);
+        let scaled: Vec<f32> = raw.into_iter().map(|x| (x * scale) as f32).collect();
+        samples_to_pcm16(&scaled)
+    }
+
+    fn synthetic_clicks_2s() -> Vec<u8> {
+        let count = PROBE_SAMPLE_RATE as usize * 2;
+        let mut samples = vec![0.0f32; count];
+        let click_len = (PROBE_SAMPLE_RATE as usize * 3) / 1000; // 3 ms click
+        for start_ms in [300usize, 800, 1300, 1700] {
+            let start = (PROBE_SAMPLE_RATE as usize * start_ms) / 1000;
+            for i in 0..click_len {
+                if start + i < count {
+                    let decay = 1.0 - (i as f32 / click_len as f32);
+                    let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+                    samples[start + i] = sign * 0.25 * decay;
+                }
+            }
+        }
+        samples_to_pcm16(&samples)
+    }
+
+    fn synthetic_hum_200hz_2s() -> Vec<u8> {
+        let count = PROBE_SAMPLE_RATE as usize * 2;
+        let mut samples = Vec::with_capacity(count);
+        for i in 0..count {
+            let t = i as f64 / PROBE_SAMPLE_RATE as f64;
+            let v = (2.0 * std::f64::consts::PI * 200.0 * t).sin() * 0.05;
+            samples.push(v as f32);
+        }
+        samples_to_pcm16(&samples)
+    }
+
+    fn load_realtime_probe_cases(
+        dir: Option<&std::path::Path>,
+    ) -> Result<Vec<(String, Vec<u8>)>, String> {
+        let mut cases = Vec::new();
+        if let Some(folder) = dir {
+            let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(folder)
+                .map_err(|_| "probe_dir_unreadable".to_string())?
+                .filter_map(|entry| entry.ok().map(|e| e.path()))
+                .filter(|path| {
+                    path.is_file()
+                        && path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|ext| {
+                                ext.eq_ignore_ascii_case("pcm") || ext.eq_ignore_ascii_case("wav")
+                            })
+                })
+                .collect();
+            entries.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+            for path in entries {
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("unnamed")
+                    .to_owned();
+                let raw = std::fs::read(&path).map_err(|_| "probe_file_unreadable".to_string())?;
+                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+                let pcm = if ext.eq_ignore_ascii_case("wav") {
+                    parse_pcm16_24k_mono_wav(&raw)?
+                } else {
+                    if raw.is_empty() || raw.len() % 2 != 0 {
+                        return Err("probe_invalid_pcm".into());
+                    }
+                    raw
+                };
+                cases.push((name, pcm));
+            }
+        }
+        cases.push(("synthetic-noise-2s".into(), synthetic_low_noise_2s()));
+        cases.push(("synthetic-clicks-2s".into(), synthetic_clicks_2s()));
+        cases.push(("synthetic-hum-200hz-2s".into(), synthetic_hum_200hz_2s()));
+        Ok(cases)
+    }
+
+    struct ProbeCaseOutcome {
+        text: String,
+        finish_to_completed_ms: u64,
+        estimated_cost_usd: f64,
+    }
+
+    async fn run_realtime_probe_case<S: AsyncRead + AsyncWrite + Unpin>(
+        mut socket: WebSocketStream<S>,
+        kind: StreamKind,
+        pcm: &[u8],
+        pace: bool,
+    ) -> Result<ProbeCaseOutcome, String> {
+        let configured = configure(&mut socket, kind).await?;
+        let (sender, receiver) = mpsc::channel(QUEUE_SIZE);
+        let completed_at = Arc::new(Mutex::new(None::<Instant>));
+        let completed_text = Arc::new(Mutex::new(None::<String>));
+        let completed_at_emit = completed_at.clone();
+        let completed_text_emit = completed_text.clone();
+
+        let setup = Setup {
+            kind,
+            warm: true,
+            requested: Instant::now(),
+            context: configured.clone(),
+            configured: Some(configured),
+            finish_timeout: NETWORK_TIMEOUT,
+        };
+        let chunks: Vec<Vec<u8>> = pcm.chunks(MAX_CHUNK).map(|c| c.to_vec()).collect();
+        let feeder = async {
+            let start = Instant::now();
+            let mut bytes_fed = 0usize;
+            for chunk in chunks {
+                bytes_fed += chunk.len();
+                if pace {
+                    let offset_us = (bytes_fed as u64 * 1_000_000) / PROBE_BYTES_PER_SEC as u64;
+                    tokio::time::sleep_until(start + Duration::from_micros(offset_us)).await;
+                }
+                if sender.send(Input::Audio(chunk)).await.is_err() {
+                    break;
+                }
+            }
+            let finished_at = Instant::now();
+            let _ = sender.send(Input::Finish).await;
+            finished_at
+        };
+        let emit = |event: LiveEvent| {
+            if event.kind == "completed" {
+                *completed_at_emit.lock().unwrap() = Some(Instant::now());
+                *completed_text_emit.lock().unwrap() = event.text.clone();
+            }
+            Ok(())
+        };
+        let runner = stream(socket, receiver, "probe", &emit, setup);
+        let (finished_at, result) = tokio::join!(feeder, runner);
+        result?;
+        let finish_to_completed_ms = completed_at
+            .lock()
+            .unwrap()
+            .map(|at| at.saturating_duration_since(finished_at).as_millis() as u64)
+            .unwrap_or(0);
+        let text = completed_text.lock().unwrap().clone().unwrap_or_default();
+        Ok(ProbeCaseOutcome {
+            text,
+            finish_to_completed_ms,
+            estimated_cost_usd: estimate_realtime_probe_cost_usd(kind, pcm.len()),
+        })
+    }
+
+    #[test]
+    fn realtime_probe_config_audio_loading_synthetics_and_budget_work() {
+        assert_eq!(parse_probe_engine(None).unwrap(), StreamKind::RealtimeMini);
+        assert_eq!(
+            parse_probe_engine(Some("realtime-mini")).unwrap(),
+            StreamKind::RealtimeMini
+        );
+        assert_eq!(
+            parse_probe_engine(Some("realtime")).unwrap(),
+            StreamKind::Realtime
+        );
+        assert!(parse_probe_engine(Some("today")).is_err());
+        assert!(parse_probe_engine(Some("bogus")).is_err());
+
+        assert_eq!(parse_probe_max_usd(None).unwrap(), PROBE_DEFAULT_MAX_USD);
+        assert_eq!(parse_probe_max_usd(Some("0.25")).unwrap(), 0.25);
+        assert!(parse_probe_max_usd(Some("0")).is_err());
+        assert!(parse_probe_max_usd(Some("-0.5")).is_err());
+        assert!(parse_probe_max_usd(Some("NaN")).is_err());
+
+        // Built-in synthetic cases: exact 2 s length and expected signal characteristics.
+        let noise = synthetic_low_noise_2s();
+        assert_eq!(noise.len(), PROBE_BYTES_PER_SEC * 2);
+        let noise_rms = pcm16_rms(&noise);
+        assert!(
+            (0.009..=0.011).contains(&noise_rms),
+            "noise rms was {noise_rms}"
+        );
+        let clicks = synthetic_clicks_2s();
+        assert_eq!(clicks.len(), PROBE_BYTES_PER_SEC * 2);
+        assert!(pcm16_rms(&clicks) > 0.005);
+        let hum = synthetic_hum_200hz_2s();
+        assert_eq!(hum.len(), PROBE_BYTES_PER_SEC * 2);
+        let hum_rms = pcm16_rms(&hum);
+        assert!((0.03..=0.04).contains(&hum_rms), "hum rms was {hum_rms}");
+
+        // Folder loading: accepts both .pcm and .wav (including extra chunks), ignores others.
+        let make_wav = |sample_rate: u32, channels: u16, pcm: &[u8]| {
+            let mut wav = Vec::new();
+            let block_align = channels * 2;
+            let byte_rate = sample_rate * u32::from(block_align);
+            let riff_size = (4 + 24 + 12 + 8 + pcm.len()) as u32;
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&riff_size.to_le_bytes());
+            wav.extend_from_slice(b"WAVE");
+            wav.extend_from_slice(b"fmt ");
+            wav.extend_from_slice(&16u32.to_le_bytes());
+            wav.extend_from_slice(&1u16.to_le_bytes());
+            wav.extend_from_slice(&channels.to_le_bytes());
+            wav.extend_from_slice(&sample_rate.to_le_bytes());
+            wav.extend_from_slice(&byte_rate.to_le_bytes());
+            wav.extend_from_slice(&block_align.to_le_bytes());
+            wav.extend_from_slice(&16u16.to_le_bytes());
+            wav.extend_from_slice(b"JUNK");
+            wav.extend_from_slice(&4u32.to_le_bytes());
+            wav.extend_from_slice(&[0u8; 4]);
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+            wav.extend_from_slice(pcm);
+            wav
+        };
+        assert!(parse_pcm16_24k_mono_wav(&make_wav(16_000, 1, &[0; 16])).is_err());
+        assert!(parse_pcm16_24k_mono_wav(&make_wav(24_000, 2, &[0; 16])).is_err());
+        assert!(parse_pcm16_24k_mono_wav(b"not a wav").is_err());
+
+        let dir = std::env::temp_dir().join(format!(
+            "yapyap-rt-probe-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sample_pcm = vec![1u8, 0, 2, 0, 3, 0, 4, 0];
+        std::fs::write(dir.join("a.pcm"), &sample_pcm).unwrap();
+        std::fs::write(dir.join("b.wav"), make_wav(24_000, 1, &sample_pcm)).unwrap();
+        std::fs::write(dir.join("ignore.txt"), b"hello").unwrap();
+
+        let cases = load_realtime_probe_cases(Some(&dir)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let names: Vec<&str> = cases.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "a.pcm",
+                "b.wav",
+                "synthetic-noise-2s",
+                "synthetic-clicks-2s",
+                "synthetic-hum-200hz-2s"
+            ]
+        );
+        assert_eq!(cases[0].1, sample_pcm);
+        assert_eq!(cases[1].1, sample_pcm);
+
+        // Cost & spending cap stop before exceeding limit.
+        let mini_2s = estimate_realtime_probe_cost_usd(StreamKind::RealtimeMini, noise.len());
+        let full_2s = estimate_realtime_probe_cost_usd(StreamKind::Realtime, noise.len());
+        assert!(mini_2s > 0.0 && full_2s > mini_2s);
+        let max_usd = full_2s * 2.5;
+        let mut spent = 0.0;
+        let mut ran = 0;
+        for (_, pcm) in &cases[2..] {
+            let est = estimate_realtime_probe_cost_usd(StreamKind::Realtime, pcm.len());
+            if spent + est > max_usd {
+                break;
+            }
+            spent += est;
+            ran += 1;
+        }
+        assert_eq!(ran, 2);
+        assert!(spent <= max_usd);
+    }
+
+    #[tokio::test]
+    async fn realtime_probe_runner_drives_configure_chunked_stream_and_validation() {
+        for (reply, expected) in [("Hello world.", "Hello world."), ("[no speech]", "")] {
+            let (client, mut server) = sockets().await;
+            let pcm = vec![7u8; MAX_CHUNK * 2 + 1_200];
+            let pcm_len = pcm.len();
+            let server_task = tokio::spawn(async move {
+                // 1. configure sends session.update
+                let cfg: Value =
+                    serde_json::from_str(server.next().await.unwrap().unwrap().to_text().unwrap())
+                        .unwrap();
+                assert_eq!(cfg["type"], "session.update");
+                assert_eq!(cfg["session"]["type"], "realtime");
+                server
+                    .send(Message::Text(
+                        json!({"type": "session.updated"}).to_string().into(),
+                    ))
+                    .await
+                    .unwrap();
+
+                // 2. stream sends 3 audio chunks (9600, 9600, 1200) without reconfiguring
+                let mut total_audio = 0usize;
+                for _ in 0..3 {
+                    let msg: Value = serde_json::from_str(
+                        server.next().await.unwrap().unwrap().to_text().unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(msg["type"], "input_audio_buffer.append");
+                    total_audio += STANDARD
+                        .decode(msg["audio"].as_str().unwrap())
+                        .unwrap()
+                        .len();
+                }
+                assert_eq!(total_audio, pcm_len);
+
+                // 3. commit + response.create
+                let commit: Value =
+                    serde_json::from_str(server.next().await.unwrap().unwrap().to_text().unwrap())
+                        .unwrap();
+                assert_eq!(commit["type"], "input_audio_buffer.commit");
+                let create: Value =
+                    serde_json::from_str(server.next().await.unwrap().unwrap().to_text().unwrap())
+                        .unwrap();
+                assert_eq!(create["type"], "response.create");
+
+                server
+                    .send(Message::Text(
+                        json!({
+                            "type": "response.done",
+                            "response": {
+                                "status": "completed",
+                                "output": [{
+                                    "type": "message",
+                                    "role": "assistant",
+                                    "content": [{"type": "output_text", "text": reply}]
+                                }]
+                            }
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await
+                    .unwrap();
+                let _ = server.next().await;
+            });
+
+            let outcome = run_realtime_probe_case(client, StreamKind::RealtimeMini, &pcm, false)
+                .await
+                .unwrap();
+            server_task.await.unwrap();
+            assert_eq!(outcome.text, expected);
+            assert!(outcome.estimated_cost_usd > 0.0);
+        }
+    }
+
+    /// Opt-in real-API check driving the production `connect` -> `configure` ->
+    /// `stream` -> `validate_realtime_reply` path for synthetic 24 kHz mono PCM16 audio.
+    ///
+    /// Environment variables:
+    /// - `YAPYAP_REALTIME_ENGINE`: `realtime-mini` (default) or `realtime`
+    /// - `YAPYAP_REALTIME_DIR`: optional folder of synthetic `.pcm`/`.wav` files (24 kHz mono PCM16)
+    /// - `YAPYAP_REALTIME_MAX_USD`: optional spending cap in USD (default `0.10`)
+    ///
+    /// `cargo test --lib realtime_api_probe -- --ignored --nocapture`
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "Real OpenAI realtime connections with the saved key and synthetic audio; incurs API cost"]
+    async fn realtime_api_probe() {
+        let engine_raw = std::env::var("YAPYAP_REALTIME_ENGINE").ok();
+        let kind = parse_probe_engine(engine_raw.as_deref()).expect("valid YAPYAP_REALTIME_ENGINE");
+        let max_usd = parse_probe_max_usd(std::env::var("YAPYAP_REALTIME_MAX_USD").ok().as_deref())
+            .expect("valid YAPYAP_REALTIME_MAX_USD");
+        let dir = std::env::var("YAPYAP_REALTIME_DIR")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from);
+        let cases = load_realtime_probe_cases(dir.as_deref()).expect("load synthetic audio cases");
+
+        let mut spent_usd = 0.0;
+        for (name, pcm) in cases {
+            let est_usd = estimate_realtime_probe_cost_usd(kind, pcm.len());
+            if spent_usd + est_usd > max_usd {
+                println!(
+                    "REALTIME_PROBE {}",
+                    json!({
+                        "stopped": "budget_limit",
+                        "nextCase": name,
+                        "spentUsd": (spent_usd * 1_000_000.0).round() / 1_000_000.0,
+                        "maxUsd": max_usd
+                    })
+                );
+                break;
+            }
+            spent_usd += est_usd;
+            let socket = OpenAiStreamingSTT
+                .connect(kind)
+                .await
+                .expect("realtime connect failed with fixed code");
+            let outcome = run_realtime_probe_case(socket, kind, &pcm, true)
+                .await
+                .expect("realtime stream failed with fixed code");
+            println!(
+                "REALTIME_PROBE {}",
+                json!({
+                    "case": name,
+                    "engine": match kind {
+                        StreamKind::RealtimeMini => "realtime-mini",
+                        StreamKind::Realtime => "realtime",
+                        StreamKind::Live => "today",
+                    },
+                    "audioSeconds": pcm.len() as f64 / PROBE_BYTES_PER_SEC as f64,
+                    "finishToCompletedMs": outcome.finish_to_completed_ms,
+                    "estimatedCostUsd": (outcome.estimated_cost_usd * 1_000_000.0).round() / 1_000_000.0,
+                    "text": outcome.text
+                })
+            );
+        }
+    }
 }

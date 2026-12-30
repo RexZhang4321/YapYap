@@ -78,7 +78,7 @@ test("Dev tab appears last in dev builds, persists speech model, warns when Tidy
   await button(page, "Dev").click();
   const rows = page.locator(".rows li");
   await expect(rows).toHaveCount(2);
-  await expect(rows.nth(0)).toContainText("Today's models");
+  await expect(rows.nth(0)).toContainText("GPT Realtime 2.1 mini");
   await expect(rows.nth(0)).toContainText("fell back to today's models");
   await expect(rows.nth(1)).toContainText("GPT Realtime 2.1 mini");
   await expect(rows.nth(1)).toContainText("tidied");

@@ -1678,7 +1678,7 @@ test("realtime failure, timeout, empty, [no speech] (empty), and invalid reply f
     assert.deepEqual(w.native.pasted, ["Live fallback."], `live fallback: ${label}`);
     assert.equal(w.native.count("tidy"), 1, `live fallback tidied: ${label}`);
     assert.equal(w.native.count("transcribe"), 0, `no upload needed: ${label}`);
-    assert.equal(w.app.dictations.last.engine, "today");
+    assert.equal(w.app.dictations.last.engine, "realtime-mini");
     assert.equal(w.app.dictations.last.fallback, true);
 
     // When live words are off (or empty), fall back to full-recording upload.
@@ -1692,7 +1692,7 @@ test("realtime failure, timeout, empty, [no speech] (empty), and invalid reply f
     if (label === "timeout") await w2.clock.advance(2600);
     assert.deepEqual(w2.native.pasted, ["Uploaded recording."], `upload fallback: ${label}`);
     assert.equal(w2.native.count("transcribe"), 1, `upload called: ${label}`);
-    assert.equal(w2.app.dictations.last.engine, "today");
+    assert.equal(w2.app.dictations.last.engine, "realtime");
     assert.equal(w2.app.dictations.last.fallback, true);
   }
 });
@@ -1861,4 +1861,81 @@ test("recent timings track only the newest five pasted dictations", async () => 
   }
   assert.equal(w.app.dictations.recent.length, 5);
   assert.ok(w.app.dictations.recent.every((t) => t.engine === "realtime-mini" && t.fallback === false));
+});
+
+test("realtime quiet timeout under check=never is short when live words are on, long only when it is the only way", async () => {
+  // With showWords on and check=never, realtime times out after QUIET_MS (2.5 s)
+  // and falls back to live words, which still gets QUIET_ONLY_WAY_MS (8 s).
+  const withLive = await open({
+    dev: true,
+    preferences: {
+      welcomed: true,
+      engine: "realtime-mini",
+      showWords: true,
+      check: "never",
+      tidy: true,
+    },
+  });
+  let liveId;
+  withLive.native.reply("live.finish", (id) => {
+    if (withLive.native.streamEngines.get(id) === "today") liveId = id;
+  });
+  await withLive.talk();
+  await withLive.clock.advance(2600);
+  // Realtime timed out at 2.5 s, while live is still waiting up to 8 s.
+  assert.deepEqual(withLive.native.pasted, []);
+  assert.equal(withLive.app.dictations.kept.length, 0);
+  await withLive.clock.advance(3000); // 5.6 s total: live still hasn't timed out.
+  assert.equal(withLive.app.dictations.kept.length, 0);
+  withLive.native.finishWords(liveId, "Live rescued it.");
+  await settle();
+  assert.deepEqual(withLive.native.pasted, ["Live rescued it."]);
+  assert.equal(withLive.app.dictations.last.engine, "realtime-mini");
+  assert.equal(withLive.app.dictations.last.fallback, true);
+
+  // Without live words and check=never, realtime is the only way and gets 8 s.
+  const onlyWay = await open({
+    dev: true,
+    preferences: {
+      welcomed: true,
+      engine: "realtime-mini",
+      showWords: false,
+      check: "never",
+      tidy: true,
+    },
+  });
+  let rtId;
+  onlyWay.native.reply("live.finish", (id) => {
+    rtId = id;
+  });
+  await onlyWay.talk();
+  await onlyWay.clock.advance(3000);
+  assert.equal(onlyWay.app.dictations.kept.length, 0, "still waiting past 2.5 s");
+  onlyWay.native.finishWords(rtId, "Arrived after three seconds.");
+  await settle();
+  assert.deepEqual(onlyWay.native.pasted, ["Arrived after three seconds."]);
+  assert.equal(onlyWay.app.dictations.last.engine, "realtime-mini");
+  assert.equal(onlyWay.app.dictations.last.fallback, false);
+
+  // Still times out at 8 s if realtime stays silent with no live stream.
+  const silentOnlyWay = await open({
+    dev: true,
+    preferences: {
+      welcomed: true,
+      engine: "realtime-mini",
+      showWords: false,
+      check: "never",
+      tidy: true,
+    },
+  });
+  silentOnlyWay.native.reply("live.finish", () => {});
+  await silentOnlyWay.talk();
+  await silentOnlyWay.clock.advance(7900);
+  assert.equal(silentOnlyWay.app.dictations.kept.length, 0);
+  await silentOnlyWay.clock.advance(200);
+  assert.deepEqual(
+    silentOnlyWay.app.dictations.kept.map((k) => k.code),
+    ["live_timeout"],
+  );
+  assert.equal(silentOnlyWay.native.count("transcribe"), 0);
 });

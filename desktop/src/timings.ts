@@ -13,7 +13,7 @@ export class Timings {
   readonly steps: StepTime[] = [];
   /** From letting go to the paste. Null when nothing was pasted. */
   total: number | null = null;
-  /** Which speech engine produced the final text. */
+  /** Which speech engine was chosen for this dictation. */
   engine: Engine = "today";
   /** Whether a realtime choice fell back to today's models. */
   fallback = false;

@@ -247,11 +247,13 @@ export class Dictation {
         this.check(attempt);
         return { kind: "nothing" };
       }
-      const quietMs = check === "never" ? QUIET_ONLY_WAY_MS : QUIET_MS;
+      const liveQuietMs = check === "never" ? QUIET_ONLY_WAY_MS : QUIET_MS;
+      const realtimeQuietMs =
+        !live && check === "never" ? QUIET_ONLY_WAY_MS : QUIET_MS;
       const livePromise: Promise<
         { ok: true; words: string } | { ok: false; code: string }
       > | null = live
-        ? live.finish(quietMs).then(
+        ? live.finish(liveQuietMs).then(
             (words) => ({ ok: true as const, words }),
             (code: unknown) => ({ ok: false as const, code: String(code) }),
           )
@@ -259,7 +261,7 @@ export class Dictation {
 
       let realtimeProblem: string | null = null;
       try {
-        const reply = await realtime.finish(quietMs);
+        const reply = await realtime.finish(realtimeQuietMs);
         this.check(attempt);
         timings.mark("realtime");
         const trimmed = reply.trim();
@@ -289,7 +291,7 @@ export class Dictation {
         return { kind: "trouble", code: realtimeProblem };
       }
 
-      timings.engine = "today";
+      timings.engine = this.effectiveEngine;
       timings.fallback = true;
       let problem: string | null = realtimeProblem;
       if (livePromise) {
