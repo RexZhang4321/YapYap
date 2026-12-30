@@ -212,6 +212,7 @@ pub fn classify(app_id: &str) -> &'static str {
         "kiro.exe",
         "neovide.exe",
         "arduino ide.exe",
+        "antigravity ide.exe",
         "devenv.exe",
         "idea64.exe",
         "pycharm64.exe",
@@ -912,6 +913,7 @@ mod tests {
         assert_eq!(classify("com.neovide.neovide"), "code");
         assert_eq!(classify("Arduino IDE.exe"), "code");
         assert_eq!(classify("cc.arduino.IDE2"), "code");
+        assert_eq!(classify("Antigravity IDE.exe"), "code");
         assert_eq!(classify("com.jetbrains.intellij"), "code");
         assert_eq!(classify("windowsterminal.exe"), "terminal");
         assert_eq!(classify("com.googlecode.iterm2"), "terminal");

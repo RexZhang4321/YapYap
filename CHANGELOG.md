@@ -12,6 +12,7 @@ All notable changes to YapYap are recorded here. The format follows [Keep a Chan
 ### Fixed
 
 - Each dictation now checks the app in front once and keeps that same app context across live words, full-recording uploads, retries and cleanup, instead of picking up the previous or next dictation's app when switching quickly. Turning **Match the app I'm in** off also takes effect right away for retries and cleanup.
+- Pressing Esc while YapYap was still waiting for the live words could still send the cancelled recording to OpenAI. Nothing new is sent after Esc now.
 
 ## [0.3.0] — 2026-12-26
 
