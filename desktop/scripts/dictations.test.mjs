@@ -700,8 +700,37 @@ test("tidying matches the app in front, and learned words are applied first", as
   w.native.reply("appProfile", "chat");
   w.native.reply("personalize", (text) => text.replace("tari", "Tauri"));
   await w.talk("um open tari");
+  const [personalized] = w.native.calls.filter((item) => item.name === "personalize");
+  assert.deepEqual(personalized.args, ["um open tari", "chat"]);
   const [call] = w.native.calls.filter((item) => item.name === "tidy");
   assert.deepEqual(call.args, ["um open Tauri", "chat"]);
+});
+
+test("overlapping dictations each personalize and tidy with their own app profile", async () => {
+  const w = await open();
+  const waiting = [];
+  w.native.reply("live.finish", (id) => void waiting.push(id));
+  const profiles = ["assistant", "chat"];
+  w.native.reply("appProfile", () => profiles.shift());
+  await w.talk();
+  await w.talk();
+  w.native.finishWords(waiting[1], "um check typescript");
+  w.native.finishWords(waiting[0], "um check typescript");
+  await settle();
+  const personalized = w.native.calls
+    .filter((item) => item.name === "personalize")
+    .map((item) => item.args);
+  assert.deepEqual(personalized, [
+    ["um check typescript", "chat"],
+    ["um check typescript", "assistant"],
+  ]);
+  const tidied = w.native.calls
+    .filter((item) => item.name === "tidy")
+    .map((item) => item.args);
+  assert.deepEqual(tidied, [
+    ["um check typescript", "chat"],
+    ["um check typescript", "assistant"],
+  ]);
 });
 
 test("a busy connection to OpenAI is tried again for a while", async () => {

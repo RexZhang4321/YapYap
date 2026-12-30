@@ -116,10 +116,11 @@ export const native: Native = {
     },
     transcribe: async (wav) => invoke("transcribe_recording", await raw(wav)),
     tidy: (text, profile) => invoke("cleanup_transcript", { text, profile }),
-    async personalize(text) {
+    async personalize(text, profile) {
       try {
         const result = await invoke<unknown>("personalize_transcript", {
           text,
+          profile,
         });
         return typeof result === "string" && result.trim() ? result : text;
       } catch {

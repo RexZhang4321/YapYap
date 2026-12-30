@@ -125,17 +125,16 @@ fn worker(state: &LiveState, id: &str) -> Result<Arc<Worker>, String> {
         .ok_or_else(|| "live_stale_stream".into())
 }
 
-#[tauri::command]
-pub fn start_live_stream(
+fn prepare_live_start(
     stream_id: String,
-    events: Channel<LiveEvent>,
-    state: tauri::State<'_, LiveState>,
-) -> Result<(), String> {
+    state: &LiveState,
+    refresh_profile: impl FnOnce(),
+) -> Result<(Arc<Worker>, mpsc::Receiver<Input>, watch::Receiver<bool>), String> {
     if !valid_id(&stream_id) {
         return Err("live_stale_stream".into());
     }
     let (sender, receiver) = mpsc::channel(QUEUE_SIZE);
-    let (cancel, mut cancelled) = watch::channel(false);
+    let (cancel, cancelled) = watch::channel(false);
     let worker = Arc::new(Worker {
         id: stream_id,
         sender,
@@ -145,6 +144,22 @@ pub fn start_live_stream(
         done: Notify::new(),
     });
     state.open(worker.clone())?;
+    refresh_profile();
+    Ok((worker, receiver, cancelled))
+}
+
+#[tauri::command]
+pub fn start_live_stream(
+    stream_id: String,
+    events: Channel<LiveEvent>,
+    state: tauri::State<'_, LiveState>,
+) -> Result<(), String> {
+    // Refresh the active app profile synchronously before spawning so the
+    // worker's `configuration()` reflects this dictation's app even if
+    // `capture_dictation_context` has not run yet.
+    let (worker, receiver, mut cancelled) = prepare_live_start(stream_id, &state, || {
+        crate::personalization::refresh_profile();
+    })?;
     ACTIVE.fetch_add(1, Ordering::AcqRel);
     tauri::async_runtime::spawn(async move {
         let id = worker.id.clone();
@@ -756,6 +771,54 @@ mod tests {
         assert_eq!(value["session"]["audio"]["input"]["format"]["rate"], 24_000);
         assert!(value["session"]["audio"]["input"]["turn_detection"].is_null());
     }
+    #[test]
+    fn start_refreshes_app_profile_before_worker_reads_configuration() {
+        let state = LiveState::default();
+        let mut store = crate::personalization::Store::for_test(
+            crate::personalization::Personalization::default(),
+            Some("chat"),
+        );
+        // Without the synchronous refresh during start, the worker would read
+        // the previous dictation's ("chat") profile instead of the current app.
+        let stale: Value =
+            serde_json::from_str(configuration_with(&store.hints()).to_text().unwrap()).unwrap();
+        assert_eq!(
+            stale["session"]["audio"]["input"]["transcription"]["prompt"],
+            "A short, casual chat message."
+        );
+
+        prepare_live_start("s-current".into(), &state, || {
+            store.refresh_profile(|| Some("t3 code (beta).exe".into()));
+        })
+        .unwrap();
+
+        let fresh: Value =
+            serde_json::from_str(configuration_with(&store.hints()).to_text().unwrap()).unwrap();
+        let t = &fresh["session"]["audio"]["input"]["transcription"];
+        assert!(t["prompt"].as_str().unwrap().contains("AI assistant"));
+        assert!(t["keywords"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k == "TypeScript"));
+
+        // Invalid stream ids and duplicate ids must not clobber the active profile.
+        let mut touched = false;
+        assert_eq!(
+            prepare_live_start("bad id!".into(), &state, || touched = true)
+                .err()
+                .as_deref(),
+            Some("live_stale_stream")
+        );
+        assert_eq!(
+            prepare_live_start("s-current".into(), &state, || touched = true)
+                .err()
+                .as_deref(),
+            Some("live_busy")
+        );
+        assert!(!touched);
+    }
+
     #[test]
     fn configuration_sends_personal_hints_only_when_present() {
         let empty: Value =
