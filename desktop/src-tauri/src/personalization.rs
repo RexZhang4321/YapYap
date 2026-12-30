@@ -1004,13 +1004,18 @@ fn apply_personalization_save(
 ) -> Result<Personalization, String> {
     let sanitized = sanitize(data);
     let turning_off = !sanitized.screen_words;
-    store.data = sanitized;
+    let previous = std::mem::replace(&mut store.data, sanitized);
     // Clear and revoke screen words BEFORE persisting to disk so a failed file
     // write can never leave previously collected words behind.
     if turning_off {
         on_disable_screen_words();
     }
-    persist(store)?;
+    if let Err(error) = persist(store) {
+        // What wasn't saved doesn't take effect, except that off stays off.
+        store.data = previous;
+        store.data.screen_words &= !turning_off;
+        return Err(error);
+    }
     Ok(store.data.clone())
 }
 
@@ -1502,7 +1507,7 @@ mod tests {
     }
 
     #[test]
-    fn disabling_screen_words_revokes_even_if_disk_persist_fails() {
+    fn a_failed_save_changes_nothing_but_still_switches_screen_words_off() {
         // Point `path` at a non-existent/invalid path where renaming fails so
         // `persist` returns Err, and verify `on_disable_screen_words` STILL ran first.
         let tmp_dir =
@@ -1511,23 +1516,24 @@ mod tests {
         // A directory at `path` makes `fs::rename(tmp, path)` fail on Windows & Unix.
         let blocking_dir = tmp_dir.join("personalization.json");
         let _ = std::fs::create_dir_all(&blocking_dir);
-        let mut store = Store {
-            path: Some(blocking_dir.clone()),
-            data: Personalization::default(),
-            profile: None,
-        };
-        let mut disabled_called = false;
-        let mut off = Personalization::default();
-        off.screen_words = false;
-        let result = apply_personalization_save(&mut store, off, || {
-            disabled_called = true;
-        });
-        assert!(result.is_err(), "persist should fail against a directory");
-        assert!(
-            disabled_called,
-            "screen words must be cleared and revoked before persist"
-        );
-        assert!(!store.data.screen_words);
+        // Screen words before and as asked for; the other switch goes off.
+        for (before, asked) in [(true, false), (false, true)] {
+            let mut data = Personalization::default();
+            data.screen_words = before;
+            let mut store = Store {
+                path: Some(blocking_dir.clone()),
+                data: data.clone(),
+                profile: None,
+            };
+            data.screen_words = asked;
+            data.app_context = false;
+            let mut revoked = false;
+            let result = apply_personalization_save(&mut store, data, || revoked = true);
+            assert!(result.is_err(), "persist should fail against a directory");
+            assert_eq!(revoked, !asked);
+            assert!(!store.data.screen_words);
+            assert!(store.data.app_context, "unsaved changes are undone");
+        }
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
