@@ -3,12 +3,12 @@ import test from "node:test";
 import { LiveTranscription, MAX_LIVE_QUEUE_BYTES } from "../src/liveTranscription.ts";
 import { FakeClock, settle } from "./fakes.mjs";
 
-function setup(overrides = {}) {
+function setup(overrides = {}, profile = Promise.resolve("general")) {
   const calls = [];
   const clock = new FakeClock();
   let receive;
   const provider = {
-    async start(id, events) { calls.push(["start", id]); receive = events; },
+    async start(id, events, kind) { calls.push(["start", id, kind]); receive = events; },
     async append(id, audio) { calls.push(["append", id, audio]); },
     async finish(id) { calls.push(["finish", id]); },
     async cancel(id) { calls.push(["cancel", id]); },
@@ -16,7 +16,7 @@ function setup(overrides = {}) {
     ...overrides,
   };
   let changes = 0;
-  const live = new LiveTranscription(provider, () => changes++, clock, () => "one");
+  const live = new LiveTranscription(provider, () => changes++, clock, profile, () => "one");
   return {
     live, calls, clock,
     changes: () => changes,
@@ -120,6 +120,7 @@ test("audio pushed while the last piece is being sent isn't forgotten", async ()
 test("a connection that never opens doesn't collect sound without end", async () => {
   let connect;
   const s = setup({ start: () => new Promise((resolve) => (connect = resolve)) });
+  await settle();
   for (let i = 0; i <= MAX_LIVE_QUEUE_BYTES / 8000; i++) s.live.push(new Uint8Array(8000));
   assert.equal(s.live.state, "failed");
   assert.equal(s.live.errorCode, "live_backlog");
@@ -179,4 +180,34 @@ test("how quickly it started is measured from the key press", async () => {
   assert.equal(s.live.startup.firstWords, null, "blanks aren't words");
   s.event({ kind: "delta", itemId: "a", text: "Hi" });
   assert.deepEqual(s.live.startup, { connected: 150, warm: true, firstWords: 600 });
+});
+
+test("cancelling or failing before the app profile arrives never starts a live session", async () => {
+  for (const stop of [(live) => live.cancel(), (live) => live.fail("live_audio_invalid")]) {
+    const profile = Promise.withResolvers();
+    const s = setup({}, profile.promise);
+    s.live.push(new Uint8Array(100));
+    stop(s.live);
+    profile.resolve("assistant");
+    await settle();
+    assert.deepEqual(s.calls, []);
+  }
+});
+
+test("finishing before the app profile arrives still sends queued audio and returns words", async () => {
+  const profile = Promise.withResolvers();
+  const s = setup({}, profile.promise);
+  s.live.push(new Uint8Array(100));
+  let words;
+  const done = s.live.finish(2500).then((text) => (words = text));
+  await settle();
+  assert.deepEqual(s.calls, []);
+  profile.resolve("assistant");
+  await settle();
+  assert.deepEqual(s.names(), ["start", "append", "finish"]);
+  assert.equal(s.calls[0][2], "assistant");
+  s.event({ kind: "completed", itemId: "a", text: "Hello." });
+  s.event({ kind: "closed" });
+  await done;
+  assert.equal(words, "Hello.");
 });

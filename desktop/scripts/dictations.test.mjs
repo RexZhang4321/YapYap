@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { PROFILE_PATIENCE } from "../src/dictation.ts";
 import { DONE_MS, ESCAPE_MS, STALLED_MS, STILL_WORKING_MS } from "../src/dictations.ts";
 import { defaultPreferences } from "../src/preferences.ts";
 import { open, room, settle } from "./fakes.mjs";
@@ -710,7 +711,7 @@ test("overlapping full-recording fallbacks keep each dictation's own app profile
   w.native.reply("live.finish", (id) => void waiting.push(id));
   const profiles = ["chat", "assistant"];
   w.native.reply("appProfile", () => profiles.shift());
-  w.native.reply("transcribe", (_wav, profile) => `from ${profile}`);
+  w.native.reply("transcribe", (_wav, profile) => `um from ${profile}`);
 
   // Start A in chat; before A falls back to WAV, start B in assistant.
   await w.talk();
@@ -727,11 +728,19 @@ test("overlapping full-recording fallbacks keep each dictation's own app profile
   });
   await settle();
 
-  const uploads = w.native.calls
-    .filter((item) => item.name === "transcribe")
-    .map((item) => item.args[1]);
-  assert.deepEqual(uploads, ["chat", "assistant"]);
-  assert.deepEqual(w.native.pasted, ["from chat", "from assistant"]);
+  assert.deepEqual(
+    w.native.calls.filter((item) => item.name === "live.start").map((item) => item.args[2]),
+    ["chat", "assistant"],
+  );
+  assert.deepEqual(
+    w.native.calls.filter((item) => item.name === "transcribe").map((item) => item.args[1]),
+    ["chat", "assistant"],
+  );
+  assert.deepEqual(
+    w.native.calls.filter((item) => item.name === "tidy").map((item) => item.args[1]),
+    ["chat", "assistant"],
+  );
+  assert.deepEqual(w.native.pasted, ["um from chat", "um from assistant"]);
 });
 
 test("retrying a kept recording uses its original app profile after dictating elsewhere", async () => {
@@ -754,6 +763,92 @@ test("retrying a kept recording uses its original app profile after dictating el
   assert.deepEqual(
     w.app.dictations.entries.map((entry) => entry.text).sort(),
     ["recorded in assistant", "recorded in chat"],
+  );
+});
+
+test("a dictation captures the app profile once and shares it across live, upload, retry and cleanup", async () => {
+  const w = await open();
+  const frontmost = ["chat", "assistant", "docs"];
+  w.native.reply("appProfile", () => frontmost.shift());
+  w.native.fail("live.finish", "live_disconnected");
+  w.native.fail("transcribe", "transcription_network_failed");
+
+  await w.talk();
+  w.native.reply("transcribe", () => "um hello there");
+  await w.app.dictations.retry();
+  await settle();
+
+  assert.equal(w.native.count("appProfile"), 1);
+  assert.deepEqual(
+    w.native.calls.filter((item) => item.name === "live.start").map((item) => item.args[2]),
+    ["chat"],
+  );
+  assert.deepEqual(
+    w.native.calls.filter((item) => item.name === "transcribe").map((item) => item.args[1]),
+    ["chat", "chat"],
+  );
+  assert.deepEqual(
+    w.native.calls.filter((item) => item.name === "tidy").map((item) => item.args[1]),
+    ["chat"],
+  );
+});
+
+test("cancelling before the app profile arrives never starts a live session", async () => {
+  const w = await open();
+  const profile = w.native.hold("appProfile");
+  await w.press();
+  await w.press("Escape");
+  profile.answer("assistant");
+  await settle();
+  assert.equal(w.native.count("live.start"), 0);
+  assert.equal(w.native.count("live.cancel"), 0);
+});
+
+test("releasing before the app profile arrives still delivers the live words", async () => {
+  const w = await open({ preferences: { welcomed: true, talk: "tap" } });
+  const profile = w.native.hold("appProfile");
+  await w.press();
+  await w.release();
+  await w.speak(0.1);
+  await w.press();
+  await w.release();
+  assert.equal(w.native.count("live.start"), 0);
+  profile.answer("assistant");
+  await settle();
+  assert.deepEqual(
+    w.native.calls.filter((item) => item.name === "live.start").map((item) => item.args[2]),
+    ["assistant"],
+  );
+  assert.deepEqual(w.native.pasted, ["Let's meet at ten."]);
+});
+
+test("a slow app profile falls back to general for every stage, even if the real answer arrives late", async () => {
+  const w = await open();
+  const profile = w.native.hold("appProfile");
+  w.native.fail("live.finish", "live_disconnected");
+  w.native.fail("transcribe", "transcription_network_failed");
+
+  await w.press();
+  await w.clock.advance(PROFILE_PATIENCE + 1);
+  assert.deepEqual(
+    w.native.calls.filter((item) => item.name === "live.start").map((item) => item.args[2]),
+    ["general"],
+  );
+  // Real answer arrives after the limit; later stages must still use "general".
+  profile.answer("assistant");
+  await w.speak();
+  await w.release();
+  w.native.reply("transcribe", () => "um hello there");
+  await w.app.dictations.retry();
+  await settle();
+
+  assert.deepEqual(
+    w.native.calls.filter((item) => item.name === "transcribe").map((item) => item.args[1]),
+    ["general", "general"],
+  );
+  assert.deepEqual(
+    w.native.calls.filter((item) => item.name === "tidy").map((item) => item.args[1]),
+    ["general"],
   );
 });
 

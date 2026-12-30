@@ -40,6 +40,7 @@ const TRANSCRIPTION_PATIENCE = 100_000;
 const BUSY_PATIENCE = 60_000;
 const BUSY_RETRY = 700;
 const TIDY_PATIENCE = 10_000;
+export const PROFILE_PATIENCE = 250;
 const MAX_WORDS = 1024 * 1024;
 const MAX_TIDIED_BYTES = 64 * 1024;
 
@@ -96,11 +97,21 @@ export class Dictation {
       gap: (code) => this.live?.fail(code),
       ended: reports.ended,
     });
+    this.profile = within(
+      clock,
+      PROFILE_PATIENCE,
+      services.appProfile(),
+      "profile_timeout",
+    ).catch(() => "general");
     this.live =
       preferences.showWords || preferences.check !== "always"
-        ? new LiveTranscription(services.live, reports.changed, clock)
+        ? new LiveTranscription(
+            services.live,
+            reports.changed,
+            clock,
+            this.profile,
+          )
         : null;
-    this.profile = services.appProfile().catch(() => "general");
   }
 
   /** Nothing in it was loud enough to be speech. */

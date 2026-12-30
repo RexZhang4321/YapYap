@@ -89,6 +89,13 @@ impl Store {
     pub(crate) fn hints_for_profile(&self, profile: &str) -> Hints {
         hints_from(&self.data, known_profile(profile))
     }
+
+    pub(crate) fn cleanup_style_for(&self, profile: &str) -> Option<&'static str> {
+        self.data
+            .app_context
+            .then(|| cleanup_style(profile))
+            .flatten()
+    }
 }
 static STORE: Mutex<Store> = Mutex::new(Store {
     path: None,
@@ -333,13 +340,22 @@ fn profile_prompt(profile: &str) -> Option<&'static str> {
 
 /// One extra cleanup sentence. Style only: word preservation still applies.
 /// Unknown profiles get none, so the frontend can't add instructions.
-pub fn cleanup_style(profile: &str) -> Option<&'static str> {
+fn cleanup_style(profile: &str) -> Option<&'static str> {
     match profile {
         "assistant" => Some("This is an instruction to an AI assistant: use ordinary prose punctuation, while keeping commands, identifiers, file names, symbols and casing exactly."),
         "chat" => Some("This is a casual chat message: keep the informal tone, and do not add a final period to a single short sentence."),
         "code" | "terminal" => Some("This text goes into a code editor or terminal: keep commands, identifiers, symbols and casing exactly, and do not add sentence punctuation around commands or code."),
         _ => None,
     }
+}
+
+/// Cleanup style for a dictation's captured profile, respecting the current
+/// `app_context` setting so turning it off suppresses app-specific style.
+pub fn cleanup_style_for_profile(profile: &str) -> Option<&'static str> {
+    STORE
+        .lock()
+        .ok()
+        .and_then(|store| store.cleanup_style_for(profile))
 }
 
 fn known_profile(profile: &str) -> Option<&'static str> {
@@ -355,32 +371,18 @@ fn known_profile(profile: &str) -> Option<&'static str> {
     }
 }
 
-/// Refreshes the stored app profile from the current frontmost application.
-/// Returns only the profile name, or "off" when app context is disabled.
-pub fn refresh_profile() -> &'static str {
-    let Ok(mut store) = STORE.lock() else {
-        return "general";
-    };
-    store.refresh_profile(crate::platform::app_identity::frontmost_app_id)
-}
-
-/// Refreshes the stored app profile from the current frontmost application and
-/// returns the transcription hints snapshot for that dictation.
-pub fn refresh_profile_and_hints() -> Hints {
-    let Ok(mut store) = STORE.lock() else {
-        return Hints::default();
-    };
-    store.refresh_profile(crate::platform::app_identity::frontmost_app_id);
-    store.hints()
-}
-
 /// Records the profile of the app that will receive this dictation. Returns
 /// only the profile name to the UI. "off" when app context is disabled.
 #[tauri::command]
 pub fn capture_dictation_context() -> String {
     // A new dictation ends the previous paste's correction watch.
     crate::correction_watch::cancel();
-    refresh_profile().into()
+    let Ok(mut store) = STORE.lock() else {
+        return "general".into();
+    };
+    store
+        .refresh_profile(crate::platform::app_identity::frontmost_app_id)
+        .into()
 }
 
 // ---- Hints sent with transcription requests ----------------------------
@@ -944,9 +946,20 @@ mod tests {
     fn assistant_profile_has_prompt_and_prose_punctuation_cleanup_style() {
         let prompt = profile_prompt("assistant").unwrap();
         assert!(prompt.contains("AI assistant") && !prompt.contains('\n'));
-        let style = cleanup_style("assistant").unwrap();
+        let mut store = Store::for_test(Personalization::default(), Some("assistant"));
+        let style = store.cleanup_style_for("assistant").unwrap();
         assert!(style.contains("prose punctuation") && style.contains("casing"));
         assert!(!style.contains("do not add sentence punctuation"));
+        assert!(store.cleanup_style_for("chat").is_some());
+        assert!(store.cleanup_style_for("code").is_some());
+        assert_eq!(store.cleanup_style_for("general"), None);
+        assert_eq!(store.cleanup_style_for("off"), None);
+        assert_eq!(store.cleanup_style_for("unknown"), None);
+        // Turning Match the app I'm in off suppresses cleanup style even for a captured profile.
+        store.data.app_context = false;
+        for profile in ["assistant", "code", "terminal", "chat"] {
+            assert_eq!(store.cleanup_style_for(profile), None);
+        }
     }
 
     #[test]

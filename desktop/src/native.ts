@@ -101,10 +101,11 @@ export const native: Native = {
   },
   dictation: {
     live: {
-      start: (streamId, receive) =>
+      start: (streamId, receive, profile) =>
         invoke("start_live_stream", {
           streamId,
           events: new Channel<LiveEvent>(receive),
+          profile,
         }),
       append: (streamId, audio) =>
         invoke("append_live_audio", audio, {

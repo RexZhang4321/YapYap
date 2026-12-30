@@ -160,16 +160,14 @@ fn prepare_live_start(
 pub fn start_live_stream(
     stream_id: String,
     events: Channel<LiveEvent>,
+    profile: String,
     state: tauri::State<'_, LiveState>,
 ) -> Result<(), String> {
-    // Capture the active app's profile and hints synchronously before spawning
-    // so this stream stays bound to the app it started in, even if another
-    // dictation starts in a different app before this connection is ready.
-    let (worker, receiver, mut cancelled, hints) = prepare_live_start(
-        stream_id,
-        &state,
-        crate::personalization::refresh_profile_and_hints,
-    )?;
+    // Snapshot this stream's hints from the dictation's captured profile before
+    // spawning so live transcription, upload and cleanup all use the same app.
+    let (worker, receiver, mut cancelled, hints) = prepare_live_start(stream_id, &state, || {
+        crate::personalization::hints_for_profile(&profile)
+    })?;
     ACTIVE.fetch_add(1, Ordering::AcqRel);
     tauri::async_runtime::spawn(async move {
         let id = worker.id.clone();
@@ -802,24 +800,22 @@ mod tests {
     #[tokio::test]
     async fn start_snapshots_app_profile_even_if_another_dictation_starts_before_connect() {
         let state = LiveState::default();
-        let mut store = crate::personalization::Store::for_test(
+        let store = crate::personalization::Store::for_test(
             crate::personalization::Personalization::default(),
             Some("code"),
         );
 
-        // Dictation A starts in Slack (chat), refreshing the store from "code".
+        // Dictation A uses its captured "chat" profile regardless of the store's profile.
         let (_worker_a, receiver_a, _cancel_a, hints_a) =
             prepare_live_start("stream-a".into(), &state, || {
-                store.refresh_profile(|| Some("slack.exe".into()));
-                store.hints()
+                store.hints_for_profile("chat")
             })
             .unwrap();
 
-        // Before A connects, dictation B starts in T3 Code (assistant).
+        // Before A connects, dictation B starts with its captured "assistant" profile.
         let (_worker_b, receiver_b, _cancel_b, hints_b) =
             prepare_live_start("stream-b".into(), &state, || {
-                store.refresh_profile(|| Some("t3 code (beta).exe".into()));
-                store.hints()
+                store.hints_for_profile("assistant")
             })
             .unwrap();
 
