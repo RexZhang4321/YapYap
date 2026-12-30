@@ -63,6 +63,25 @@ fn network_error(error: reqwest::Error) -> String {
     .into()
 }
 
+fn shared_client() -> Result<reqwest::blocking::Client, String> {
+    static CLIENT: std::sync::Mutex<Option<reqwest::blocking::Client>> =
+        std::sync::Mutex::new(None);
+    let mut guard = CLIENT
+        .lock()
+        .map_err(|_| "validation_network_failed".to_string())?;
+    if let Some(client) = guard.as_ref() {
+        return Ok(client.clone());
+    }
+    let client = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .user_agent("YapYap/0.1")
+        .build()
+        .map_err(network_error)?;
+    *guard = Some(client.clone());
+    Ok(client)
+}
+
 fn request_url(
     url: &str,
     key: &str,
@@ -74,13 +93,7 @@ fn request_url(
     timeout: std::time::Duration,
 ) -> Result<Vec<u8>, String> {
     use std::io::Read;
-    let client = reqwest::blocking::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(timeout)
-        .user_agent("YapYap/0.1")
-        .build()
-        .map_err(network_error)?;
+    let client = shared_client()?;
     let method = reqwest::Method::from_bytes(method.as_bytes())
         .map_err(|_| "validation_network_failed".to_string())?;
     let auth = zeroize::Zeroizing::new(format!("Bearer {key}"));
@@ -89,6 +102,7 @@ fn request_url(
     header.set_sensitive(true);
     let mut request = client
         .request(method, url)
+        .timeout(timeout)
         .header(reqwest::header::AUTHORIZATION, header);
     if let Some(value) = content_type {
         request = request.header(reqwest::header::CONTENT_TYPE, value);
@@ -286,6 +300,51 @@ mod tests {
         );
         peer.join().unwrap();
         assert_eq!(result.unwrap(), b"ok");
+    }
+
+    #[test]
+    fn shared_http_client_reuses_connections_and_sends_key_per_request() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/test", listener.local_addr().unwrap());
+        let peer = std::thread::spawn(move || {
+            // Accept only ONE TCP connection for two sequential requests.
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            for expected_key in ["sk-fixture-one", "sk-fixture-two"] {
+                let mut request = Vec::new();
+                let mut buf = [0u8; 1024];
+                loop {
+                    let read = stream.read(&mut buf).unwrap();
+                    assert_ne!(read, 0);
+                    request.extend_from_slice(&buf[..read]);
+                    if request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&request).to_lowercase();
+                assert!(text.contains(&format!("authorization: bearer {expected_key}\r\n")));
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .unwrap();
+            }
+        });
+        for key in ["sk-fixture-one", "sk-fixture-two"] {
+            let result = request_url(
+                &url,
+                key,
+                "GET",
+                &[],
+                None,
+                validation_status,
+                true,
+                std::time::Duration::from_secs(5),
+            );
+            assert_eq!(result.unwrap(), b"ok");
+        }
+        peer.join().unwrap();
     }
     #[test]
     fn validation_distinguishes_auth_permissions_rate_limits_and_provider_failure() {
