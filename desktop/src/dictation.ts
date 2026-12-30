@@ -9,7 +9,7 @@ import { Timings } from "./timings.ts";
 
 export interface WordServices {
   live: StreamingSTT;
-  transcribe(wav: Blob): Promise<string>;
+  transcribe(wav: Uint8Array, profile: string): Promise<string>;
   tidy(text: string, profile: string): Promise<string>;
   /** Applies learned fixes. Returns the text unchanged if it can't. */
   personalize(text: string): Promise<string>;
@@ -40,8 +40,10 @@ const TRANSCRIPTION_PATIENCE = 100_000;
 const BUSY_PATIENCE = 60_000;
 const BUSY_RETRY = 700;
 const TIDY_PATIENCE = 10_000;
+export const PROFILE_PATIENCE = 250;
 const MAX_WORDS = 1024 * 1024;
 const MAX_TIDIED_BYTES = 64 * 1024;
+const STALE = Symbol("stale");
 
 /** These fail the same way however the audio is sent. */
 export function isKeyProblem(code: string): boolean {
@@ -78,6 +80,7 @@ export class Dictation {
   recording: Recording | null = null;
   timings: Timings;
   private readonly profile: Promise<string>;
+  private attempt = 0;
   private interrupt: ((outcome: Outcome) => void) | null = null;
 
   constructor(
@@ -96,11 +99,21 @@ export class Dictation {
       gap: (code) => this.live?.fail(code),
       ended: reports.ended,
     });
+    this.profile = within(
+      clock,
+      PROFILE_PATIENCE,
+      services.appProfile(),
+      "profile_timeout",
+    ).catch(() => "general");
     this.live =
       preferences.showWords || preferences.check !== "always"
-        ? new LiveTranscription(services.live, reports.changed, clock)
+        ? new LiveTranscription(
+            services.live,
+            reports.changed,
+            clock,
+            this.profile,
+          )
         : null;
-    this.profile = services.appProfile().catch(() => "general");
   }
 
   /** Nothing in it was loud enough to be speech. */
@@ -114,30 +127,48 @@ export class Dictation {
   }
 
   finish(): Promise<Outcome> {
-    return this.process(() => this.understand());
+    return this.process((attempt) => this.understand(attempt));
   }
 
   /** Transcribes the kept recording once more. */
   again(recording: Recording): Promise<Outcome> {
-    return this.process(() => this.transcribe(recording));
+    return this.process((attempt) => this.transcribe(recording, attempt));
   }
 
   /** Stops everything and forgets the recording. */
   cancel(): void {
+    this.attempt++;
     this.phase = "over";
     this.live?.cancel();
     this.take.cancel();
-    this.interrupt?.({ kind: "cancelled" });
+    this.finishInterrupt({ kind: "cancelled" });
   }
 
   /** Stops waiting for the words, but keeps the recording. */
   async stopWaiting(): Promise<void> {
-    this.recording ??= await this.take.stop();
+    if (this.phase === "over") return;
+    const stopping = ++this.attempt;
     this.live?.cancel();
-    this.interrupt?.({ kind: "trouble", code: "stopped" });
+    this.recording ??= await this.take.stop();
+    if (this.attempt !== stopping) return;
+    this.phase = "over";
+    this.finishInterrupt({ kind: "trouble", code: "stopped" });
   }
 
-  private async process(work: () => Promise<Outcome>): Promise<Outcome> {
+  private check(attempt: number): void {
+    if (this.attempt !== attempt || this.phase === "over") throw STALE;
+  }
+
+  private finishInterrupt(outcome: Outcome): void {
+    const interrupt = this.interrupt;
+    this.interrupt = null;
+    interrupt?.(outcome);
+  }
+
+  private async process(
+    work: (attempt: number) => Promise<Outcome>,
+  ): Promise<Outcome> {
+    const attempt = ++this.attempt;
     this.phase = "processing";
     this.awaitedSince = this.clock.now();
     this.heardWhenStopped = this.heard;
@@ -146,18 +177,21 @@ export class Dictation {
       this.interrupt = resolve;
     });
     const outcome = await Promise.race([
-      work().catch((code: unknown): Outcome => ({
-        kind: "trouble",
-        code: String(code),
-      })),
+      work(attempt)
+        .catch((code: unknown): Outcome | Promise<Outcome> =>
+          code === STALE ? interrupted : { kind: "trouble", code: String(code) },
+        )
+        .then((result) => (this.attempt === attempt ? result : interrupted)),
       interrupted,
     ]);
-    this.interrupt = null;
-    this.phase = "over";
+    if (this.attempt === attempt) {
+      this.interrupt = null;
+      this.phase = "over";
+    }
     return outcome;
   }
 
-  private async understand(): Promise<Outcome> {
+  private async understand(attempt: number): Promise<Outcome> {
     const { take, live, timings } = this;
     const { check } = this.preferences;
     const stopped = take.stop().then((recording) => {
@@ -166,6 +200,7 @@ export class Dictation {
     });
     let problem: string | null = null;
     await take.handedOver;
+    this.check(attempt);
     timings.mark("closing");
     if (live && check === "always") live.cancel();
     else if (live) {
@@ -173,39 +208,51 @@ export class Dictation {
         const words = await live.finish(
           check === "never" ? QUIET_ONLY_WAY_MS : QUIET_MS,
         );
+        this.check(attempt);
         timings.mark("live");
         // The recording has served its purpose; no need to wait for a copy.
-        if (words.trim()) return await this.polish(words.trim());
+        if (words.trim()) return await this.polish(words.trim(), attempt);
       } catch (code) {
+        this.check(attempt);
         timings.mark("live");
         problem = String(code);
       }
     }
     const recording = await stopped;
+    this.check(attempt);
     // Silence doesn't need a second opinion.
     if (!recording || this.silent) return { kind: "nothing" };
     if (problem && (check === "never" || isKeyProblem(problem)))
       return { kind: "trouble", code: problem };
     if (check === "never") return { kind: "nothing" };
-    return this.transcribe(recording);
+    return this.transcribe(recording, attempt);
   }
 
-  private async transcribe({ wav }: Recording): Promise<Outcome> {
-    const words = (await this.upload(wav)).trim();
+  private async transcribe(
+    { wav }: Recording,
+    attempt: number,
+  ): Promise<Outcome> {
+    const words = (await this.upload(wav, attempt)).trim();
+    this.check(attempt);
     this.timings.mark("recording");
-    return words ? this.polish(words) : { kind: "nothing" };
+    return words ? this.polish(words, attempt) : { kind: "nothing" };
   }
 
-  private async upload(wav: Blob): Promise<string> {
+  private async upload(wav: Blob, attempt: number): Promise<string> {
+    const audio = new Uint8Array(await wav.arrayBuffer());
+    this.check(attempt);
+    const profile = await this.profile;
     const since = this.clock.now();
     for (;;) {
+      this.check(attempt);
       try {
         const words: unknown = await within(
           this.clock,
           TRANSCRIPTION_PATIENCE,
-          this.services.transcribe(wav),
+          this.services.transcribe(audio, profile),
           "transcription_timeout",
         );
+        this.check(attempt);
         if (
           typeof words !== "string" ||
           words.length > MAX_WORDS ||
@@ -214,10 +261,10 @@ export class Dictation {
           throw "transcription_response_invalid";
         return words;
       } catch (code) {
+        this.check(attempt);
         if (code === "transcription_empty") return "";
         const tryAgain =
           code === "transcription_busy" &&
-          this.phase !== "over" &&
           this.clock.now() - since < BUSY_PATIENCE;
         if (!tryAgain) throw code;
       }
@@ -225,20 +272,26 @@ export class Dictation {
     }
   }
 
-  private async polish(words: string): Promise<Outcome> {
+  private async polish(words: string, attempt: number): Promise<Outcome> {
+    this.check(attempt);
     const said = await this.services.personalize(words);
+    this.check(attempt);
     if (!this.preferences.tidy || !decideCleanup(said).run)
       return { kind: "words", text: said, original: null };
+    const profile = await this.profile;
+    this.check(attempt);
     let tidied = said;
     try {
       const result: unknown = await within(
         this.clock,
         TIDY_PATIENCE,
-        this.services.tidy(said, await this.profile),
+        this.services.tidy(said, profile),
         "cleanup_timeout",
       );
+      this.check(attempt);
       if (usableTidying(result)) tidied = result.trim();
     } catch {
+      this.check(attempt);
       // The words are fine the way they were said.
     }
     this.timings.mark("tidying");

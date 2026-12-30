@@ -11,10 +11,12 @@ trait FinalSTT {
     fn transcribe(&self, audio: &[u8]) -> Result<String, String>;
 }
 
-struct OpenAiFinalSTT;
+struct OpenAiFinalSTT {
+    hints: crate::personalization::Hints,
+}
 impl FinalSTT for OpenAiFinalSTT {
     fn transcribe(&self, audio: &[u8]) -> Result<String, String> {
-        let body = multipart(audio)?;
+        let body = multipart_with(audio, &self.hints)?;
         let response = crate::credentials::with_api_key(|key| {
             crate::openai::request(
                 key,
@@ -57,10 +59,6 @@ fn validate_audio(audio: &[u8]) -> Result<(), String> {
         return Err("transcription_audio_invalid".into());
     }
     Ok(())
-}
-
-fn multipart(audio: &[u8]) -> Result<Vec<u8>, String> {
-    multipart_with(audio, &crate::personalization::hints())
 }
 
 fn multipart_with(audio: &[u8], hints: &crate::personalization::Hints) -> Result<Vec<u8>, String> {
@@ -146,12 +144,18 @@ pub async fn transcribe_recording(request: tauri::ipc::Request<'_>) -> Result<St
         }
         _ => return Err("transcription_audio_invalid".into()),
     };
+    let profile = request
+        .headers()
+        .get("x-dictation-profile")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("general");
+    let hints = crate::personalization::hints_for_profile(profile);
     let permit = REQUESTS
         .try_acquire()
         .map_err(|_| "transcription_busy".to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
         let _permit = permit;
-        finalize(&audio, &OpenAiFinalSTT)
+        finalize(&audio, &OpenAiFinalSTT { hints })
     })
     .await
     .map_err(|_| "transcription_operation_failed".to_string())?
@@ -181,7 +185,7 @@ mod tests {
     #[test]
     fn multipart_preserves_wav_bytes_and_declares_model_and_format() {
         let audio = wav();
-        let body = multipart(&audio).unwrap();
+        let body = multipart_with(&audio, &Default::default()).unwrap();
         assert!(body.windows(audio.len()).any(|window| window == audio));
         let header = String::from_utf8_lossy(&body);
         assert!(header.contains(&format!(
@@ -295,13 +299,31 @@ mod tests {
         buffer.append(&[0.5, -1.0, 0.25, 0.0]).unwrap();
         let wav = buffer.encode_wav().unwrap();
         assert!(validate_audio(&wav).is_ok());
-        assert!(multipart(&wav).is_ok());
+        assert!(multipart_with(&wav, &Default::default()).is_ok());
+    }
+
+    #[test]
+    fn multipart_uses_explicit_profile_hints_without_accepting_arbitrary_text() {
+        let assistant = crate::personalization::hints_for_profile("assistant");
+        let body =
+            String::from_utf8_lossy(&multipart_with(&wav(), &assistant).unwrap()).into_owned();
+        assert!(body.contains("name=\"prompt\"\r\n\r\nAn instruction to an AI assistant"));
+        assert!(body.contains("name=\"keywords[]\"\r\n\r\nTypeScript\r\n"));
+
+        for other in ["general", "off", "custom prompt injection"] {
+            let hints = crate::personalization::hints_for_profile(other);
+            let body =
+                String::from_utf8_lossy(&multipart_with(&wav(), &hints).unwrap()).into_owned();
+            assert!(!body.contains("name=\"prompt\""));
+            assert!(!body.contains("custom prompt injection"));
+            assert!(!body.contains("TypeScript"));
+        }
     }
 
     #[test]
     #[ignore = "Real OpenAI request with invalid fixture key and synthetic silence; reads no saved credential"]
     fn openai_rejects_invalid_transcription_key() {
-        let body = multipart(&wav()).unwrap();
+        let body = multipart_with(&wav(), &Default::default()).unwrap();
         let result = crate::openai::request(
             "sk-disposable-invalid-transcription-fixture",
             "POST",

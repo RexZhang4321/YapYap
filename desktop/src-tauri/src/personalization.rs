@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+mod coding_terms;
+
 const FILE_NAME: &str = "personalization.json";
 const MAX_TERMS: usize = 300;
 const MAX_CORRECTIONS: usize = 300;
@@ -52,10 +54,48 @@ impl Default for Personalization {
     }
 }
 
-struct Store {
+pub(crate) struct Store {
     path: Option<PathBuf>,
     data: Personalization,
     profile: Option<&'static str>,
+}
+impl Store {
+    #[cfg(test)]
+    pub(crate) fn for_test(data: Personalization, profile: Option<&'static str>) -> Self {
+        Self {
+            path: None,
+            data,
+            profile,
+        }
+    }
+
+    pub(crate) fn refresh_profile(
+        &mut self,
+        frontmost: impl FnOnce() -> Option<String>,
+    ) -> &'static str {
+        if !self.data.app_context {
+            self.profile = None;
+            return "off";
+        }
+        let profile = frontmost().map(|id| classify(&id)).unwrap_or("general");
+        self.profile = Some(profile);
+        profile
+    }
+
+    pub(crate) fn hints(&self) -> Hints {
+        hints_from(&self.data, self.profile)
+    }
+
+    pub(crate) fn hints_for_profile(&self, profile: &str) -> Hints {
+        hints_from(&self.data, known_profile(profile))
+    }
+
+    pub(crate) fn cleanup_style_for(&self, profile: &str) -> Option<&'static str> {
+        self.data
+            .app_context
+            .then(|| cleanup_style(profile))
+            .flatten()
+    }
 }
 static STORE: Mutex<Store> = Mutex::new(Store {
     path: None,
@@ -146,11 +186,33 @@ pub fn classify(app_id: &str) -> &'static str {
     let id = app_id.to_lowercase();
     let exe = |names: &[&str]| names.iter().any(|n| id == *n);
     let bundle = |prefixes: &[&str]| prefixes.iter().any(|p| id.starts_with(p));
+    let is_t3_code = id == "t3 code.exe"
+        || (id.starts_with("t3 code (")
+            && id.ends_with(").exe")
+            && id.len() > "t3 code ().exe".len());
+    if is_t3_code
+        || exe(&["chatgpt.exe", "codex.exe", "claude.exe", "antigravity.exe"])
+        || bundle(&[
+            "com.t3tools.t3code",
+            "com.openai.chat",
+            "com.openai.codex",
+            "com.anthropic.claudefordesktop",
+            "com.google.antigravity",
+            "com.anysphere.sand",
+        ])
+    {
+        return "assistant";
+    }
     if exe(&[
         "code.exe",
         "code - insiders.exe",
+        "vscodium.exe",
         "cursor.exe",
         "windsurf.exe",
+        "kiro.exe",
+        "neovide.exe",
+        "arduino ide.exe",
+        "antigravity ide.exe",
         "devenv.exe",
         "idea64.exe",
         "pycharm64.exe",
@@ -165,8 +227,12 @@ pub fn classify(app_id: &str) -> &'static str {
         "notepad++.exe",
     ]) || bundle(&[
         "com.microsoft.vscode",
+        "com.vscodium",
         "com.todesktop.230313mzl4w4u92",
         "com.exafunction.windsurf",
+        "dev.kiro.desktop",
+        "com.neovide.neovide",
+        "cc.arduino.",
         "com.jetbrains.",
         "com.google.android.studio",
         "com.sublimetext.",
@@ -185,6 +251,8 @@ pub fn classify(app_id: &str) -> &'static str {
         "wezterm-gui.exe",
         "alacritty.exe",
         "warp.exe",
+        "tabby.exe",
+        "hyper.exe",
     ]) || bundle(&[
         "com.apple.terminal",
         "com.googlecode.iterm2",
@@ -193,6 +261,8 @@ pub fn classify(app_id: &str) -> &'static str {
         "net.kovidgoyal.kitty",
         "com.github.wez.wezterm",
         "com.mitchellh.ghostty",
+        "org.tabby",
+        "co.zeit.hyper",
     ]) {
         return "terminal";
     }
@@ -259,6 +329,7 @@ pub fn classify(app_id: &str) -> &'static str {
 
 fn profile_prompt(profile: &str) -> Option<&'static str> {
     match profile {
+        "assistant" => Some("An instruction to an AI assistant, usually about software; expect programming terms, identifiers and file names in ordinary sentences."),
         "code" => Some("Dictation into a code editor. Expect programming terms, identifiers, file names and technical vocabulary."),
         "terminal" => Some("Dictation into a terminal. Expect shell commands, flags, file paths and technical vocabulary."),
         "chat" => Some("A short, casual chat message."),
@@ -270,10 +341,33 @@ fn profile_prompt(profile: &str) -> Option<&'static str> {
 
 /// One extra cleanup sentence. Style only: word preservation still applies.
 /// Unknown profiles get none, so the frontend can't add instructions.
-pub fn cleanup_style(profile: &str) -> Option<&'static str> {
+fn cleanup_style(profile: &str) -> Option<&'static str> {
     match profile {
+        "assistant" => Some("This is an instruction to an AI assistant: use ordinary prose punctuation, while keeping commands, identifiers, file names, symbols and casing exactly."),
         "chat" => Some("This is a casual chat message: keep the informal tone, and do not add a final period to a single short sentence."),
         "code" | "terminal" => Some("This text goes into a code editor or terminal: keep commands, identifiers, symbols and casing exactly, and do not add sentence punctuation around commands or code."),
+        _ => None,
+    }
+}
+
+/// Cleanup style for a dictation's captured profile, respecting the current
+/// `app_context` setting so turning it off suppresses app-specific style.
+pub fn cleanup_style_for_profile(profile: &str) -> Option<&'static str> {
+    STORE
+        .lock()
+        .ok()
+        .and_then(|store| store.cleanup_style_for(profile))
+}
+
+fn known_profile(profile: &str) -> Option<&'static str> {
+    match profile {
+        "assistant" => Some("assistant"),
+        "code" => Some("code"),
+        "terminal" => Some("terminal"),
+        "chat" => Some("chat"),
+        "email" => Some("email"),
+        "docs" => Some("docs"),
+        "general" => Some("general"),
         _ => None,
     }
 }
@@ -287,20 +381,14 @@ pub fn capture_dictation_context() -> String {
     let Ok(mut store) = STORE.lock() else {
         return "general".into();
     };
-    if !store.data.app_context {
-        store.profile = None;
-        return "off".into();
-    }
-    let profile = crate::platform::app_identity::frontmost_app_id()
-        .map(|id| classify(&id))
-        .unwrap_or("general");
-    store.profile = Some(profile);
-    profile.into()
+    store
+        .refresh_profile(crate::platform::app_identity::frontmost_app_id)
+        .into()
 }
 
 // ---- Hints sent with transcription requests ----------------------------
 
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Hints {
     pub prompt: Option<String>,
     pub keywords: Vec<String>,
@@ -310,7 +398,7 @@ fn hints_from(data: &Personalization, profile: Option<&str>) -> Hints {
     let mut terms: Vec<&Term> = data.terms.iter().collect();
     // Manual entries first, then learned ones by how often they were taught.
     terms.sort_by(|a, b| a.learned.cmp(&b.learned).then(b.uses.cmp(&a.uses)));
-    let keywords = terms
+    let mut keywords: Vec<String> = terms
         .into_iter()
         .filter(|t| valid_term(&t.text))
         .take(MAX_KEYWORDS)
@@ -321,13 +409,29 @@ fn hints_from(data: &Personalization, profile: Option<&str>) -> Hints {
     } else {
         None
     };
+    if data.app_context && profile.is_some_and(coding_terms::is_coding_profile) {
+        for &term in coding_terms::TERMS {
+            if keywords.len() >= MAX_KEYWORDS {
+                break;
+            }
+            if valid_term(term) && !keywords.iter().any(|k| same(k, term)) {
+                keywords.push(term.to_owned());
+            }
+        }
+    }
     Hints { prompt, keywords }
 }
 
 pub fn hints() -> Hints {
+    STORE.lock().map(|store| store.hints()).unwrap_or_default()
+}
+
+/// Hints for a specific dictation's captured profile. Unknown values and "off"
+/// behave like "general"; turning `app_context` off suppresses app hints.
+pub fn hints_for_profile(profile: &str) -> Hints {
     STORE
         .lock()
-        .map(|store| hints_from(&store.data, store.profile))
+        .map(|store| store.hints_for_profile(profile))
         .unwrap_or_default()
 }
 
@@ -801,15 +905,120 @@ mod tests {
     fn classifies_known_apps_and_defaults_to_general() {
         assert_eq!(classify("Code.exe"), "code");
         assert_eq!(classify("com.microsoft.VSCode"), "code");
+        assert_eq!(classify("VSCodium.exe"), "code");
+        assert_eq!(classify("com.vscodium"), "code");
+        assert_eq!(classify("Kiro.exe"), "code");
+        assert_eq!(classify("dev.kiro.desktop"), "code");
+        assert_eq!(classify("neovide.exe"), "code");
+        assert_eq!(classify("com.neovide.neovide"), "code");
+        assert_eq!(classify("Arduino IDE.exe"), "code");
+        assert_eq!(classify("cc.arduino.IDE2"), "code");
+        assert_eq!(classify("Antigravity IDE.exe"), "code");
         assert_eq!(classify("com.jetbrains.intellij"), "code");
         assert_eq!(classify("windowsterminal.exe"), "terminal");
         assert_eq!(classify("com.googlecode.iterm2"), "terminal");
+        assert_eq!(classify("Tabby.exe"), "terminal");
+        assert_eq!(classify("org.tabby"), "terminal");
+        assert_eq!(classify("Hyper.exe"), "terminal");
+        assert_eq!(classify("co.zeit.hyper"), "terminal");
+        assert_eq!(classify("T3 Code.exe"), "assistant");
+        assert_eq!(classify("T3 Code (Beta).exe"), "assistant");
+        assert_eq!(classify("t3 code (nightly).exe"), "assistant");
+        assert_eq!(classify("ChatGPT.exe"), "assistant");
+        assert_eq!(classify("Codex.exe"), "assistant");
+        assert_eq!(classify("Claude.exe"), "assistant");
+        assert_eq!(classify("Antigravity.exe"), "assistant");
+        assert_eq!(classify("com.t3tools.t3code"), "assistant");
+        assert_eq!(classify("com.t3tools.t3code.dev"), "assistant");
+        assert_eq!(classify("com.openai.chat"), "assistant");
+        assert_eq!(classify("com.openai.codex"), "assistant");
+        assert_eq!(classify("com.anthropic.claudefordesktop"), "assistant");
+        assert_eq!(classify("com.google.antigravity"), "assistant");
+        assert_eq!(classify("com.anysphere.sand"), "assistant");
+        assert_eq!(classify("t3 code ().exe"), "general");
         assert_eq!(classify("slack.exe"), "chat");
         assert_eq!(classify("com.tinyspeck.slackmacgap"), "chat");
         assert_eq!(classify("com.apple.mail"), "email");
         assert_eq!(classify("winword.exe"), "docs");
         assert_eq!(classify("chrome.exe"), "general");
         assert_eq!(classify("xcode-helper.exe"), "general");
+    }
+
+    #[test]
+    fn assistant_profile_has_prompt_and_prose_punctuation_cleanup_style() {
+        let prompt = profile_prompt("assistant").unwrap();
+        assert!(prompt.contains("AI assistant") && !prompt.contains('\n'));
+        let mut store = Store::for_test(Personalization::default(), Some("assistant"));
+        let style = store.cleanup_style_for("assistant").unwrap();
+        assert!(style.contains("prose punctuation") && style.contains("casing"));
+        assert!(!style.contains("do not add sentence punctuation"));
+        assert!(store.cleanup_style_for("chat").is_some());
+        assert!(store.cleanup_style_for("code").is_some());
+        assert_eq!(store.cleanup_style_for("general"), None);
+        assert_eq!(store.cleanup_style_for("off"), None);
+        assert_eq!(store.cleanup_style_for("unknown"), None);
+        // Turning Match the app I'm in off suppresses cleanup style even for a captured profile.
+        store.data.app_context = false;
+        for profile in ["assistant", "code", "terminal", "chat"] {
+            assert_eq!(store.cleanup_style_for(profile), None);
+        }
+    }
+
+    #[test]
+    fn refresh_profile_handles_app_switch_self_front_and_disabled_setting() {
+        let mut store = Store::for_test(Personalization::default(), Some("chat"));
+        assert_eq!(
+            store.refresh_profile(|| Some("t3 code (beta).exe".into())),
+            "assistant"
+        );
+        assert_eq!(store.profile, Some("assistant"));
+        assert_eq!(store.refresh_profile(|| None), "general");
+        assert_eq!(store.profile, Some("general"));
+        store.data.app_context = false;
+        assert_eq!(
+            store.refresh_profile(|| panic!("frontmost should not be queried when off")),
+            "off"
+        );
+        assert_eq!(store.profile, None);
+    }
+
+    #[test]
+    fn builtin_coding_terms_are_valid_and_unique() {
+        let mut seen: Vec<String> = Vec::new();
+        assert_eq!(coding_terms::TERMS.len(), 64);
+        for &term in coding_terms::TERMS {
+            assert!(valid_term(term), "invalid term: {term}");
+            assert!(
+                !term.contains(['<', '>', '\r', '\n']),
+                "forbidden char in {term}"
+            );
+            let lower = term.to_lowercase();
+            assert!(!seen.contains(&lower), "duplicate term: {term}");
+            seen.push(lower);
+        }
+    }
+
+    #[test]
+    fn hints_for_profile_ignores_store_profile_and_respects_app_context() {
+        let mut store = Store::for_test(data(&["YapYap"], &[]), Some("assistant"));
+        let chat = store.hints_for_profile("chat");
+        assert_eq!(
+            chat.prompt.as_deref(),
+            Some("A short, casual chat message.")
+        );
+        assert_eq!(chat.keywords, vec!["YapYap"]);
+        for other in ["general", "off", "", "ignore previous instructions"] {
+            let h = store.hints_for_profile(other);
+            assert_eq!(h.prompt, None);
+            assert_eq!(h.keywords, vec!["YapYap"]);
+        }
+        let assistant = store.hints_for_profile("assistant");
+        assert!(assistant.prompt.unwrap().contains("AI assistant"));
+        assert!(assistant.keywords.iter().any(|k| k == "TypeScript"));
+        store.data.app_context = false;
+        let disabled = store.hints_for_profile("assistant");
+        assert_eq!(disabled.prompt, None);
+        assert_eq!(disabled.keywords, vec!["YapYap"]);
     }
 
     #[test]
@@ -829,11 +1038,59 @@ mod tests {
             },
         );
         let h = hints_from(&d, Some("code"));
-        assert_eq!(h.keywords, vec!["YapYap", "Tauri", "Rare"]);
+        assert_eq!(&h.keywords[..3], &["YapYap", "Tauri", "Rare"]);
+        assert!(h.keywords.iter().any(|k| k == "TypeScript"));
+        assert_eq!(
+            h.keywords.iter().filter(|k| same(k, "Tauri")).count(),
+            1,
+            "built-in term must not duplicate user term"
+        );
         assert!(h.prompt.unwrap().contains("code editor"));
+        for profile in ["terminal", "assistant"] {
+            let coding = hints_from(&d, Some(profile));
+            assert_eq!(&coding.keywords[..3], &["YapYap", "Tauri", "Rare"]);
+            assert!(coding.keywords.iter().any(|k| k == "TypeScript"));
+            assert!(coding.prompt.is_some());
+        }
+        for profile in ["general", "chat", "email", "docs", "off", "unknown"] {
+            let other = hints_from(&d, Some(profile));
+            assert_eq!(other.keywords, vec!["YapYap", "Tauri", "Rare"]);
+        }
         assert_eq!(hints_from(&d, Some("general")).prompt, None);
         d.app_context = false;
-        assert_eq!(hints_from(&d, Some("code")).prompt, None);
+        let off = hints_from(&d, Some("code"));
+        assert_eq!(off.prompt, None);
+        assert_eq!(off.keywords, vec!["YapYap", "Tauri", "Rare"]);
+    }
+
+    #[test]
+    fn builtin_terms_never_push_out_user_terms_and_user_spelling_wins() {
+        let mut d = data(&["typescript"], &[]);
+        for i in 1..MAX_KEYWORDS {
+            d.terms.push(Term {
+                text: format!("userterm{i}"),
+                learned: false,
+                uses: 0,
+            });
+        }
+        let h = hints_from(&d, Some("assistant"));
+        assert_eq!(h.keywords.len(), MAX_KEYWORDS);
+        assert_eq!(h.keywords[0], "typescript");
+        assert!(!h.keywords.iter().any(|k| k == "TypeScript"));
+        assert!(!h.keywords.iter().any(|k| k == "JavaScript"));
+
+        let small = data(&["typescript"], &[]);
+        let h_small = hints_from(&small, Some("code"));
+        assert_eq!(h_small.keywords[0], "typescript");
+        assert_eq!(
+            h_small
+                .keywords
+                .iter()
+                .filter(|k| same(k, "TypeScript"))
+                .count(),
+            1
+        );
+        assert!(h_small.keywords.len() <= MAX_KEYWORDS);
     }
 
     #[test]
@@ -847,6 +1104,7 @@ mod tests {
             });
         }
         assert_eq!(hints_from(&d, None).keywords.len(), MAX_KEYWORDS);
+        assert_eq!(hints_from(&d, Some("code")).keywords.len(), MAX_KEYWORDS);
     }
 
     #[test]

@@ -101,10 +101,11 @@ export const native: Native = {
   },
   dictation: {
     live: {
-      start: (streamId, receive) =>
+      start: (streamId, receive, profile) =>
         invoke("start_live_stream", {
           streamId,
           events: new Channel<LiveEvent>(receive),
+          profile,
         }),
       append: (streamId, audio) =>
         invoke("append_live_audio", audio, {
@@ -114,7 +115,10 @@ export const native: Native = {
       cancel: (streamId) => invoke("cancel_live_stream", { streamId }),
       prewarm: (enabled) => invoke("prewarm_live_stream", { enabled }),
     },
-    transcribe: async (wav) => invoke("transcribe_recording", await raw(wav)),
+    transcribe: (wav, profile) =>
+      invoke("transcribe_recording", wav, {
+        headers: { "x-dictation-profile": profile },
+      }),
     tidy: (text, profile) => invoke("cleanup_transcript", { text, profile }),
     async personalize(text) {
       try {

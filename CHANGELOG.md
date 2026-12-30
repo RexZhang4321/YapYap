@@ -4,6 +4,16 @@ All notable changes to YapYap are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+### Added
+
+- Recognises AI coding assistants (T3 Code, ChatGPT, Codex, Claude Desktop, Antigravity, Grok Bot) and more code editors and terminals (VSCodium, Kiro, Neovide, Arduino IDE, Tabby, Hyper) when **Match the app I'm in** is on.
+- Sends a built-in list of common programming terms as transcription spelling hints in code editors, terminals and coding assistants. Your own vocabulary always comes first.
+
+### Fixed
+
+- Each dictation now checks the app in front once and keeps that same app context across live words, full-recording uploads, retries and cleanup, instead of picking up the previous or next dictation's app when switching quickly. Turning **Match the app I'm in** off also takes effect right away for retries and cleanup.
+- Pressing Esc while YapYap was still waiting for the live words could still send the cancelled recording to OpenAI. Nothing new is sent after Esc now.
+
 ## [0.3.0] — 2026-12-26
 
 A new look for the overlay, the main window and Settings, and a dictation flow that no longer gets stuck. Your settings, key and vocabulary carry over.
