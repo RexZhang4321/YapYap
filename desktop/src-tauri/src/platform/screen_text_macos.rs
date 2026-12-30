@@ -280,8 +280,12 @@ impl NativeSource {
     #[allow(dead_code)] // Step 1 (HAN-69): called by `read_visible_text` in Step 2.
     pub(crate) fn new(options: &ReadOptions) -> Option<Self> {
         let pid = frontmost_pid()?;
-        let permission = app_control::allowed_somewhere() && app_control::allowed_in(pid);
         let app_id = crate::platform::app_identity::frontmost_app_id();
+        Self::for_pid(pid, app_id, options)
+    }
+
+    fn for_pid(pid: i32, app_id: Option<String>, options: &ReadOptions) -> Option<Self> {
+        let permission = app_control::allowed_somewhere() && app_control::allowed_in(pid);
         let app = if permission {
             let elem = unsafe { OwnedCf::new(AXUIElementCreateApplication(pid))? };
             let secs = options
@@ -451,6 +455,244 @@ impl ScreenTextSource for NativeSource {
             for child in children.into_iter().rev() {
                 stack.push((child, depth + 1, false));
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod measure_tests {
+    use super::*;
+    use crate::platform::screen_text::{
+        read_visible_text, run_source_sync, ScreenText, TextCollector,
+    };
+    use crate::screen_words::pick_words;
+
+    fn running_pids(bundle: &str) -> Vec<i32> {
+        autoreleasepool(|_| unsafe {
+            let id = CFString::new(bundle);
+            let apps: *mut AnyObject = msg_send![class!(NSRunningApplication),
+                runningApplicationsWithBundleIdentifier: id.as_CFTypeRef() as *const AnyObject];
+            let count: usize = msg_send![apps, count];
+            (0..count)
+                .map(|index| {
+                    let app: *mut AnyObject = msg_send![apps, objectAtIndex: index];
+                    msg_send![app, processIdentifier]
+                })
+                .collect()
+        })
+    }
+
+    fn measure_pid_once(pid: i32, bundle: &str, options: &ReadOptions) -> Option<ScreenText> {
+        let started = Instant::now();
+        let collector = TextCollector::new(options.max_chars, options.max_elements);
+        let source = NativeSource::for_pid(pid, Some(bundle.to_lowercase()), options)?;
+        Some(run_source_sync(
+            source,
+            options,
+            started,
+            started + options.timeout,
+            &collector,
+        ))
+    }
+
+    /// Counts only. Never the text, the words or a window title.
+    fn counts(result: &ScreenText) -> String {
+        format!(
+            "{} | {} | {:.1} | {} | {} | {}",
+            result.text.chars().count(),
+            result.elements_visited,
+            result.took.as_secs_f64() * 1000.0,
+            result.truncated,
+            result.how.as_str(),
+            pick_words(&result.text, &[], 100).len(),
+        )
+    }
+
+    /// Opt-in live measurement of already running apps with `wake: false`, read
+    /// by process id. Never focuses, changes, or wakes anything, and prints ONLY
+    /// counts and timings.
+    #[test]
+    #[ignore = "opt-in measurement; set YAPYAP_MEASURE_SCREEN_WORDS=1"]
+    fn measure_open_windows() {
+        if std::env::var("YAPYAP_MEASURE_SCREEN_WORDS").as_deref() != Ok("1") {
+            return;
+        }
+        // Silent check: never prompts.
+        let trusted = app_control::allowed_somewhere();
+        println!("accessibility_trusted={trusted}");
+        if !trusted {
+            return;
+        }
+        let targets: Vec<String> = std::env::var("YAPYAP_MEASURE_APPS")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.split(',').map(|x| x.trim().to_owned()).collect())
+            .unwrap_or_else(|| {
+                [
+                    "com.apple.Terminal",
+                    "com.googlecode.iterm2",
+                    "com.mitchellh.ghostty",
+                    "com.apple.dt.Xcode",
+                    "com.apple.Safari",
+                    "com.google.Chrome",
+                    "com.microsoft.VSCode",
+                    "com.todesktop.230313mzl4w4u92",
+                    "com.t3tools.t3code",
+                    "com.openai.chat",
+                    "com.openai.codex",
+                    "com.anthropic.claudefordesktop",
+                    "com.apple.Notes",
+                    "com.apple.TextEdit",
+                    "com.apple.finder",
+                ]
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+            });
+        let options = ReadOptions::default();
+        assert!(!options.wake);
+        println!("app | proc | allowed | has_window | run | chars | elements | ms | truncated | how | words_picked");
+        for bundle in &targets {
+            let pids = running_pids(bundle);
+            if pids.is_empty() {
+                println!("{bundle} | not running");
+            }
+            for (index, pid) in pids.into_iter().enumerate() {
+                let allowed = app_control::allowed_in(pid);
+                let has_window = NativeSource::for_pid(pid, None, &options)
+                    .and_then(|source| source.app)
+                    .is_some_and(|app| {
+                        child_element(&app, "AXFocusedWindow")
+                            .or_else(|| child_element(&app, "AXMainWindow"))
+                            .is_some()
+                    });
+                for run in 1..=5 {
+                    if let Some(result) = measure_pid_once(pid, bundle, &options) {
+                        println!(
+                            "{bundle} | {} | {allowed} | {has_window} | {run} | {}",
+                            index + 1,
+                            counts(&result)
+                        );
+                    }
+                }
+            }
+        }
+        // The path dictation will use: whatever is in front right now.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        let result = runtime.block_on(read_visible_text(ReadOptions::default()));
+        println!("frontmost | {}", counts(&result));
+    }
+
+    const SECRET: &str = "SecretFixtureZebra";
+
+    /// A Chrome of our own with a temporary profile. Closed and removed on drop.
+    struct SyntheticChrome {
+        child: std::process::Child,
+        dir: std::path::PathBuf,
+    }
+    impl Drop for SyntheticChrome {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            std::thread::sleep(Duration::from_millis(500));
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn synthetic_chrome(name: &str, password_attributes: &str) -> SyntheticChrome {
+        let dir = std::env::temp_dir().join(format!("yapyap-wake-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(dir.join("profile")).expect("temporary profile");
+        let page = dir.join("synthetic.html");
+        std::fs::write(
+            &page,
+            format!(
+                r#"<!doctype html><meta charset="utf-8"><title>Synthetic fixture</title>
+<h1>YapYap Screen Words Synthetic Fixture</h1>
+<p>Inspecting liveTranscription.ts, screen_words.rs, and tokio-tungstenite with GraphQL and WebSocket.</p>
+<p>Ask Priya and Kowalski about Ghostty, Playwright, and Supabase deployment on Kubernetes.</p>
+<input type="password" value="{SECRET}" {password_attributes}>"#
+            ),
+        )
+        .expect("synthetic page");
+        let child = std::process::Command::new(
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        )
+        .arg(format!("--user-data-dir={}", dir.join("profile").display()))
+        // Keeps the temporary profile away from the real Keychain.
+        .args(["--use-mock-keychain", "--password-store=basic"])
+        .args(["--no-first-run", "--no-default-browser-check"])
+        .args(["--disable-extensions", "--disable-sync"])
+        .arg("--disable-backgrounding-occluded-windows")
+        .arg(format!("--app=file://{}", page.display()))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("start synthetic Chrome");
+        std::thread::sleep(Duration::from_secs(4));
+        SyntheticChrome { child, dir }
+    }
+
+    fn report(phase: &str, run: usize, pid: i32, options: &ReadOptions) {
+        let Some(result) = measure_pid_once(pid, "com.google.Chrome", options) else {
+            println!("{phase} | {run} | no source");
+            return;
+        };
+        let found = pick_words(&result.text, &[], 100)
+            .iter()
+            .any(|word| word == "liveTranscription.ts");
+        println!(
+            "{phase} | {run} | {} | {found} | {}",
+            counts(&result),
+            result.text.contains(SECRET),
+        );
+    }
+
+    /// Opt-in check of `wake: false` against `wake: true` on made-up text only.
+    /// Opens a window, so the Mac must have been idle for 120 seconds.
+    #[test]
+    #[ignore = "opt-in Chromium wake test; set YAPYAP_MEASURE_CHROMIUM_WAKE=1 when idle >= 120s"]
+    fn measure_chromium_wake() {
+        if std::env::var("YAPYAP_MEASURE_CHROMIUM_WAKE").as_deref() != Ok("1") {
+            return;
+        }
+        let idle = crate::user_activity::idle_for().unwrap_or(Duration::ZERO);
+        if idle < Duration::from_secs(120) {
+            println!("SKIPPED_NOT_IDLE idle_secs={:.0}", idle.as_secs_f64());
+            return;
+        }
+        if !app_control::allowed_somewhere() {
+            println!("SKIPPED_NO_ACCESSIBILITY");
+            return;
+        }
+        let asleep = ReadOptions::default();
+        let waking = ReadOptions {
+            wake: true,
+            timeout: Duration::from_millis(2_500),
+            ..Default::default()
+        };
+        println!("phase | run | chars | elements | ms | truncated | how | words_picked | term_found | secret_read");
+        {
+            let chrome = synthetic_chrome("page", "");
+            let pid = chrome.child.id() as i32;
+            for run in 1..=5 {
+                report("wake_false_before", run, pid, &asleep);
+            }
+            report("wake_true_cold", 1, pid, &waking);
+            for run in 1..=3 {
+                std::thread::sleep(Duration::from_millis(500));
+                report("wake_false_after", run, pid, &asleep);
+            }
+        }
+        {
+            let chrome = synthetic_chrome("password", "autofocus");
+            let pid = chrome.child.id() as i32;
+            report("password_wake_false", 1, pid, &asleep);
+            report("password_wake_true", 1, pid, &waking);
+            std::thread::sleep(Duration::from_millis(500));
+            report("password_after", 1, pid, &asleep);
         }
     }
 }
