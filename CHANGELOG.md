@@ -19,6 +19,7 @@ All notable changes to YapYap are recorded here. The format follows [Keep a Chan
 - Pressing Esc while YapYap was still waiting for the live words could still send the cancelled recording to OpenAI. Nothing new is sent after Esc now.
 - **Try again** now skips any kept recording you discarded before its turn, stops on Esc during the first three seconds while keeping your recordings safe, and offers **Stop waiting** once a retry has taken longer than 12 seconds. **Stop waiting** only stops what has waited 12 seconds, without interrupting a newer dictation.
 - Pressing Esc or discarding a dictation while YapYap is still checking the target text box no longer pastes those words afterwards.
+- Background live-connection pre-warming now respects exponential back-off and stops retrying after a permanent error (such as a rejected key) instead of reconnecting every second.
 
 ## [0.3.0] — 2026-12-26
 

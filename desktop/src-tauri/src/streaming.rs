@@ -231,6 +231,9 @@ pub fn start_live_stream(
     tauri::async_runtime::spawn(async move {
         let id = worker.id.clone();
         let emit = |event: LiveEvent| {
+            if event.kind == "ready" {
+                slot(kind).reset_retry();
+            }
             events
                 .send(event)
                 .map_err(|_| "live_view_closed".to_string())
@@ -787,13 +790,45 @@ struct Warm<S = Socket> {
     alive: Arc<Mutex<SystemTime>>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RetryState {
+    failures: u32,
+    not_before: Option<Instant>,
+    stopped: bool,
+}
+
+impl RetryState {
+    fn can_try(&self, now: Instant) -> bool {
+        !self.stopped && self.not_before.is_none_or(|until| now >= until)
+    }
+
+    fn record_failure(&mut self, code: &str, now: Instant) -> Option<Duration> {
+        if !retryable(code) {
+            self.stopped = true;
+            self.not_before = None;
+            return None;
+        }
+        let step = self.failures.min(5);
+        self.failures = self.failures.saturating_add(1);
+        let delay = (Duration::from_secs(15) * 2u32.pow(step)).min(WARM_RETRY_MAX);
+        self.not_before = Some(now + delay);
+        Some(delay)
+    }
+
+    fn reset(&mut self) {
+        self.failures = 0;
+        self.not_before = None;
+        self.stopped = false;
+    }
+}
+
 /// One pre-warmed slot per `StreamKind`. No audio is ever sent on an idle
 /// socket until a dictation takes it.
 struct WarmSlot<S = Socket> {
     warm: Mutex<Option<Warm<S>>>,
     wanted: AtomicBool,
     warming: AtomicBool,
-    failures: AtomicU64,
+    retry: Mutex<RetryState>,
 }
 
 impl<S> WarmSlot<S> {
@@ -802,7 +837,31 @@ impl<S> WarmSlot<S> {
             warm: Mutex::new(None),
             wanted: AtomicBool::new(false),
             warming: AtomicBool::new(false),
-            failures: AtomicU64::new(0),
+            retry: Mutex::new(RetryState {
+                failures: 0,
+                not_before: None,
+                stopped: false,
+            }),
+        }
+    }
+
+    fn can_prewarm(&self, now: Instant) -> bool {
+        self.retry
+            .lock()
+            .ok()
+            .is_some_and(|retry| retry.can_try(now))
+    }
+
+    fn record_failure(&self, code: &str, now: Instant) -> Option<Duration> {
+        self.retry
+            .lock()
+            .ok()
+            .and_then(|mut retry| retry.record_failure(code, now))
+    }
+
+    fn reset_retry(&self) {
+        if let Ok(mut retry) = self.retry.lock() {
+            retry.reset();
         }
     }
 
@@ -919,13 +978,15 @@ fn prewarm_all() {
 }
 
 /// Opens and configures a connection for `kind` in the background, unless one
-/// is ready, one is being opened, or that kind is not wanted.
+/// is ready, one is being opened, retries are backed off/stopped, or that kind
+/// is not wanted. Dictations themselves never wait on this state.
 fn prewarm_kind(kind: StreamKind) {
     let entry = slot(kind);
     if !entry.wanted.load(Ordering::Acquire)
         || !USER_ACTIVE.load(Ordering::Acquire)
         || ACTIVE.load(Ordering::Acquire) > 0
         || entry.available()
+        || !entry.can_prewarm(Instant::now())
         || entry.warming.swap(true, Ordering::AcqRel)
     {
         return;
@@ -942,22 +1003,26 @@ fn prewarm_kind(kind: StreamKind) {
         let (socket, context) = match connected {
             Ok(connected) => connected,
             Err(code) => {
-                entry.warming.store(false, Ordering::Release);
                 if EPOCH.load(Ordering::Acquire) != epoch {
                     // The key changed while connecting; start over with the new one.
+                    entry.warming.store(false, Ordering::Release);
                     prewarm_kind(kind);
-                } else if retryable(&code) {
-                    let failures = entry.failures.fetch_add(1, Ordering::AcqRel).min(5) as u32;
-                    let delay = (Duration::from_secs(15) * 2u32.pow(failures)).min(WARM_RETRY_MAX);
-                    tokio::time::sleep(delay).await;
-                    if EPOCH.load(Ordering::Acquire) == epoch {
-                        prewarm_kind(kind);
+                } else {
+                    // Record back-off or permanent stop BEFORE releasing `warming`,
+                    // so the 1 s activity poll cannot start another attempt early.
+                    let delay = entry.record_failure(&code, Instant::now());
+                    entry.warming.store(false, Ordering::Release);
+                    if let Some(delay) = delay {
+                        tokio::time::sleep(delay).await;
+                        if EPOCH.load(Ordering::Acquire) == epoch {
+                            prewarm_kind(kind);
+                        }
                     }
                 }
                 return;
             }
         };
-        entry.failures.store(0, Ordering::Release);
+        entry.reset_retry();
         let (take, requests) = oneshot::channel();
         let alive = Arc::new(Mutex::new(SystemTime::now()));
         {
@@ -997,7 +1062,7 @@ fn apply_wanted<S>(slots: &[WarmSlot<S>; 3], engines: &[String]) -> Result<[bool
         let prev = entry.wanted.swap(want, Ordering::AcqRel);
         if want {
             if !prev {
-                entry.failures.store(0, Ordering::Release);
+                entry.reset_retry();
             }
         } else {
             entry.discard();
@@ -1026,7 +1091,7 @@ pub(crate) fn key_changed() {
     EPOCH.fetch_add(1, Ordering::AcqRel);
     for kind in StreamKind::ALL {
         let entry = slot(kind);
-        entry.failures.store(0, Ordering::Release);
+        entry.reset_retry();
         entry.discard();
         prewarm_kind(kind);
     }
@@ -1557,6 +1622,65 @@ mod tests {
         assert!(!fresh(now - Duration::from_secs(60), now));
         assert!(retryable("live_disconnected") && retryable("live_timeout"));
         assert!(!retryable("live_unauthorized") && !retryable("key_missing"));
+    }
+
+    #[test]
+    fn prewarm_retry_backs_off_stops_on_permanent_failure_and_resets_cleanly() {
+        let t0 = Instant::now();
+        let mut retry = RetryState::default();
+        assert!(retry.can_try(t0));
+
+        // Retryable failures enforce a per-slot not_before with exponential back-off.
+        assert_eq!(
+            retry.record_failure("live_disconnected", t0),
+            Some(Duration::from_secs(15))
+        );
+        assert!(!retry.can_try(t0));
+        assert!(!retry.can_try(t0 + Duration::from_secs(1)));
+        assert!(!retry.can_try(t0 + Duration::from_secs(14)));
+        assert!(retry.can_try(t0 + Duration::from_secs(15)));
+
+        let t1 = t0 + Duration::from_secs(15);
+        assert_eq!(
+            retry.record_failure("live_timeout", t1),
+            Some(Duration::from_secs(30))
+        );
+        assert!(!retry.can_try(t1 + Duration::from_secs(29)));
+        assert!(retry.can_try(t1 + Duration::from_secs(30)));
+
+        // Further retryable failures cap at WARM_RETRY_MAX (10 min).
+        let mut cursor = t1 + Duration::from_secs(30);
+        for expected in [60, 120, 240, 480, 480] {
+            let delay = retry.record_failure("live_disconnected", cursor).unwrap();
+            assert_eq!(delay, Duration::from_secs(expected));
+            cursor += delay;
+        }
+
+        // Permanent failures stop retrying until explicitly reset.
+        assert_eq!(retry.record_failure("live_unauthorized", cursor), None);
+        assert!(retry.stopped);
+        assert!(!retry.can_try(cursor + Duration::from_secs(3600)));
+
+        // Reset clears both stopped and not_before and restarts backoff at 15 s.
+        retry.reset();
+        assert!(retry.can_try(cursor));
+        assert_eq!(
+            retry.record_failure("live_disconnected", cursor),
+            Some(Duration::from_secs(15))
+        );
+
+        // Becoming wanted again resets a stopped/backed-off slot; staying wanted keeps it.
+        let slots: [WarmSlot<()>; 3] = [WarmSlot::new(), WarmSlot::new(), WarmSlot::new()];
+        apply_wanted(&slots, &["today".into()]).unwrap();
+        slots[StreamKind::Live.index()].record_failure("live_model_unavailable", t0);
+        assert!(!slots[StreamKind::Live.index()].can_prewarm(t0 + Duration::from_secs(3600)));
+        // Still wanted: stays stopped.
+        apply_wanted(&slots, &["today".into()]).unwrap();
+        assert!(!slots[StreamKind::Live.index()].can_prewarm(t0 + Duration::from_secs(3600)));
+        // Turned off then wanted again: resets retry state.
+        apply_wanted(&slots, &[]).unwrap();
+        apply_wanted(&slots, &["today".into()]).unwrap();
+        assert!(slots[StreamKind::Live.index()].can_prewarm(t0));
     }
 
     async fn sockets() -> (
