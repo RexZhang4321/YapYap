@@ -6,6 +6,7 @@ All notable changes to YapYap are recorded here. The format follows [Keep a Chan
 
 ### Added
 
+- **Use words on my screen** (on by default under **Settings › Dictation**): when a dictation starts, YapYap reads visible content in the front window on your device and sends up to 40 unusual single words (names, identifiers, file names, acronyms) to OpenAI as spelling hints after your own vocabulary. Sentences, app names, window titles, password fields, private apps and secrets are never read or sent.
 - Recognises AI coding assistants (T3 Code, ChatGPT, Codex, Claude Desktop, Antigravity, Grok Bot) and more code editors and terminals (VSCodium, Kiro, Neovide, Arduino IDE, Tabby, Hyper) when **Match the app I'm in** is on.
 - Sends a built-in list of common programming terms as transcription spelling hints in code editors, terminals and coding assistants. Your own vocabulary always comes first.
 
