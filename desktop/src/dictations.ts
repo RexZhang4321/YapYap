@@ -452,6 +452,7 @@ export class Dictations {
 
   discard(dictation: Dictation): void {
     this.kept = this.kept.filter((item) => item.dictation !== dictation);
+    this.remove(dictation);
     dictation.cancel();
     this.around.log("Recording discarded");
     this.around.changed();
@@ -494,12 +495,22 @@ export class Dictations {
   }
 
   private async place(dictation: Dictation, entry: Entry): Promise<void> {
+    if (!this.active.includes(dictation)) return;
     let refusal = (await this.places.get(dictation.id)) ?? null;
+    if (!this.active.includes(dictation)) return;
     // There was no good place when they started. There may be one by now.
-    if (refusal !== null && !this.typedHere(refusal, entry))
+    if (refusal !== null && !this.typedHere(refusal, entry)) {
       refusal = await this.remember(dictation.id, false);
-    if (refusal === null) refusal = await this.paste(entry);
-    if (entry.placed || this.typedHere(refusal, entry)) {
+      if (!this.active.includes(dictation)) return;
+    }
+    if (refusal === null) {
+      if (!this.active.includes(dictation)) return;
+      refusal = await this.paste(entry);
+    }
+    if (
+      entry.placed ||
+      (this.active.includes(dictation) && this.typedHere(refusal, entry))
+    ) {
       dictation.timings.mark("pasting");
       dictation.timings.finish();
       this.last = dictation.timings;
@@ -567,13 +578,19 @@ export class Dictations {
     this.pastingAgain = true;
     this.around.changed();
     let refusal = await this.remember(id, true);
+    if (!this.entries.includes(entry)) {
+      this.pastingAgain = false;
+      this.around.changed();
+      return;
+    }
     if (refusal === null) refusal = await this.paste(entry);
     else this.typedHere(refusal, entry);
     this.pastingAgain = false;
     if (entry.placed) {
       this.around.log("Pasted after asking again");
       this.done();
-    } else if (refusal) this.refused(entry, refusal);
+    } else if (refusal && this.entries.includes(entry))
+      this.refused(entry, refusal);
     this.around.changed();
   }
 

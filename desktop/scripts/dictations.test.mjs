@@ -1939,3 +1939,64 @@ test("realtime quiet timeout under check=never is short when live words are on, 
   );
   assert.equal(silentOnlyWay.native.count("transcribe"), 0);
 });
+
+test("Esc or discard while target lookup is pending never pastes or types afterwards", async () => {
+  // 1. Esc while initial capture_dictation_target (places.get) is pending.
+  const w1 = await open();
+  const initialPlace = w1.native.hold("rememberPlace");
+  await w1.talk("Should not paste.");
+  assert.equal(w1.native.count("paste"), 0);
+  await w1.press("Escape");
+  initialPlace.answer();
+  await settle();
+  assert.deepEqual(w1.native.pasted, []);
+  assert.equal(w1.native.count("paste"), 0);
+
+  // 2. Esc while retry rememberPlace inside place() is pending.
+  const w2 = await open();
+  let calls = 0;
+  let retryPlace;
+  w2.native.reply("rememberPlace", () => {
+    calls += 1;
+    if (calls === 1) throw "insertion_nowhere_to_paste";
+    const pending = Promise.withResolvers();
+    retryPlace = pending;
+    return pending.promise;
+  });
+  await w2.talk("Still should not paste.");
+  assert.equal(calls, 2);
+  await w2.press("Escape");
+  retryPlace.resolve();
+  await settle();
+  assert.deepEqual(w2.native.pasted, []);
+  assert.equal(w2.native.count("paste"), 0);
+
+  // 3. Discard while target lookup is pending (including self-focused typeHere).
+  const w3 = await open();
+  w3.browser.front = true;
+  w3.browser.box = true;
+  const selfPlace = w3.native.hold("rememberPlace");
+  await w3.talk("Discarded words.");
+  const [active] = w3.app.dictations.active;
+  assert.ok(active);
+  w3.app.dictations.discard(active);
+  selfPlace.fail("insertion_self_focused");
+  await settle();
+  assert.deepEqual(w3.browser.typed, []);
+  assert.deepEqual(w3.native.pasted, []);
+
+  // 4. pasteAgain stops quietly if its entry was evicted while rememberPlace was pending.
+  const w4 = await open();
+  w4.native.fail("rememberPlace", "insertion_nowhere_to_paste");
+  await w4.talk("Old unpasted words.");
+  const pendingAgain = w4.native.hold("rememberPlace");
+  await w4.tap();
+  // Evict the old entry by pushing 10 newer dictations.
+  w4.native.reply("rememberPlace", () => {});
+  for (let i = 0; i < 10; i++) await w4.talk(`Newer ${i}.`);
+  const pastedBefore = w4.native.pasted.length;
+  pendingAgain.answer();
+  await settle();
+  assert.equal(w4.native.pasted.length, pastedBefore);
+  assert.equal(w4.app.dictations.pastingAgain, false);
+});
