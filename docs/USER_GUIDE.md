@@ -27,7 +27,7 @@ Closing the window never quits YapYap. It stays in the tray (Windows) or menu ba
 
 Good to know:
 
-- **Esc** cancels while you talk, and for three seconds after you let go. The rest of the time Esc belongs to your other apps.
+- **Esc** cancels while you talk, for three seconds after you let go, and for three seconds after you choose **Try again** (keeping your recordings safe). The rest of the time Esc belongs to your other apps.
 - **You don't have to wait.** Start the next dictation right away. Words arrive in the order you said them, with a space in between.
 - **One recording can last about four minutes** with most microphones. After that, or if your microphone disconnects, YapYap stops by itself and says so. Let go, and it pastes what it has.
 - **Rather not hold the keys?** Under **Settings › General**, set **How to talk** to **Tap**: press once to start, again to stop.
@@ -57,7 +57,7 @@ If something needs you, such as a key OpenAI turned down or a microphone that is
 - When it says **Your words are ready**, click a text box and tap the shortcut.
 - You can play the recording, or save it in your Downloads folder. A saved file stays there until you delete it.
 - **Discard recording** deletes it for good. It asks first.
-- If an answer takes longer than 12 seconds, **Stop waiting** gives up but keeps the recording.
+- If an answer or **Try again** takes longer than 12 seconds, **Stop waiting** gives up but keeps the recording.
 
 Recordings and words exist only in memory. If you quit with something unfinished, YapYap asks first. If your computer crashes, they are lost.
 

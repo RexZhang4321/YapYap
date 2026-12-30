@@ -107,6 +107,7 @@ export class Dictations {
 
   private held = false;
   private noticeAt = 0;
+  private retryStartedAt = 0;
   /** When a recording last stopped by itself. */
   private stoppedItselfAt = -Infinity;
   private noticeTimer = ignore as () => void;
@@ -135,20 +136,41 @@ export class Dictations {
     );
   }
 
+  /** The kept recording currently being tried again. */
+  private get retryingNow(): Dictation | null {
+    if (!this.retrying) return null;
+    return (
+      this.kept.find((item) => item.dictation.phase === "processing")
+        ?.dictation ?? null
+    );
+  }
+
   /** What Esc would cancel. */
   get cancellable(): Dictation | null {
-    const { recording, processing } = this;
+    const { recording, processing, retryingNow } = this;
     if (recording) return recording;
-    return processing && this.waited(processing) < ESCAPE_MS
-      ? processing
+    if (processing && this.waited(processing) < ESCAPE_MS) return processing;
+    return retryingNow && this.clock.now() - this.retryStartedAt < ESCAPE_MS
+      ? retryingNow
       : null;
+  }
+
+  /** Everything that has waited long enough to offer Stop waiting. */
+  private get stalledItems(): Dictation[] {
+    const stalled = this.active.filter(
+      (item) => item.phase === "processing" && this.waited(item) >= STALLED_MS,
+    );
+    if (
+      this.retryingNow &&
+      this.clock.now() - this.retryStartedAt >= STALLED_MS
+    )
+      stalled.push(this.retryingNow);
+    return stalled;
   }
 
   /** Processing takes long enough to offer a way out. */
   get stalled(): boolean {
-    return this.active.some(
-      (item) => item.phase === "processing" && this.waited(item) >= STALLED_MS,
-    );
+    return this.stalledItems.length > 0;
   }
 
   /** What to say while a recording that stopped by itself is on its way. */
@@ -219,7 +241,11 @@ export class Dictations {
     const target = this.cancellable;
     if (!target) return false;
     this.around.log("Cancelled");
-    this.drop(target);
+    if (this.active.includes(target)) this.drop(target);
+    else {
+      void target.stopWaiting();
+      this.around.changed();
+    }
     return true;
   }
 
@@ -365,15 +391,21 @@ export class Dictations {
   async retry(): Promise<void> {
     if (this.retrying || this.kept.length === 0) return;
     this.retrying = true;
+    this.retryStartedAt = this.clock.now();
     // What went wrong is being dealt with. Words that wait stay on offer.
     if (!this.notice?.again) this.clearNotice();
     this.around.log("Trying again");
-    this.around.changed();
+    this.later(ESCAPE_MS);
+    this.later(STALLED_MS);
     let finished: Entry | null = null;
-    for (const item of [...this.kept]) {
+    const batch = [...this.kept];
+    for (let index = 0; index < batch.length; index++) {
+      const item = batch[index];
+      // Thrown away before its turn.
+      if (!this.kept.includes(item)) continue;
       const { dictation } = item;
       const outcome = dictation.again(dictation.recording!);
-      this.later(STALLED_MS);
+      this.around.changed();
       const result = await outcome;
       // Thrown away while it was being tried.
       if (!this.kept.includes(item)) continue;
@@ -386,13 +418,16 @@ export class Dictations {
           result.kind === "trouble" ? result.code : "transcription_empty";
         this.around.log(`Kept the recording: ${code}`);
         this.around.problem(code);
+        const remaining =
+          code === "stopped" ? new Set(batch.slice(index)) : null;
         this.kept = this.kept.map((other) =>
-          other === item ? { dictation, code } : other,
+          other === item || remaining?.has(other)
+            ? { dictation: other.dictation, code }
+            : other,
         );
         // The others would run into the same thing.
         if (result.kind === "trouble") break;
       }
-      this.around.changed();
     }
     this.retrying = false;
     if (finished)
@@ -409,12 +444,7 @@ export class Dictations {
 
   /** Gives up on slow answers, but keeps their recordings. */
   stopWaiting(): void {
-    const waiting = [
-      ...this.active,
-      ...(this.retrying ? this.kept.map((item) => item.dictation) : []),
-    ];
-    for (const item of waiting)
-      if (item.phase === "processing") void item.stopWaiting();
+    for (const item of this.stalledItems) void item.stopWaiting();
   }
 
   discard(dictation: Dictation): void {

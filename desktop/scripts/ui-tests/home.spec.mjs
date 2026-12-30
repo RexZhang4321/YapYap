@@ -297,6 +297,13 @@ test("a slow answer can be given up on without losing the recording", async ({
   await page.clock.runFor(100);
   await expect(heading(page)).toHaveText("You stopped waiting.");
   await expect(button(page, "Try again")).toBeVisible();
+
+  await button(page, "Try again").click();
+  await page.clock.runFor(12_100);
+  await button(page, "Stop waiting").click();
+  await page.clock.runFor(100);
+  await expect(heading(page)).toHaveText("You stopped waiting.");
+  await expect(button(page, "Try again")).toBeVisible();
 });
 
 test("this is an app: nothing reloads it or leaves it", async ({ page }) => {
