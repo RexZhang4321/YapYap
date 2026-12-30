@@ -20,9 +20,10 @@
 //! - Reuses `insertion_macos` Chromium detection and wake-at-most-once logic,
 //!   bounded to its own share of the read budget.
 use super::{
-    claim_process_wake, content_above, label_fits, same_window, visible_length, visible_or_short,
-    FocusedRead, Level, NodeInfo, NodeKind, ProcessKey, ReadMethod, ReadOptions, ScreenTextSource,
-    Visible, MAX_WHOLE_TEXT_FALLBACK_CHARS,
+    claim_process_wake, content_above, cut_to, label_fits, may_ask_windows, out_of_view,
+    role_and_subrole, same_window, visible_length, visible_or_short, FocusedRead, Level, NodeInfo,
+    NodeKind, ProcessKey, ReadMethod, ReadOptions, Rect, ScreenTextSource, Visible, AX_NO_VALUE,
+    AX_UNSUPPORTED, MAX_WHOLE_TEXT_FALLBACK_CHARS,
 };
 use crate::platform::{app_control_macos as app_control, insertion_macos};
 use core_foundation::{
@@ -42,8 +43,6 @@ const AX_CGPOINT: u32 = 1; // kAXValueCGPointType
 const AX_CGSIZE: u32 = 2; // kAXValueCGSizeType
 const AX_RANGE: u32 = 4; // kAXValueCFRangeType
 const AX_ERROR: u32 = 5; // kAXValueAXErrorType
-const AX_UNSUPPORTED: i32 = -25205;
-const AX_NO_VALUE: i32 = -25212;
 const MAX_AX_TIMEOUT_SECS: f32 = 0.3;
 const MAX_ANCESTOR_HOPS: usize = 32;
 const WAKE_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -60,21 +59,6 @@ struct CGPoint {
 struct CGSize {
     width: f64,
     height: f64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct AxRect {
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-}
-
-fn rects_intersect(a: AxRect, b: AxRect) -> bool {
-    if a.width <= 0.0 || a.height <= 0.0 || b.width <= 0.0 || b.height <= 0.0 {
-        return false;
-    }
-    a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y
 }
 
 #[repr(C)]
@@ -264,13 +248,12 @@ struct NodeAttrs {
     role: String,
     subrole: Option<String>,
     identifier: Option<String>,
-    frame: Option<AxRect>,
+    frame: Option<Rect>,
 }
 
 /// Fetches `AXRole`, `AXSubrole`, `AXIdentifier`, `AXPosition`, and `AXSize`
-/// in one `AXUIElementCopyMultipleAttributeValues` IPC call. Fail-closed on
-/// missing/timed-out `AXRole`, unexpected `AXSubrole` errors, or
-/// `AXSecureTextField`.
+/// in one `AXUIElementCopyMultipleAttributeValues` IPC call. Role and subrole
+/// fail closed; see `role_and_subrole`.
 fn fetch_node_attrs(element: &AxElement) -> Option<NodeAttrs> {
     let names = CFArray::from_CFTypes(&[
         CFString::new("AXRole"),
@@ -296,29 +279,14 @@ fn fetch_node_attrs(element: &AxElement) -> Option<NodeAttrs> {
     }
     let item = |idx: isize| -> CFTypeRef { *array.get(idx).unwrap() };
 
-    // 0: AXRole (mandatory, fail-closed)
-    let role_raw = item(0);
-    if ax_error_raw(role_raw).is_some() {
-        return None;
-    }
-    let role = cf_string_raw(role_raw)?;
-    if role == "AXSecureTextField" {
-        return None;
-    }
-
-    // 1: AXSubrole (unsupported/no-value is fine; other errors fail closed)
-    let sub_raw = item(1);
-    let subrole = match ax_error_raw(sub_raw) {
-        Some(AX_UNSUPPORTED) | Some(AX_NO_VALUE) => None,
-        Some(_) => return None,
-        None => {
-            let sub = cf_string_raw(sub_raw)?;
-            if sub == "AXSecureTextField" {
-                return None;
-            }
-            Some(sub)
-        }
+    // 0 & 1: AXRole + AXSubrole (fail-closed)
+    let answer_at = |raw: CFTypeRef| match ax_error_raw(raw) {
+        Some(error) => Some(Err(error)),
+        None => cf_string_raw(raw).map(Ok),
     };
+    let (role, subrole) = role_and_subrole(answer_at(item(0))?, answer_at(item(1))?, || {
+        safe_role_and_subrole(element)
+    })?;
 
     // 2: AXIdentifier (optional)
     let id_raw = item(2);
@@ -330,7 +298,7 @@ fn fetch_node_attrs(element: &AxElement) -> Option<NodeAttrs> {
 
     // 3 & 4: AXPosition + AXSize (optional frame)
     let frame = match (ax_point_raw(item(3)), ax_size_raw(item(4))) {
-        (Some(pos), Some(size)) => Some(AxRect {
+        (Some(pos), Some(size)) => Some(Rect {
             x: pos.x,
             y: pos.y,
             width: size.width,
@@ -347,12 +315,12 @@ fn fetch_node_attrs(element: &AxElement) -> Option<NodeAttrs> {
     })
 }
 
-fn element_frame(element: &AxElement) -> Option<AxRect> {
+fn element_frame(element: &AxElement) -> Option<Rect> {
     let pos_val = copy_attribute(element, "AXPosition").ok()?;
     let size_val = copy_attribute(element, "AXSize").ok()?;
     let pos = ax_point_raw(pos_val.raw())?;
     let size = ax_size_raw(size_val.raw())?;
-    Some(AxRect {
+    Some(Rect {
         x: pos.x,
         y: pos.y,
         width: size.width,
@@ -678,7 +646,7 @@ pub(crate) struct NativeSource {
     timeout_secs: f32,
     app: Option<AxElement>,
     initial_window: Option<AxElement>,
-    window_frame: Option<AxRect>,
+    window_frame: Option<Rect>,
     window_title: Option<String>,
     title_element: Option<AxElement>,
 }
@@ -704,7 +672,8 @@ impl NativeSource {
             .timeout
             .as_secs_f32()
             .clamp(0.05, MAX_AX_TIMEOUT_SECS);
-        let app = if permission {
+        // Not even a title is asked of a private app.
+        let app = if permission && may_ask_windows(app_id.as_deref()) {
             let owned = unsafe { OwnedCf::new(AXUIElementCreateApplication(pid))? };
             unsafe { AxElement::from_owned(owned, timeout_secs) }
         } else {
@@ -776,12 +745,44 @@ impl NativeSource {
         )
     }
 
+    /// Whether `element` is in the window that passed the checks. Focus can be
+    /// elsewhere: on Finder's desktop while a Finder window is the main one.
+    fn in_checked_window(&self, element: &AxElement) -> bool {
+        same_window(
+            self.initial_window.as_ref(),
+            child_element(element, "AXWindow", self.timeout_secs),
+            |first, theirs| unsafe { CFEqual(first.raw(), theirs.raw()) != 0 },
+        )
+    }
+
+    /// The window, cut by every scroll area and page that holds `element`.
+    fn visible_around(&self, element: &AxElement, deadline: Instant) -> Option<Rect> {
+        let parent = |of: &AxElement| child_element(of, "AXParent", self.timeout_secs);
+        let mut clip = self.window_frame;
+        let mut current = parent(element);
+        for _ in 0..MAX_ANCESTOR_HOPS {
+            let Some(above) = current.filter(|_| Instant::now() < deadline) else {
+                break;
+            };
+            match text_attribute(&above, "AXRole").as_deref() {
+                Some("AXWindow") => break,
+                Some("AXScrollArea" | "AXWebArea") => clip = cut_to(clip, element_frame(&above)),
+                _ => {}
+            }
+            current = parent(&above);
+        }
+        clip
+    }
+
     /// The content that holds `AXFocusedUIElement`. Returns `None` if focus is
     /// inside window chrome, so `content_root` falls back to the window walk,
     /// which leaves chrome out.
     fn focused_content_container(&self, deadline: Instant) -> Option<AxElement> {
         let app = self.app.as_ref()?;
         let focused = child_element(app, "AXFocusedUIElement", self.timeout_secs)?;
+        if !self.in_checked_window(&focused) {
+            return None;
+        }
         self.content_above(focused, deadline).ok()?
     }
 }
@@ -880,6 +881,14 @@ impl ScreenTextSource for NativeSource {
         let Some((_role, _subrole)) = safe_role_and_subrole(&focused) else {
             return FocusedRead::Password;
         };
+        if !self.in_checked_window(&focused)
+            || out_of_view(
+                self.visible_around(&focused, deadline),
+                element_frame(&focused),
+            )
+        {
+            return FocusedRead::Unavailable;
+        }
         let copy = unsafe { AxElement::from_borrowed(focused.raw(), self.timeout_secs) };
         if !copy.is_some_and(|copy| self.content_above(copy, deadline).is_ok()) {
             return FocusedRead::Unavailable;
@@ -894,16 +903,19 @@ impl ScreenTextSource for NativeSource {
         if let Some(focused_area) = self.focused_content_container(deadline) {
             return Some(focused_area);
         }
-        if let Some(win) = self.initial_window.as_ref() {
-            return unsafe { AxElement::from_borrowed(win.raw(), self.timeout_secs) };
-        }
-        self.verified_window()
+        let window = self.initial_window.as_ref()?;
+        unsafe { AxElement::from_borrowed(window.raw(), self.timeout_secs) }
+    }
+
+    fn clip_around(&mut self, root: &AxElement, deadline: Instant) -> Option<Rect> {
+        self.visible_around(root, deadline)
     }
 
     fn inspect_node(
         &mut self,
         node: &AxElement,
         is_root: bool,
+        clip: Option<Rect>,
         remaining_chars: usize,
         _deadline: Instant,
     ) -> NodeInfo {
@@ -928,20 +940,15 @@ impl ScreenTextSource for NativeSource {
         ) {
             return NodeInfo::skip(NodeKind::Chrome);
         }
-        // Skip elements positioned outside the window's visible bounds.
-        if !is_root {
-            if let (Some(win_rect), Some(el_rect)) = (self.window_frame, attrs.frame) {
-                if !rects_intersect(win_rect, el_rect) {
-                    return NodeInfo::skip(NodeKind::Offscreen);
-                }
-            }
-        }
-        if is_root && attrs.role == "AXWebArea" {
-            return NodeInfo::container(NodeKind::ContentContainer);
+        if !is_root && out_of_view(clip, attrs.frame) {
+            return NodeInfo::skip(NodeKind::Offscreen);
         }
 
         match attrs.role.as_str() {
-            "AXWebArea" | "AXScrollArea" => NodeInfo::container(NodeKind::ContentContainer),
+            "AXWebArea" | "AXScrollArea" => NodeInfo {
+                clip: cut_to(clip, attrs.frame),
+                ..NodeInfo::container(NodeKind::ContentContainer)
+            },
             "AXTextArea" | "AXTextField" => match read_text_area(node, remaining_chars) {
                 Some((text, cut)) => NodeInfo::leaf(NodeKind::TextArea, text, cut),
                 None => NodeInfo::skip(NodeKind::TextArea),
@@ -984,7 +991,7 @@ mod measure_tests {
     use crate::screen_words::pick_words;
 
     #[test]
-    fn mac_chrome_roles_and_frame_intersection_work() {
+    fn mac_chrome_roles_are_recognised() {
         assert!(is_chrome_role("AXToolbar", None, None));
         assert!(is_chrome_role("AXRadioButton", None, None));
         assert!(is_chrome_role("AXMenuBar", None, None));
@@ -1006,40 +1013,6 @@ mod measure_tests {
         assert!(!is_chrome_role("AXWebArea", None, None));
         assert!(!is_chrome_role("AXStaticText", None, None));
         assert!(!is_chrome_role("AXTextArea", None, None));
-
-        let win = AxRect {
-            x: 100.0,
-            y: 100.0,
-            width: 800.0,
-            height: 600.0,
-        };
-        assert!(rects_intersect(
-            win,
-            AxRect {
-                x: 200.0,
-                y: 200.0,
-                width: 100.0,
-                height: 20.0
-            }
-        ));
-        assert!(!rects_intersect(
-            win,
-            AxRect {
-                x: 950.0,
-                y: 200.0,
-                width: 100.0,
-                height: 20.0
-            }
-        ));
-        assert!(!rects_intersect(
-            win,
-            AxRect {
-                x: 200.0,
-                y: 200.0,
-                width: 0.0,
-                height: 20.0
-            }
-        ));
     }
 
     fn running_pids(bundle: &str) -> Vec<i32> {

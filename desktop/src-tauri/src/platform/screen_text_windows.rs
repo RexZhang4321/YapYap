@@ -466,6 +466,7 @@ impl ScreenTextSource for NativeSource {
         &mut self,
         node: &IUIAutomationElement,
         is_root: bool,
+        _clip: Option<crate::platform::screen_text::Rect>,
         remaining_chars: usize,
         deadline: Instant,
     ) -> NodeInfo {
@@ -539,6 +540,7 @@ impl ScreenTextSource for NativeSource {
                             kind,
                             text: Some((text, cut)),
                             stop_descending: stop,
+                            clip: None,
                         };
                     }
                 }

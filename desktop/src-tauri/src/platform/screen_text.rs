@@ -123,6 +123,78 @@ pub(crate) fn visible_length(length: isize, cap: isize) -> Option<isize> {
     (length <= DEFAULT_MAX_CHARS as isize).then(|| length.min(cap))
 }
 
+/// Whether the windows of this app may be asked about at all: never YapYap's
+/// own, a password manager's, or those of an app that can't be named.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn may_ask_windows(app_id: Option<&str>) -> bool {
+    app_id.is_some_and(|id| !is_yapyap_app(id) && !crate::correction_watch::private_app(id))
+}
+
+/// The answers for "this element has no such attribute".
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const AX_UNSUPPORTED: i32 = -25205;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const AX_NO_VALUE: i32 = -25212;
+
+/// Role and subrole from a batched answer. The batch can report another error
+/// for an attribute an element simply lacks, so an unexpected one is settled by
+/// asking again one at a time. `None` for a password field, or if that fails.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn role_and_subrole(
+    role: Result<String, i32>,
+    subrole: Result<String, i32>,
+    ask_singly: impl FnOnce() -> Option<(String, Option<String>)>,
+) -> Option<(String, Option<String>)> {
+    let (role, subrole) = match (role, subrole) {
+        (Ok(role), Ok(subrole)) => (role, Some(subrole)),
+        (Ok(role), Err(AX_UNSUPPORTED | AX_NO_VALUE)) => (role, None),
+        _ => ask_singly()?,
+    };
+    let secure = "AXSecureTextField";
+    (role != secure && subrole.as_deref() != Some(secure)).then_some((role, subrole))
+}
+
+/// A rectangle on screen.
+#[cfg_attr(windows, allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Whether an element lies wholly outside what can be seen. Not known to, if
+/// either rectangle is unknown.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn out_of_view(clip: Option<Rect>, frame: Option<Rect>) -> bool {
+    let (Some(clip), Some(frame)) = (clip, frame) else {
+        return false;
+    };
+    let cut = overlap(clip, frame);
+    cut.width <= 0.0 || cut.height <= 0.0
+}
+
+/// What can still be seen inside a scroll area or page at `frame`.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn cut_to(clip: Option<Rect>, frame: Option<Rect>) -> Option<Rect> {
+    match (clip, frame) {
+        (Some(clip), Some(frame)) => Some(overlap(clip, frame)),
+        (clip, frame) => clip.or(frame),
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn overlap(a: Rect, b: Rect) -> Rect {
+    let (x, y) = (a.x.max(b.x), a.y.max(b.y));
+    Rect {
+        x,
+        y,
+        width: ((a.x + a.width).min(b.x + b.width) - x).max(0.0),
+        height: ((a.y + a.height).min(b.y + b.height) - y).max(0.0),
+    }
+}
+
 /// What an element answers when asked for its visible text.
 #[cfg(any(windows, target_os = "macos", test))]
 pub(crate) enum Visible {
@@ -377,6 +449,8 @@ pub(crate) struct NodeInfo {
     /// True when extracting `text` already covers this node's descendants
     /// (e.g. `Document`/`Edit` `TextPattern`, `AXTextArea`, `AXStaticText`).
     pub stop_descending: bool,
+    /// What the children can be seen in, if this node cuts that down.
+    pub clip: Option<Rect>,
 }
 
 impl NodeInfo {
@@ -385,6 +459,7 @@ impl NodeInfo {
             kind,
             text: None,
             stop_descending: true,
+            clip: None,
         }
     }
 
@@ -393,6 +468,7 @@ impl NodeInfo {
             kind,
             text: None,
             stop_descending: false,
+            clip: None,
         }
     }
 
@@ -401,6 +477,7 @@ impl NodeInfo {
             kind,
             text: Some((text, truncated)),
             stop_descending: true,
+            clip: None,
         }
     }
 }
@@ -573,7 +650,14 @@ pub(crate) trait ScreenTextSource: Send + 'static {
     /// 2. Otherwise the verified top-level window (`AXWindow` on macOS).
     fn content_root(&mut self, deadline: Instant) -> Option<Self::Node>;
 
-    /// Inspects one node, returning its coarse kind and any visible text.
+    /// What can be seen around `root`, which the walk starts from: the window,
+    /// cut by every scroll area and page that holds `root`.
+    fn clip_around(&mut self, _root: &Self::Node, _deadline: Instant) -> Option<Rect> {
+        None
+    }
+
+    /// Inspects one node, returning its coarse kind and any visible text. A
+    /// node outside `clip` is `NodeKind::Offscreen`, unless it is the root.
     /// Must return `NodeKind::SecureOrUnknown` on failed/timed-out security or
     /// role queries (fail-closed), and `NodeKind::Chrome` for title bars, tab
     /// strips, toolbars, menu bars, status bars, bookmarks, and address bars.
@@ -581,6 +665,7 @@ pub(crate) trait ScreenTextSource: Send + 'static {
         &mut self,
         node: &Self::Node,
         is_root: bool,
+        clip: Option<Rect>,
         remaining_chars: usize,
         deadline: Instant,
     ) -> NodeInfo;
@@ -637,10 +722,11 @@ pub(crate) fn walk_source_tree<S: ScreenTextSource>(
 ) {
     let max_elements = sink.max_elements();
     let mut enqueued: usize = 1;
-    let mut stack: Vec<(S::Node, usize, bool, bool)> = Vec::with_capacity(64);
-    stack.push((root, 0, true, false));
+    let clip = source.clip_around(&root, deadline);
+    let mut stack = Vec::with_capacity(64);
+    stack.push((root, 0, true, false, clip));
 
-    while let Some((node, depth, is_root, parent_is_window)) = stack.pop() {
+    while let Some((node, depth, is_root, parent_is_window, clip)) = stack.pop() {
         if options.cancelled() {
             break;
         }
@@ -663,7 +749,7 @@ pub(crate) fn walk_source_tree<S: ScreenTextSource>(
             break;
         }
 
-        let info = source.inspect_node(&node, is_root, remaining_chars, deadline);
+        let info = source.inspect_node(&node, is_root, clip, remaining_chars, deadline);
         match info.kind {
             NodeKind::SecureOrUnknown | NodeKind::Chrome | NodeKind::Offscreen => {
                 continue;
@@ -723,7 +809,8 @@ pub(crate) fn walk_source_tree<S: ScreenTextSource>(
         let child_parent_is_window = info.kind == NodeKind::Window;
         enqueued = enqueued.saturating_add(children.len());
         for child in children.into_iter().rev() {
-            stack.push((child, depth + 1, false, child_parent_is_window));
+            let clip = info.clip.or(clip);
+            stack.push((child, depth + 1, false, child_parent_is_window, clip));
         }
     }
 }
@@ -955,6 +1042,9 @@ mod tests {
         text: Option<String>,
         delay: Duration,
         children: Vec<FakeNode>,
+        frame: Option<Rect>,
+        /// A scroll area or page.
+        cuts: bool,
     }
 
     impl FakeNode {
@@ -964,6 +1054,8 @@ mod tests {
                 text: None,
                 delay: Duration::ZERO,
                 children,
+                frame: None,
+                cuts: false,
             }
         }
 
@@ -973,6 +1065,8 @@ mod tests {
                 text: Some(text.to_owned()),
                 delay: Duration::ZERO,
                 children: Vec::new(),
+                frame: None,
+                cuts: false,
             }
         }
 
@@ -1057,6 +1151,10 @@ mod tests {
             self.focused.take().unwrap_or(FocusedRead::Unavailable)
         }
 
+        fn clip_around(&mut self, _root: &FakeNode, _deadline: Instant) -> Option<Rect> {
+            Some(rect(0.0, 0.0, 800.0, 600.0))
+        }
+
         fn content_root(&mut self, _deadline: Instant) -> Option<FakeNode> {
             self.walk_called.store(true, Ordering::SeqCst);
             if self.flip_focus_on_walk {
@@ -1068,12 +1166,22 @@ mod tests {
         fn inspect_node(
             &mut self,
             node: &FakeNode,
-            _is_root: bool,
+            is_root: bool,
+            clip: Option<Rect>,
             _remaining_chars: usize,
             _deadline: Instant,
         ) -> NodeInfo {
             if !node.delay.is_zero() {
                 std::thread::sleep(node.delay);
+            }
+            if !is_root && out_of_view(clip, node.frame) {
+                return NodeInfo::skip(NodeKind::Offscreen);
+            }
+            if node.cuts {
+                return NodeInfo {
+                    clip: cut_to(clip, node.frame),
+                    ..NodeInfo::container(node.kind)
+                };
             }
             match node.kind {
                 NodeKind::Chrome | NodeKind::Offscreen | NodeKind::SecureOrUnknown => {
@@ -1086,6 +1194,7 @@ mod tests {
                         kind,
                         text: Some((t.clone(), false)),
                         stop_descending: false,
+                        clip: None,
                     },
                     None => NodeInfo::container(kind),
                 },
@@ -1489,6 +1598,113 @@ mod tests {
         assert!(!same_window(None, Some(1), equal));
         assert!(!same_window(Some(&1), None, equal));
         assert!(!same_window(None::<&u8>, None, equal));
+    }
+
+    fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn text_scrolled_out_of_a_scroll_area_or_page_is_not_read() {
+        let at = |mut node: FakeNode, y: f64, height: f64| {
+            node.frame = Some(rect(0.0, y, 800.0, height));
+            node
+        };
+        let cutting = |mut node: FakeNode| {
+            node.cuts = true;
+            node
+        };
+        let line = |text: &str, y: f64| at(FakeNode::leaf(NodeKind::TextLeaf, text), y, 20.0);
+        // A page taller than the scroll area that holds it, under a header. All
+        // of these lines are inside the 600-high window.
+        let page = cutting(at(
+            FakeNode::container(
+                NodeKind::ContentContainer,
+                vec![
+                    line("scrolled above", 40.0),
+                    line("in view", 200.0),
+                    line("below the fold", 500.0),
+                ],
+            ),
+            -100.0,
+            2000.0,
+        ));
+        let area = cutting(at(
+            FakeNode::container(NodeKind::ContentContainer, vec![page]),
+            100.0,
+            300.0,
+        ));
+        let root = FakeNode::container(NodeKind::Container, vec![line("header", 40.0), area]);
+        let mut source = FakeSource::new(Some("app.exe"));
+        source.root = Some(root);
+        let options = ReadOptions::default();
+        let started = Instant::now();
+        let read = run_source_sync(
+            source,
+            &options,
+            started,
+            started + options.timeout,
+            &TextCollector::new(options.max_chars, options.max_elements),
+        );
+        assert_eq!(read.text, "header\nin view");
+
+        assert!(!out_of_view(None, Some(rect(0.0, 900.0, 1.0, 1.0))));
+        assert!(!out_of_view(Some(rect(0.0, 0.0, 1.0, 1.0)), None));
+        assert!(out_of_view(
+            Some(rect(0.0, 0.0, 800.0, 600.0)),
+            Some(rect(10.0, 10.0, 0.0, 20.0))
+        ));
+    }
+
+    #[test]
+    fn a_missing_subrole_the_batch_calls_an_error_is_asked_about_again() {
+        let never = || -> Option<(String, Option<String>)> { panic!("asked again") };
+        let group = || Ok::<_, i32>("AXGroup".to_string());
+        let plain = Some(("AXGroup".to_string(), None));
+        for none in [AX_UNSUPPORTED, AX_NO_VALUE] {
+            assert_eq!(role_and_subrole(group(), Err(none), never), plain);
+        }
+        // -25200 is a plain failure; the single call says what is really there.
+        assert_eq!(
+            role_and_subrole(group(), Err(-25200), || plain.clone()),
+            plain
+        );
+        assert_eq!(
+            role_and_subrole(Err(-25200), Err(-25200), || plain.clone()),
+            plain
+        );
+        assert_eq!(role_and_subrole(group(), Err(-25200), || None), None);
+        assert_eq!(role_and_subrole(Err(-25204), group(), || None), None);
+        // A password field, however it is found out.
+        let secure = || Ok("AXSecureTextField".to_string());
+        assert_eq!(role_and_subrole(secure(), Err(AX_NO_VALUE), never), None);
+        assert_eq!(role_and_subrole(group(), secure(), never), None);
+        assert_eq!(
+            role_and_subrole(group(), Err(-25200), || {
+                Some(("AXTextField".into(), Some("AXSecureTextField".into())))
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn a_private_app_has_no_window_asked_about() {
+        for id in [
+            "com.1password.1password",
+            "com.apple.keychainaccess",
+            "com.apple.Passwords",
+            "com.jingxuan-zhang.yapyap",
+            "com.jingxuan-zhang.yapyap.dev",
+        ] {
+            assert!(!may_ask_windows(Some(id)), "{id}");
+        }
+        assert!(!may_ask_windows(None));
+        assert!(may_ask_windows(Some("com.apple.textedit")));
     }
 
     #[test]
