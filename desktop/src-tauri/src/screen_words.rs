@@ -894,6 +894,8 @@ struct Context {
     tongue: Tongue,
     /// Most words of the line are in capitals.
     shouting: bool,
+    /// Whether the line has a word that isn't all capitals.
+    plain_word: bool,
     /// The token is in backticks.
     quoted_code: bool,
     /// It follows a greeting that starts the line.
@@ -1475,16 +1477,13 @@ fn scrub_grouped_secrets(text: &str, mask: &mut [u8]) {
     }
 }
 
-fn contains_email_address(raw: &str) -> bool {
-    if !raw.contains('@') {
-        return false;
-    }
-    for part in raw.split([',', ';', '<', '>', '(', ')', '"', '\'']) {
-        if looks_like_email(part.trim()) {
-            return true;
-        }
-    }
-    false
+/// An `@` with a letter, a digit or `._-+` on both sides, whatever else surrounds
+/// the address. `@types/node` is none.
+fn contains_email_address(chunk: &str) -> bool {
+    let of_address = |c: char| c.is_alphanumeric() || "._-+".contains(c);
+    chunk
+        .match_indices('@')
+        .any(|(at, _)| chunk[..at].ends_with(of_address) && chunk[at + 1..].starts_with(of_address))
 }
 
 fn looks_like_jwt_chunk(s: &str) -> bool {
@@ -1563,14 +1562,16 @@ fn looks_like_code(part: &str) -> bool {
 }
 
 /// Judges one line, or the comment in it, from nothing but itself.
-fn judge(part: &str, may_be_code: bool) -> (Tongue, bool) {
+fn judge(part: &str, may_be_code: bool) -> (Tongue, bool, bool) {
     let (mut words, mut capitals, mut markers) = (0usize, 0usize, 0u64);
     let mut shouted = 0usize;
+    let mut plain_word = false;
     let mut sentence_start = true;
     for (_, chunk) in runs(part, |c| !c.is_whitespace()) {
         let word = trim_edge_punct(chunk);
         if word.chars().any(char::is_alphabetic) {
             words += 1;
+            plain_word |= word.chars().any(|c| c.is_alphabetic() && !c.is_uppercase());
             if let Some(i) = ENGLISH_MARKERS
                 .iter()
                 .position(|marker| word.eq_ignore_ascii_case(marker))
@@ -1598,7 +1599,7 @@ fn judge(part: &str, may_be_code: bool) -> (Tongue, bool) {
     } else {
         Tongue::Other
     };
-    (tongue, shouted > 1 && shouted * 2 > words)
+    (tongue, shouted > 1 && shouted * 2 > words, plain_word)
 }
 
 fn trim_edge_punct(s: &str) -> &str {
@@ -1658,11 +1659,12 @@ fn update_sentence_state(raw_chunk: &str, at_sentence_start: &mut bool) {
 impl Scan<'_> {
     /// Takes the words of the part of a line that starts at `at`.
     fn part(&mut self, at: usize, original: &str, may_be_code: bool) {
-        let (tongue, shouting) = judge(original, may_be_code);
+        let (tongue, shouting, plain_word) = judge(original, may_be_code);
         let masked = &self.text[at..at + original.len()];
         let mut context = Context {
             tongue,
             shouting,
+            plain_word,
             quoted_code: false,
             greeted: false,
             sentence_start: true,
@@ -1804,19 +1806,6 @@ impl Scan<'_> {
             entry.display_dist = dist;
         }
     }
-}
-
-fn looks_like_email(s: &str) -> bool {
-    let stripped = s.strip_prefix("mailto:").unwrap_or(s);
-    let Some((local, domain)) = stripped.split_once('@') else {
-        return false;
-    };
-    !local.is_empty()
-        && !domain.is_empty()
-        && !domain.contains('@')
-        && domain.contains('.')
-        && !domain.starts_with('.')
-        && !domain.ends_with('.')
 }
 
 fn strip_url_scheme(s: &str) -> Option<&str> {
@@ -1991,7 +1980,12 @@ fn classify(token: &str, lower: &str, context: Context) -> Option<Kind> {
         return english_or_code.then_some(Kind::Identifier);
     }
     if is_acronym(token, lower) {
-        return (!context.shouting).then_some(Kind::Acronym);
+        // Letters alone may be an ordinary word in capitals, as in a list the
+        // reader gives one item per line.
+        let stem = token.strip_suffix('s').unwrap_or(token);
+        let word_in_capitals =
+            stem.chars().all(|c| c.is_ascii_uppercase()) && (stem.len() > 6 || !context.plain_word);
+        return (!context.shouting && !word_in_capitals).then_some(Kind::Acronym);
     }
     if UI_AND_LANG_COMMON.contains(&lower) {
         return None;
@@ -2463,6 +2457,7 @@ fn looks_high_entropy(token: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::screen_text::TextCollector;
     use std::time::Instant;
 
     #[test]
@@ -2911,6 +2906,83 @@ mod tests {
             .join(end);
             assert_eq!(pick_words(&text, &[], 40), ["SafeSymbolOne"], "{end:?}");
         }
+    }
+
+    #[test]
+    fn an_address_goes_whole_wherever_it_stands() {
+        const ADDRESSES: &[&str] = &[
+            "AliceSmith@example.org",
+            "bob.jones+NewsList@mail.example.co.uk",
+            "c_d-e@sub.ExampleHost.io",
+            "Zoë.Müller@bücher.example",
+            "DemoAdmin@BuildBox",
+        ];
+        const AROUND: &[(&str, &str)] = &[
+            ("", ""),
+            ("", "."),
+            ("", ","),
+            ("", ";"),
+            ("", ")"),
+            ("(", ")."),
+            ("<", ">,"),
+            ("\"", "\""),
+            ("'", "'?"),
+            ("mailto:", ""),
+            ("[", "](mailto:x)"),
+            ("“", "”!"),
+            ("「", "」。"),
+        ];
+        let mut failures = Vec::new();
+        for address in ADDRESSES {
+            for (before, after) in AROUND {
+                let around = format!("{before}{address}{after}");
+                for text in [
+                    format!("{around} wrote back and told us."),
+                    format!("Please send that to {around} when you can."),
+                    format!("Please email {around}"),
+                ] {
+                    let words = pick_words(&text, &[], 40);
+                    if !words.is_empty() {
+                        failures.push(format!("{text:?} -> {words:?}"));
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        for package in ["@types/node", "(@types/node),", "\"@vitejs/plugin-react\""] {
+            assert!(!contains_email_address(package), "{package}");
+        }
+    }
+
+    #[test]
+    fn a_list_in_capitals_gives_no_words() {
+        const LISTS: &[&[&str]] = &[
+            &["SHOPPING", "MILK", "BREAD", "EGGS", "RICE", "SOAP", "TEA"],
+            &[
+                "DIAGNOSIS",
+                "ASTHMA",
+                "FLU",
+                "COPD",
+                "HIV",
+                "ANEMIA",
+                "GOUT",
+            ],
+            &["EINKAUF", "MILCH", "BROT", "EIER", "KÄSE", "REIS", "SEIFE"],
+            &[
+                "BEFUND", "KREBS", "GRIPPE", "ASTHMA", "GICHT", "HERZ", "NIERE",
+            ],
+        ];
+        for list in LISTS {
+            // As the reader joins the elements it walks past.
+            let collector = TextCollector::new(1_000, 100);
+            for item in *list {
+                assert!(collector.push_chunk(item));
+            }
+            let (text, ..) = collector.take();
+            assert_eq!(pick_words(&text, &[], 40), Vec::<String>::new(), "{text:?}");
+        }
+        // Beside an ordinary word, a short one is an acronym.
+        assert_eq!(pick_words("the HWND handle", &[], 40), ["HWND"]);
     }
 
     #[test]
