@@ -18,12 +18,12 @@
 //!   silently woken. When `options.wake == true`, wakes within the bounded wake
 //!   budget; Chromium keeps accessibility enabled for that process until exit.
 use super::{
-    claim_process_wake, content_above, truncate_head, FocusedRead, Level, NodeInfo, NodeKind,
-    ProcessKey, ReadMethod, ReadOptions, ScreenTextSource, MAX_WHOLE_TEXT_FALLBACK_CHARS,
+    claim_process_wake, content_above, visible_or_short, FocusedRead, Level, NodeInfo, NodeKind,
+    ProcessKey, ReadMethod, ReadOptions, ScreenTextSource, Visible,
 };
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{E_NOTIMPL, HWND};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
     SAFEARRAY,
@@ -418,8 +418,8 @@ impl ScreenTextSource for NativeSource {
             else {
                 return FocusedRead::Unavailable;
             };
-            match read_text_pattern_visible(&pattern, max_chars, deadline) {
-                Some((text, truncated)) if !text.trim().is_empty() => {
+            match visible_text(&pattern, max_chars, deadline) {
+                Visible::Text(text, truncated) if !text.trim().is_empty() => {
                     FocusedRead::Text { text, truncated }
                 }
                 _ => FocusedRead::Unavailable,
@@ -526,9 +526,7 @@ impl ScreenTextSource for NativeSource {
             if let Ok(pattern) =
                 cached.GetCachedPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
             {
-                if let Some((text, cut)) =
-                    read_text_pattern_visible_or_small(&pattern, remaining_chars, deadline)
-                {
+                if let Some((text, cut)) = read_text_pattern(&pattern, remaining_chars, deadline) {
                     if !text.trim().is_empty() {
                         let stop = [UIA_EditControlTypeId, UIA_DocumentControlTypeId]
                             .contains(&control_type);
@@ -887,16 +885,21 @@ fn is_content_name_control(kind: UIA_CONTROLTYPE_ID) -> bool {
     .contains(&kind)
 }
 
-unsafe fn read_text_pattern_visible(
+unsafe fn visible_text(
     pattern: &IUIAutomationTextPattern,
     max_chars: usize,
     deadline: Instant,
-) -> Option<(String, bool)> {
-    let ranges = pattern.GetVisibleRanges().ok()?;
-    let count = ranges.Length().ok()?;
-    if count <= 0 {
-        return None;
-    }
+) -> Visible {
+    let ranges = match pattern.GetVisibleRanges() {
+        Ok(ranges) => ranges,
+        Err(error) if error.code() == E_NOTIMPL || error.code().0 as u32 == UIA_E_NOTSUPPORTED => {
+            return Visible::NoRanges;
+        }
+        Err(_) => return Visible::Unreadable,
+    };
+    let Ok(count) = ranges.Length() else {
+        return Visible::Unreadable;
+    };
     let mut out = String::new();
     let mut chars_read = 0usize;
     let mut truncated = false;
@@ -940,37 +943,24 @@ unsafe fn read_text_pattern_visible(
             chars_read += piece_chars;
         }
     }
-    Some((out, truncated))
+    Visible::Text(out, truncated)
 }
 
-/// Prefers `GetVisibleRanges()`. Without visible ranges, reads the document
-/// ONLY when its whole text is at most `MAX_WHOLE_TEXT_FALLBACK_CHARS` (4,000);
-/// longer documents without visible ranges are skipped so off-screen text is
-/// never read.
-unsafe fn read_text_pattern_visible_or_small(
+/// The visible text. A document without visible ranges at all is read only when
+/// it is short, so that text out of view is never read.
+unsafe fn read_text_pattern(
     pattern: &IUIAutomationTextPattern,
     max_chars: usize,
     deadline: Instant,
 ) -> Option<(String, bool)> {
-    if let Some((text, cut)) = read_text_pattern_visible(pattern, max_chars, deadline) {
-        if !text.trim().is_empty() {
-            return Some((text, cut));
+    let visible = visible_text(pattern, max_chars, deadline);
+    visible_or_short(visible, max_chars, |ask| {
+        if Instant::now() >= deadline {
+            return None;
         }
-    }
-    if Instant::now() >= deadline {
-        return None;
-    }
-    let doc = pattern.DocumentRange().ok()?;
-    let probe = (MAX_WHOLE_TEXT_FALLBACK_CHARS + 1) as i32;
-    let raw = doc.GetText(probe).ok()?.to_string();
-    if raw.chars().count() > MAX_WHOLE_TEXT_FALLBACK_CHARS {
-        return None;
-    }
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    Some(truncate_head(trimmed, max_chars))
+        let document = pattern.DocumentRange().ok()?;
+        Some(document.GetText(ask as i32).ok()?.to_string())
+    })
 }
 
 #[cfg(test)]

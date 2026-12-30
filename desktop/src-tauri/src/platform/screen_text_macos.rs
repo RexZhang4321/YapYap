@@ -20,9 +20,9 @@
 //! - Reuses `insertion_macos` Chromium detection and wake-at-most-once logic,
 //!   bounded to its own share of the read budget.
 use super::{
-    claim_process_wake, content_above, label_fits, same_window, truncate_head, visible_length,
+    claim_process_wake, content_above, label_fits, same_window, visible_length, visible_or_short,
     FocusedRead, Level, NodeInfo, NodeKind, ProcessKey, ReadMethod, ReadOptions, ScreenTextSource,
-    MAX_WHOLE_TEXT_FALLBACK_CHARS,
+    Visible, MAX_WHOLE_TEXT_FALLBACK_CHARS,
 };
 use crate::platform::{app_control_macos as app_control, insertion_macos};
 use core_foundation::{
@@ -364,8 +364,7 @@ fn text_attribute(element: &AxElement, name: &str) -> Option<String> {
     cf_string(&copy_attribute(element, name).ok()?)
 }
 
-fn range_attribute(element: &AxElement, name: &str) -> Option<Range> {
-    let value = copy_attribute(element, name).ok()?;
+fn range_value(value: &OwnedCf) -> Option<Range> {
     let mut range = Range::default();
     let ok = unsafe {
         CFGetTypeID(value.raw()) == AXValueGetTypeID()
@@ -553,59 +552,51 @@ fn element_children(
     (out, capped)
 }
 
-/// Reads visible text from a text area/field.
-/// - Prefers `AXVisibleCharacterRange` + `AXStringForRange`.
-/// - Without a visible range, reads the element ONLY if `AXNumberOfCharacters`
-///   is known and at most `MAX_WHOLE_TEXT_FALLBACK_CHARS` (4,000); longer or
-///   unbounded documents are skipped so off-screen text is never copied.
-fn read_text_area(
-    element: &AxElement,
-    max_chars: usize,
-    allow_small_whole_fallback: bool,
-) -> Option<(String, bool)> {
+/// What the element says is in view.
+fn visible_text(element: &AxElement, max_chars: usize) -> Visible {
+    let value = match copy_attribute(element, "AXVisibleCharacterRange") {
+        Ok(value) => value,
+        Err(AX_UNSUPPORTED) | Err(AX_NO_VALUE) => return Visible::NoRanges,
+        Err(_) => return Visible::Unreadable,
+    };
+    let Some(mut range) = range_value(&value) else {
+        return Visible::Unreadable;
+    };
+    if range.length == 0 {
+        return Visible::Text(String::new(), false);
+    }
+    let Some(length) = visible_length(range.length, max_chars as isize) else {
+        return Visible::Unreadable;
+    };
+    let truncated = length < range.length;
+    range.length = length;
+    match string_for_range(element, range) {
+        Some(text) => Visible::Text(text, truncated),
+        None => Visible::Unreadable,
+    }
+}
+
+/// Reads visible text from a text area/field. Without visible ranges at all, the
+/// element is read only if `AXNumberOfCharacters` is known and small, so that
+/// off-screen text is never copied.
+fn read_text_area(element: &AxElement, max_chars: usize) -> Option<(String, bool)> {
     if max_chars == 0 {
         return None;
     }
-    let cap = max_chars as isize;
-    let visible = range_attribute(element, "AXVisibleCharacterRange")
-        .and_then(|range| Some((visible_length(range.length, cap)?, range)));
-    if let Some((length, mut visible)) = visible {
-        let truncated = length < visible.length;
-        visible.length = length;
-        if let Some(text) = string_for_range(element, visible) {
-            if !text.trim().is_empty() {
-                return Some((text, truncated));
-            }
+    visible_or_short(visible_text(element, max_chars), max_chars, |ask| {
+        let total = number_attribute(element, "AXNumberOfCharacters")?;
+        if total <= 0 || total > MAX_WHOLE_TEXT_FALLBACK_CHARS as isize {
+            return None;
         }
-    }
-
-    if !allow_small_whole_fallback {
-        return None;
-    }
-    let total = number_attribute(element, "AXNumberOfCharacters")?;
-    if total <= 0 || total > MAX_WHOLE_TEXT_FALLBACK_CHARS as isize {
-        return None;
-    }
-    let ask = total.min(cap);
-    if let Some(text) = string_for_range(
-        element,
-        Range {
+        let range = Range {
             location: 0,
-            length: ask,
-        },
-    ) {
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            return Some((trimmed.to_owned(), total > ask));
-        }
-    }
-    // Length was verified <= 4,000 above, so `AXValue` is bounded.
-    let value = text_attribute(element, "AXValue")?;
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    Some(truncate_head(trimmed, max_chars))
+            length: total.min(ask as isize),
+        };
+        // Length was verified small above, so `AXValue` is bounded.
+        string_for_range(element, range)
+            .filter(|text| !text.trim().is_empty())
+            .or_else(|| text_attribute(element, "AXValue"))
+    })
 }
 
 /// A label's text, or nothing when it is too long to be all on screen.
@@ -893,7 +884,7 @@ impl ScreenTextSource for NativeSource {
         if !copy.is_some_and(|copy| self.content_above(copy, deadline).is_ok()) {
             return FocusedRead::Unavailable;
         }
-        match read_text_area(&focused, max_chars, true) {
+        match read_text_area(&focused, max_chars) {
             Some((text, truncated)) => FocusedRead::Text { text, truncated },
             None => FocusedRead::Unavailable,
         }
@@ -951,7 +942,7 @@ impl ScreenTextSource for NativeSource {
 
         match attrs.role.as_str() {
             "AXWebArea" | "AXScrollArea" => NodeInfo::container(NodeKind::ContentContainer),
-            "AXTextArea" | "AXTextField" => match read_text_area(node, remaining_chars, true) {
+            "AXTextArea" | "AXTextField" => match read_text_area(node, remaining_chars) {
                 Some((text, cut)) => NodeInfo::leaf(NodeKind::TextArea, text, cut),
                 None => NodeInfo::skip(NodeKind::TextArea),
             },

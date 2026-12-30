@@ -123,6 +123,42 @@ pub(crate) fn visible_length(length: isize, cap: isize) -> Option<isize> {
     (length <= DEFAULT_MAX_CHARS as isize).then(|| length.min(cap))
 }
 
+/// What an element answers when asked for its visible text.
+#[cfg(any(windows, target_os = "macos", test))]
+pub(crate) enum Visible {
+    /// It has no notion of a visible range.
+    NoRanges,
+    /// The text in view, which may be empty or blank, and whether it was cut.
+    Text(String, bool),
+    /// It may have visible ranges, but they can't be read.
+    Unreadable,
+}
+
+/// The text to take from an element. Only what it says is in view, even if that
+/// is nothing. An element without visible ranges at all may have its whole text
+/// read, but only a short one. `whole` returns up to the asked number of UTF-16
+/// units; more than the limit is asked for, so that a longer text shows.
+#[cfg(any(windows, target_os = "macos", test))]
+pub(crate) fn visible_or_short(
+    visible: Visible,
+    max_chars: usize,
+    whole: impl FnOnce(usize) -> Option<String>,
+) -> Option<(String, bool)> {
+    match visible {
+        Visible::Text(text, cut) => (!text.trim().is_empty()).then_some((text, cut)),
+        Visible::Unreadable => None,
+        Visible::NoRanges => {
+            // Two more: a provider may stop short of splitting a pair.
+            let text = whole(MAX_WHOLE_TEXT_FALLBACK_CHARS + 2)?;
+            if text.encode_utf16().count() > MAX_WHOLE_TEXT_FALLBACK_CHARS {
+                return None;
+            }
+            let text = text.trim();
+            (!text.is_empty()).then(|| truncate_head(text, max_chars))
+        }
+    }
+}
+
 /// Single-flight gate so at most one screen read runs at a time.
 static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
@@ -1453,6 +1489,39 @@ mod tests {
         assert!(!same_window(None, Some(1), equal));
         assert!(!same_window(Some(&1), None, equal));
         assert!(!same_window(None::<&u8>, None, equal));
+    }
+
+    #[test]
+    fn only_an_element_without_visible_ranges_has_its_short_whole_text_read() {
+        let never = |_: usize| -> Option<String> { panic!("the whole text was asked for") };
+        let shown = |text: &str| Visible::Text(text.into(), false);
+        // Scrolled to blank lines, or nothing in view: nothing is read.
+        assert_eq!(visible_or_short(shown("\n\n   \n"), 100, never), None);
+        assert_eq!(visible_or_short(shown(""), 100, never), None);
+        assert_eq!(visible_or_short(Visible::Unreadable, 100, never), None);
+        assert_eq!(
+            visible_or_short(shown("in view"), 100, never),
+            Some(("in view".into(), false))
+        );
+
+        // Without visible ranges, what a provider would return for `ask` units.
+        let whole = |text: String| {
+            move |ask: usize| {
+                let units: Vec<u16> = text.encode_utf16().take(ask).collect();
+                Some(String::from_utf16_lossy(&units))
+            }
+        };
+        let limit = MAX_WHOLE_TEXT_FALLBACK_CHARS;
+        let read = |text: String| visible_or_short(Visible::NoRanges, 20_000, whole(text));
+        assert_eq!(read("a".repeat(limit)).unwrap().0.len(), limit);
+        assert_eq!(read("a".repeat(limit + 1)), None);
+        // A character outside the basic plane takes two units.
+        assert_eq!(
+            read("\u{1F600}".repeat(limit / 2)).unwrap().0.len(),
+            limit * 2
+        );
+        assert_eq!(read("\u{1F600}".repeat(limit / 2 + 1)), None);
+        assert_eq!(read("\u{1F600}".repeat(limit * 3)), None);
     }
 
     #[test]
