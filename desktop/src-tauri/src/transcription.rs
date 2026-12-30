@@ -135,6 +135,21 @@ fn finalize(audio: &[u8], provider: &impl FinalSTT) -> Result<String, String> {
     provider.transcribe(audio)
 }
 
+/// What the upload's worker thread runs. The hints are looked up here, right
+/// before the request is built, so that switching screen words off while the
+/// upload waits for a thread still counts.
+fn upload_job<P: FinalSTT>(
+    audio: Vec<u8>,
+    profile: String,
+    session_id: Option<String>,
+    provider: impl FnOnce(crate::personalization::Hints) -> P,
+) -> impl FnOnce() -> Result<String, String> {
+    move || {
+        let hints = crate::personalization::hints_for_dictation(&profile, session_id.as_deref());
+        finalize(&audio, &provider(hints))
+    }
+}
+
 #[tauri::command]
 pub async fn transcribe_recording(request: tauri::ipc::Request<'_>) -> Result<String, String> {
     let audio = match request.body() {
@@ -148,18 +163,20 @@ pub async fn transcribe_recording(request: tauri::ipc::Request<'_>) -> Result<St
         .headers()
         .get("x-dictation-profile")
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("general");
+        .unwrap_or("general")
+        .to_owned();
     let session_id = request
         .headers()
         .get("x-dictation-session")
-        .and_then(|v| v.to_str().ok());
-    let hints = crate::personalization::hints_for_dictation(profile, session_id);
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let job = upload_job(audio, profile, session_id, |hints| OpenAiFinalSTT { hints });
     let permit = REQUESTS
         .try_acquire()
         .map_err(|_| "transcription_busy".to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
         let _permit = permit;
-        finalize(&audio, &OpenAiFinalSTT { hints })
+        job()
     })
     .await
     .map_err(|_| "transcription_operation_failed".to_string())?
@@ -375,6 +392,27 @@ mod tests {
         let body_disabled =
             String::from_utf8_lossy(&multipart_with(&wav(), &after_disable).unwrap()).into_owned();
         assert!(!body_disabled.contains("Kowalski"));
+    }
+
+    /// Stands in for the request, and reports the hints it was built with.
+    struct Heard(crate::personalization::Hints);
+    impl FinalSTT for Heard {
+        fn transcribe(&self, _: &[u8]) -> Result<String, String> {
+            Ok(self.0.keywords.join(" "))
+        }
+    }
+
+    #[test]
+    fn a_waiting_upload_takes_no_words_that_were_switched_off_meanwhile() {
+        let _shared = crate::screen_words::test_guard();
+        let sid = "transcribe-waiting";
+        let job = || upload_job(wav(), "general".into(), Some(sid.into()), Heard);
+        crate::screen_words::seed_session_for_test(sid, vec!["Kowalski".into()]);
+        assert!(job()().unwrap().contains("Kowalski"));
+        // Set up while the words were allowed, run after the switch went off.
+        let waiting = job();
+        crate::screen_words::disable_and_clear();
+        assert!(!waiting().unwrap().contains("Kowalski"));
     }
 
     #[test]

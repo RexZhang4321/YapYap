@@ -1,6 +1,6 @@
 //! Provisional STT only. Credentials and authenticated sockets remain native.
 use base64::{engine::general_purpose::STANDARD, Engine};
-use futures_util::{FutureExt, SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::sync::{
@@ -128,8 +128,15 @@ impl LiveEvent {
 }
 
 enum Input {
-    Audio(Vec<u8>),
+    /// A chunk, and when it was put into the queue.
+    Audio(Vec<u8>, Instant),
     Finish,
+}
+
+impl Input {
+    fn audio(bytes: Vec<u8>) -> Self {
+        Self::Audio(bytes, Instant::now())
+    }
 }
 struct Worker {
     id: String,
@@ -310,7 +317,7 @@ pub fn append_live_audio(
     };
     worker
         .sender
-        .try_send(Input::Audio(audio.clone()))
+        .try_send(Input::audio(audio.clone()))
         .map_err(|error| {
             match error {
                 mpsc::error::TrySendError::Full(_) => "live_backlog",
@@ -1300,15 +1307,6 @@ struct ScreenWordsUpdate {
     build: Box<dyn Fn(&[String]) -> crate::personalization::StreamContext + Send>,
 }
 
-enum ScreenWordsState {
-    /// The read hasn't finished.
-    Pending,
-    /// The words are here and may be sent.
-    Ready(crate::personalization::StreamContext),
-    /// No words, or no longer allowed to send them.
-    Nothing,
-}
-
 impl ScreenWordsUpdate {
     /// `None` when no read is to be expected: the switch is off or there is no
     /// usable session id.
@@ -1325,28 +1323,21 @@ impl ScreenWordsUpdate {
         })
     }
 
-    fn state(&mut self) -> ScreenWordsState {
+    /// The read hasn't finished, and may still bring words.
+    fn pending(&mut self) -> bool {
         // The sender goes away when the words are forgotten or revoked.
-        let gone = self.rx.has_changed().is_err();
-        match &*self.rx.borrow_and_update() {
+        self.rx.borrow_and_update().is_none() && self.rx.has_changed().is_ok()
+    }
+
+    /// What to send, if there are words and they may still leave the device.
+    fn context(&self) -> Option<crate::personalization::StreamContext> {
+        match &*self.rx.borrow() {
             Some((generation, words)) if !words.is_empty() && (self.allowed)(*generation) => {
-                ScreenWordsState::Ready((self.build)(words))
+                Some((self.build)(words))
             }
-            Some(_) => ScreenWordsState::Nothing,
-            None if gone => ScreenWordsState::Nothing,
-            None => ScreenWordsState::Pending,
+            _ => None,
         }
     }
-}
-
-/// Puts `message` in the socket's write buffer only if that needs no waiting.
-/// It leaves with the next frame that is flushed. Returns `false` to try again
-/// later. A broken connection shows up on the next ordinary read or write.
-fn feed_without_waiting<K: futures_util::Sink<Message> + Unpin>(
-    socket: &mut K,
-    message: Message,
-) -> bool {
-    socket.feed(message).now_or_never().is_some()
 }
 
 #[cfg(test)]
@@ -1389,11 +1380,11 @@ async fn stream_with_screen_words<S: AsyncRead + AsyncWrite + Unpin>(
     // that model the screen words may therefore only go out before the first
     // audio, which is kept back for them for a short while. Never send this
     // update after audio here. The realtime models lose nothing and take it
-    // whenever the words arrive.
+    // in front of any audio.
     let mut holding_audio = setup.kind == StreamKind::Live && screen_words.is_some();
     // The first input, kept aside while the words are awaited. The hold counts
-    // from its arrival: the microphone may take long to start, and the read
-    // starts only then.
+    // from when that audio was queued: the microphone may take long to start,
+    // and the read starts only then.
     let mut kept: Option<Input> = None;
     let mut hold_until: Option<Instant> = None;
     let mut bytes_sent = 0;
@@ -1401,34 +1392,20 @@ async fn stream_with_screen_words<S: AsyncRead + AsyncWrite + Unpin>(
     let mut realtime_delta_bytes = 0usize;
     let mut realtime_done_text: Option<String> = None;
     loop {
-        let mut awaiting_words = false;
-        if ready && !finishing {
-            match screen_words.as_mut().map(ScreenWordsUpdate::state) {
-                Some(ScreenWordsState::Pending) => awaiting_words = true,
-                Some(ScreenWordsState::Nothing) => screen_words = None,
-                Some(ScreenWordsState::Ready(context)) => {
-                    if context_matches(setup.kind, &setup.context, &context)
-                        || feed_without_waiting(
-                            &mut socket,
-                            screen_words_session_update(setup.kind, &context, &setup.context),
-                        )
-                    {
-                        screen_words = None;
-                    }
-                }
-                None => {}
-            }
-            holding_audio &=
-                screen_words.is_some() && hold_until.is_none_or(|until| Instant::now() < until);
+        if ready && holding_audio {
+            holding_audio = screen_words
+                .as_mut()
+                .is_some_and(ScreenWordsUpdate::pending)
+                && hold_until.is_none_or(|until| Instant::now() < until);
         }
         tokio::select! {
             _ = tokio::time::sleep_until(deadline), if !ready || finishing => return Err("live_timeout".into()),
-            _ = tokio::time::sleep_until(hold_until.unwrap_or_else(Instant::now)), if holding_audio && hold_until.is_some() && ready && !finishing => {}
+            _ = tokio::time::sleep_until(hold_until.unwrap_or_else(Instant::now)), if holding_audio && hold_until.is_some() && ready => {}
             _ = async {
                 if let Some(update) = screen_words.as_mut() {
                     let _ = update.rx.changed().await;
                 }
-            }, if awaiting_words => {}
+            }, if holding_audio && ready => {}
             message = socket.next() => {
                 let message = message.ok_or("live_disconnected")?.map_err(socket_error)?;
                 match message {
@@ -1519,8 +1496,8 @@ async fn stream_with_screen_words<S: AsyncRead + AsyncWrite + Unpin>(
             }, if !finishing && if holding_audio { hold_until.is_none() } else { ready } => {
                 if holding_audio {
                     match &input {
-                        Some(Input::Audio(_)) => {
-                            hold_until = Some(Instant::now() + SCREEN_WORDS_HOLD);
+                        Some(Input::Audio(_, queued)) => {
+                            hold_until = Some(*queued + SCREEN_WORDS_HOLD);
                         }
                         // Nothing to hold for.
                         _ => holding_audio = false,
@@ -1529,7 +1506,16 @@ async fn stream_with_screen_words<S: AsyncRead + AsyncWrite + Unpin>(
                     continue;
                 }
                 match input {
-                    Some(Input::Audio(bytes)) => {
+                    Some(Input::Audio(bytes, _)) => {
+                        // The screen words travel only directly in front of
+                        // audio, and only if they are still allowed right now.
+                        if let Some(context) = screen_words.as_ref().and_then(ScreenWordsUpdate::context) {
+                            screen_words = None;
+                            if !context_matches(setup.kind, &setup.context, &context) {
+                                let update = screen_words_session_update(setup.kind, &context, &setup.context);
+                                timeout(NETWORK_TIMEOUT, socket.feed(update)).await.map_err(|_| "live_timeout".to_string())?.map_err(socket_error)?;
+                            }
+                        }
                         if setup.kind == StreamKind::Live {
                             screen_words = None;
                         }
@@ -1781,7 +1767,7 @@ mod tests {
             )
             .await
         });
-        sender.send(Input::Audio(vec![7; 4_800])).await.unwrap();
+        sender.send(Input::audio(vec![7; 4_800])).await.unwrap();
         // The first frame the provider sees is audio, not session.update.
         let first: Value =
             serde_json::from_str(server.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
@@ -1823,7 +1809,7 @@ mod tests {
             tokio::spawn(
                 async move { stream(client, receiver, "fixture", &|_| Ok(()), setup).await },
             );
-        sender.send(Input::Audio(vec![7; 4_800])).await.unwrap();
+        sender.send(Input::audio(vec![7; 4_800])).await.unwrap();
         let sent = server.next().await.unwrap().unwrap();
         assert_eq!(sent, configuration_for(&general_hints, Some(&coding_hints)));
         // Omitting prompt/keywords would keep the old values at OpenAI, so
@@ -2213,7 +2199,7 @@ mod tests {
         let config = server.next().await.unwrap().unwrap();
         assert_eq!(config, configuration());
         // Input queues until the provider acknowledges its configuration.
-        sender.send(Input::Audio(vec![42; 4_800])).await.unwrap();
+        sender.send(Input::audio(vec![42; 4_800])).await.unwrap();
         server
             .send(Message::Text(
                 json!({"type":"session.updated"}).to_string().into(),
@@ -2274,7 +2260,7 @@ mod tests {
         for _ in 0..QUEUE_SIZE {
             worker
                 .sender
-                .try_send(Input::Audio(vec![0; MAX_CHUNK]))
+                .try_send(Input::audio(vec![0; MAX_CHUNK]))
                 .unwrap();
         }
         assert!(matches!(
@@ -2323,7 +2309,7 @@ mod tests {
         let (client, mut server) = sockets().await;
         let (sender, receiver) = mpsc::channel(QUEUE_SIZE);
         let (cancel, mut cancelled) = watch::channel(false);
-        sender.send(Input::Audio(vec![0; MAX_CHUNK])).await.unwrap();
+        sender.send(Input::audio(vec![0; MAX_CHUNK])).await.unwrap();
         let task = tokio::spawn(async move {
             tokio::select! {
                 biased;
@@ -2683,7 +2669,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            sender.send(Input::Audio(vec![9; 4_800])).await.unwrap();
+            sender.send(Input::audio(vec![9; 4_800])).await.unwrap();
             let append: Value =
                 serde_json::from_str(server.next().await.unwrap().unwrap().to_text().unwrap())
                     .unwrap();
@@ -2757,7 +2743,7 @@ mod tests {
             tokio::spawn(
                 async move { stream(client, receiver, "rt-inc", &|_| Ok(()), setup).await },
             );
-        sender.send(Input::Audio(vec![5; 4_800])).await.unwrap();
+        sender.send(Input::audio(vec![5; 4_800])).await.unwrap();
         sender.send(Input::Finish).await.unwrap();
         let _ = server.next().await; // append
         let _ = server.next().await; // commit
@@ -2803,7 +2789,7 @@ mod tests {
             )
             .await
         });
-        sender.send(Input::Audio(vec![3; 4_800])).await.unwrap();
+        sender.send(Input::audio(vec![3; 4_800])).await.unwrap();
         sender.send(Input::Finish).await.unwrap();
         let _ = server.next().await; // append
         let _ = server.next().await; // commit
@@ -2865,7 +2851,7 @@ mod tests {
             tokio::spawn(
                 async move { stream(client, receiver, "rt-prov", &|_| Ok(()), setup).await },
             );
-        sender.send(Input::Audio(vec![3; 4_800])).await.unwrap();
+        sender.send(Input::audio(vec![3; 4_800])).await.unwrap();
         sender.send(Input::Finish).await.unwrap();
         let _ = server.next().await; // append
         let _ = server.next().await; // commit
@@ -2917,7 +2903,7 @@ mod tests {
             )
             .await
         });
-        sender.send(Input::Audio(vec![3; 4_800])).await.unwrap();
+        sender.send(Input::audio(vec![3; 4_800])).await.unwrap();
         sender.send(Input::Finish).await.unwrap();
         let _ = server.next().await;
         let _ = server.next().await;
@@ -2961,7 +2947,7 @@ mod tests {
         let task = tokio::spawn(async move {
             stream(client, receiver, "rt-empty-delta", &|_| Ok(()), setup).await
         });
-        sender.send(Input::Audio(vec![3; 4_800])).await.unwrap();
+        sender.send(Input::audio(vec![3; 4_800])).await.unwrap();
         sender.send(Input::Finish).await.unwrap();
         let _ = server.next().await; // append
         let _ = server.next().await; // commit
@@ -2993,7 +2979,7 @@ mod tests {
             tokio::spawn(
                 async move { stream(client, receiver, "rt-quiet", &|_| Ok(()), setup).await },
             );
-        sender.send(Input::Audio(vec![3; 4_800])).await.unwrap();
+        sender.send(Input::audio(vec![3; 4_800])).await.unwrap();
         sender.send(Input::Finish).await.unwrap();
         let _ = server.next().await; // append
         let _ = server.next().await; // commit
@@ -3386,7 +3372,7 @@ mod tests {
                     let offset_us = (bytes_fed as u64 * 1_000_000) / PROBE_BYTES_PER_SEC as u64;
                     tokio::time::sleep_until(start + Duration::from_micros(offset_us)).await;
                 }
-                if sender.send(Input::Audio(chunk)).await.is_err() {
+                if sender.send(Input::audio(chunk)).await.is_err() {
                     break;
                 }
             }
@@ -3665,7 +3651,7 @@ mod tests {
     }
 
     fn chunk(mark: u8) -> Input {
-        Input::Audio(vec![mark; 4_800])
+        Input::audio(vec![mark; 4_800])
     }
 
     fn read_done(session: &str, words: &[&str]) {
@@ -3957,6 +3943,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn words_that_are_switched_off_before_the_first_audio_are_never_sent() {
+        let _shared = crate::screen_words::test_guard();
+        for kind in StreamKind::ALL {
+            read_done("sw-off-quiet", &["Ghostty"]);
+            let mut d = dictate(kind, true, "sw-off-quiet").await;
+            // Ready, words there, no audio yet: nothing goes out by itself.
+            silent_for(&mut d.server, 80).await;
+            crate::screen_words::disable_and_clear();
+            d.audio.send(chunk(1)).await.unwrap();
+            assert_eq!(audio_mark(&next_json(&mut d.server).await), 1, "{kind:?}");
+            release(d, kind).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn audio_queued_while_connecting_counts_towards_the_hold() {
+        let _shared = crate::screen_words::test_guard();
+        let (client, mut server) = sockets().await;
+        let (audio, receiver) = mpsc::channel(QUEUE_SIZE);
+        let words = ScreenWordsUpdate::for_session("sw-queued", "general".into());
+        // Queued, then the connection takes longer than the hold to exist.
+        audio.send(chunk(1)).await.unwrap();
+        tokio::time::sleep(SCREEN_WORDS_HOLD + Duration::from_millis(10)).await;
+        let context = crate::personalization::stream_context_for_profile("general");
+        let setup = Setup {
+            kind: StreamKind::Live,
+            warm: true,
+            requested: Instant::now(),
+            configured: Some(context.clone()),
+            context,
+            finish_timeout: Duration::from_secs(2),
+        };
+        let connected = Instant::now();
+        let task = tokio::spawn(async move {
+            stream_with_screen_words(client, receiver, "queued", &|_| Ok(()), setup, words).await
+        });
+        assert_eq!(audio_mark(&next_json(&mut server).await), 1);
+        assert!(
+            connected.elapsed() < SCREEN_WORDS_HOLD / 2,
+            "held again for {:?}",
+            connected.elapsed()
+        );
+        release(
+            Dictating {
+                server,
+                audio,
+                task,
+            },
+            StreamKind::Live,
+        )
+        .await;
+        crate::screen_words::forget_screen_words("sw-queued".into());
+    }
+
+    #[tokio::test]
     async fn only_a_refusal_of_the_screen_words_update_is_ignored() {
         let _shared = crate::screen_words::test_guard();
         read_done("sw-refused", &["Ghostty"]);
@@ -4059,77 +4100,6 @@ mod tests {
             crate::screen_words::forget_screen_words("sw-a".into());
             crate::screen_words::forget_screen_words("sw-b".into());
         }
-    }
-
-    /// A sink that can never take another message without waiting.
-    struct Clogged;
-    impl futures_util::Sink<Message> for Clogged {
-        type Error = Error;
-        fn poll_ready(
-            self: std::pin::Pin<&mut Self>,
-            _: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Result<(), Error>> {
-            std::task::Poll::Pending
-        }
-        fn start_send(self: std::pin::Pin<&mut Self>, _: Message) -> Result<(), Error> {
-            unreachable!("never ready")
-        }
-        fn poll_flush(
-            self: std::pin::Pin<&mut Self>,
-            _: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Result<(), Error>> {
-            std::task::Poll::Pending
-        }
-        fn poll_close(
-            self: std::pin::Pin<&mut Self>,
-            _: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Result<(), Error>> {
-            std::task::Poll::Pending
-        }
-    }
-
-    #[tokio::test]
-    async fn a_full_socket_buffer_never_makes_the_update_wait() {
-        assert!(!feed_without_waiting(
-            &mut Clogged,
-            realtime_response_create()
-        ));
-
-        // The provider reads nothing and the pipe holds less than the update:
-        // release is still handled at once.
-        let _shared = crate::screen_words::test_guard();
-        read_done("sw-full", &["liveTranscription.ts", "screen_words.rs"]);
-        let (client, server) = tokio::io::duplex(64);
-        let client = WebSocketStream::from_raw_socket(
-            client,
-            tokio_tungstenite::tungstenite::protocol::Role::Client,
-            None,
-        )
-        .await;
-        let (audio, receiver) = mpsc::channel(QUEUE_SIZE);
-        audio.send(Input::Finish).await.unwrap();
-        let context = crate::personalization::stream_context_for_profile("general");
-        let setup = Setup {
-            kind: StreamKind::RealtimeMini,
-            warm: true,
-            requested: Instant::now(),
-            configured: Some(context.clone()),
-            context,
-            finish_timeout: Duration::from_secs(2),
-        };
-        let started = Instant::now();
-        let words = ScreenWordsUpdate::for_session("sw-full", "general".into());
-        let result =
-            stream_with_screen_words(client, receiver, "full", &|_| Ok(()), setup, words).await;
-        assert_eq!(result, Ok(()));
-        // Only the 500 ms allowed for closing the socket.
-        assert!(
-            started.elapsed() < Duration::from_millis(1_500),
-            "{:?}",
-            started.elapsed()
-        );
-        drop(server);
-        crate::screen_words::forget_screen_words("sw-full".into());
     }
 
     #[tokio::test]
