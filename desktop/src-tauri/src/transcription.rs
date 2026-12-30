@@ -2,7 +2,7 @@
 use tokio::sync::Semaphore;
 
 const MAX_AUDIO_BYTES: usize = 25_000_000;
-const BOUNDARY: &str = "yapyap-wav-boundary";
+pub(crate) const BOUNDARY: &str = "yapyap-wav-boundary";
 /// A new dictation may finish while an earlier one is still uploading.
 static REQUESTS: Semaphore = Semaphore::const_new(3);
 
@@ -61,7 +61,10 @@ fn validate_audio(audio: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn multipart_with(audio: &[u8], hints: &crate::personalization::Hints) -> Result<Vec<u8>, String> {
+pub(crate) fn multipart_with(
+    audio: &[u8],
+    hints: &crate::personalization::Hints,
+) -> Result<Vec<u8>, String> {
     validate_audio(audio)?;
     // PCM bytes can contain any byte sequence: reject a delimiter collision.
     if audio
@@ -97,7 +100,7 @@ fn multipart_with(audio: &[u8], hints: &crate::personalization::Hints) -> Result
     Ok(body)
 }
 
-fn transcription_status(status: u32) -> Result<(), String> {
+pub(crate) fn transcription_status(status: u32) -> Result<(), String> {
     let code = match status {
         200 => return Ok(()),
         401 => "transcription_unauthorized",
@@ -112,7 +115,7 @@ fn transcription_status(status: u32) -> Result<(), String> {
     Err(code.into())
 }
 
-fn parse_transcript(response: &[u8]) -> Result<String, String> {
+pub(crate) fn parse_transcript(response: &[u8]) -> Result<String, String> {
     let value: serde_json::Value = serde_json::from_slice(response)
         .map_err(|_| "transcription_response_invalid".to_string())?;
     let text = value

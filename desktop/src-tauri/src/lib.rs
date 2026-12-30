@@ -29,6 +29,8 @@ mod pcm_buffer;
 mod personalization;
 mod recording_export;
 mod screen_words;
+#[cfg(test)]
+mod screen_words_probe;
 use menus::show_main_window;
 use platform::insertion;
 mod openai;

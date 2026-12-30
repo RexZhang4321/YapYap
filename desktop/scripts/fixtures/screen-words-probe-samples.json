@@ -1,0 +1,140 @@
+{
+  "version": 1,
+  "description": "Synthetic made-up sentences for the opt-in on-screen words real-API probe. No real user data; no overlap with built-in coding_terms.rs.",
+  "distractors": [
+    "tauri.conf.json",
+    "build.rs",
+    "pyproject.toml",
+    "alembic.ini",
+    "justfile",
+    "flake.nix",
+    "renovate.json",
+    "biome.json",
+    "oxlint.json",
+    "Makefile.in",
+    "SessionStore",
+    "AudioRingBuffer",
+    "flushPendingChunks",
+    "window_bounds",
+    "retry_backoff_ms",
+    "merge_delta_spans",
+    "ScreenTextWalker",
+    "decodePcmFrame",
+    "CaretAnchor",
+    "hotkey_guard",
+    "Axum",
+    "Serde",
+    "Valkey",
+    "ClickHouse",
+    "Qdrant",
+    "Typesense",
+    "Turso",
+    "Hono",
+    "Valibot",
+    "Biome",
+    "Oxc",
+    "Zed",
+    "Linear",
+    "Sentry",
+    "Grafana",
+    "Loki",
+    "Katarzyna",
+    "Oluwaseun",
+    "Bhattacharya",
+    "Lindqvist",
+    "Takahashi",
+    "OPS-804",
+    "ENG-219",
+    "BUG-531"
+  ],
+  "samples": [
+    {
+      "id": "target-01",
+      "kind": "target",
+      "spoken": "Open live transcription dot t s and fix parse screen hint for H A N sixty nine tonight.",
+      "intended": "Open liveTranscription.ts and fix parseScreenHint for HAN-69 tonight.",
+      "expected_words": ["liveTranscription.ts", "parseScreenHint", "HAN-69"],
+      "forbidden_hints": []
+    },
+    {
+      "id": "target-02",
+      "kind": "target",
+      "spoken": "Ask Priya Szymanski if cargo dot toml still pins tokio tungstenite on main.",
+      "intended": "Ask Priya Szymanski if Cargo.toml still pins tokio-tungstenite on main.",
+      "expected_words": ["Szymanski", "Cargo.toml", "tokio-tungstenite"],
+      "forbidden_hints": []
+    },
+    {
+      "id": "target-03",
+      "kind": "target",
+      "spoken": "Move clear underscore cache out of screen underscore words dot r s because reqwest retries.",
+      "intended": "Move clear_cache out of screen_words.rs because reqwest retries.",
+      "expected_words": ["screen_words.rs", "clear_cache", "reqwest"],
+      "forbidden_hints": []
+    },
+    {
+      "id": "target-04",
+      "kind": "target",
+      "spoken": "Tell Mateo Kowalski that Ghostty renders fine while Meilisearch indexes the catalog.",
+      "intended": "Tell Mateo Kowalski that Ghostty renders fine while Meilisearch indexes the catalog.",
+      "expected_words": ["Kowalski", "Ghostty", "Meilisearch"],
+      "forbidden_hints": []
+    },
+    {
+      "id": "target-05",
+      "kind": "target",
+      "spoken": "We moved the query layer to Kysely and DuckDB after build query plan stalled.",
+      "intended": "We moved the query layer to Kysely and DuckDB after buildQueryPlan stalled.",
+      "expected_words": ["Kysely", "DuckDB", "buildQueryPlan"],
+      "forbidden_hints": []
+    },
+    {
+      "id": "target-06",
+      "kind": "target",
+      "spoken": "Assign Q R T four twelve to Niamh Gallagher and check caddy file soon.",
+      "intended": "Assign QRT-412 to Niamh Gallagher and check Caddyfile soon.",
+      "expected_words": ["QRT-412", "Niamh", "Caddyfile"],
+      "forbidden_hints": []
+    },
+    {
+      "id": "target-07",
+      "kind": "target",
+      "spoken": "Check if Pydantic passes before Polars runs normalize underscore frame tonight.",
+      "intended": "Check if Pydantic passes before Polars runs normalize_frame tonight.",
+      "expected_words": ["Pydantic", "Polars", "normalize_frame"],
+      "forbidden_hints": []
+    },
+    {
+      "id": "target-08",
+      "kind": "target",
+      "spoken": "Update rollup dot config dot m j s so Zustand stops resetting Tiptap drafts.",
+      "intended": "Update rollup.config.mjs so Zustand stops resetting Tiptap drafts.",
+      "expected_words": ["rollup.config.mjs", "Zustand", "Tiptap"],
+      "forbidden_hints": []
+    },
+    {
+      "id": "control-01",
+      "kind": "control",
+      "spoken": "Our flight to Tokyo faced gusty winds near the polar route before dinner.",
+      "intended": "Our flight to Tokyo faced gusty winds near the polar route before dinner.",
+      "expected_words": [],
+      "forbidden_hints": ["tokio", "Ghostty", "Polars"]
+    },
+    {
+      "id": "control-02",
+      "kind": "control",
+      "spoken": "Send a quick request to the hotel caddy to keep bags tip top.",
+      "intended": "Send a quick request to the hotel caddy to keep bags tip top.",
+      "expected_words": [],
+      "forbidden_hints": ["reqwest", "Caddyfile", "Tiptap"]
+    },
+    {
+      "id": "control-03",
+      "kind": "control",
+      "spoken": "Light drizzle hit the cargo deck, so we packed the prism safely.",
+      "intended": "Light drizzle hit the cargo deck, so we packed the prism safely.",
+      "expected_words": [],
+      "forbidden_hints": ["DrizzleORM", "Cargo.toml", "Prisma"]
+    }
+  ]
+}

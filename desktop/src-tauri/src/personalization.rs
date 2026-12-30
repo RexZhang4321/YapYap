@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-mod coding_terms;
+pub(crate) mod coding_terms;
 
 const FILE_NAME: &str = "personalization.json";
 const MAX_TERMS: usize = 300;
