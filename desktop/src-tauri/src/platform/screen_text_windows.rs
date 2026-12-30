@@ -18,8 +18,8 @@
 //!   silently woken. When `options.wake == true`, wakes within the bounded wake
 //!   budget; Chromium keeps accessibility enabled for that process until exit.
 use super::{
-    truncate_last_screenful, FocusedRead, NodeInfo, NodeKind, ReadOptions, ScreenTextSource,
-    FALLBACK_MAX_CHARS, FALLBACK_MAX_LINES,
+    claim_process_wake, truncate_last_screenful, FocusedRead, NodeInfo, NodeKind, ReadMethod,
+    ReadOptions, ScreenTextSource, FALLBACK_MAX_CHARS, FALLBACK_MAX_LINES,
 };
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -133,13 +133,22 @@ pub(crate) struct NativeSource {
 unsafe impl Send for NativeSource {}
 
 impl NativeSource {
-    #[allow(dead_code)] // Step 1 (HAN-69): called by `read_visible_text` in Step 2.
-    pub(crate) fn new(options: &ReadOptions) -> Option<Self> {
+    pub(crate) fn new(options: &ReadOptions) -> Result<Self, ReadMethod> {
         let hwnd = unsafe { GetForegroundWindow() };
         if hwnd == 0 {
-            return None;
+            return Err(ReadMethod::Unavailable);
         }
-        Self::for_window(hwnd, true, options)
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+        if pid == 0 {
+            return Err(ReadMethod::SkippedUnknownApp);
+        }
+        if pid == std::process::id() {
+            return Err(ReadMethod::SkippedSelf);
+        }
+        Self::for_window(hwnd, true, options).ok_or(ReadMethod::Unavailable)
     }
 
     pub(crate) fn for_window(
@@ -300,6 +309,7 @@ impl ScreenTextSource for NativeSource {
         if rwh_hwnds.is_empty() {
             return;
         }
+        let mut wake_allowed: Option<bool> = None;
         for rwh in rwh_hwnds {
             if Instant::now() >= wake_deadline {
                 if !options.wake {
@@ -318,7 +328,18 @@ impl ScreenTextSource for NativeSource {
                     self.asleep_web_root_ids.insert(id);
                 }
             } else {
-                wake_chromium_host(&self.automation, &self.raw_walker, rwh, wake_deadline);
+                // Wake each Chromium/Electron process at most once.
+                let may_wake = *wake_allowed.get_or_insert_with(|| claim_process_wake(self.pid));
+                if may_wake {
+                    wake_chromium_host(&self.automation, &self.raw_walker, rwh, wake_deadline);
+                } else {
+                    self.asleep_rwh_hwnds.insert(rwh);
+                    if let Some(id) =
+                        chromium_web_root_runtime_id(&self.automation, &self.raw_walker, rwh)
+                    {
+                        self.asleep_web_root_ids.insert(id);
+                    }
+                }
             }
         }
     }

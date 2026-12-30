@@ -1,13 +1,12 @@
 //! Fail-closed stub for platforms without a native screen-text reader.
-use super::{FocusedRead, NodeInfo, NodeKind, ReadOptions, ScreenTextSource};
+use super::{FocusedRead, NodeInfo, NodeKind, ReadMethod, ReadOptions, ScreenTextSource};
 use std::time::Instant;
 
 pub(crate) struct NativeSource;
 
 impl NativeSource {
-    #[allow(dead_code)] // Step 1 (HAN-69): called by `read_visible_text` in Step 2.
-    pub(crate) fn new(_options: &ReadOptions) -> Option<Self> {
-        None
+    pub(crate) fn new(_options: &ReadOptions) -> Result<Self, ReadMethod> {
+        Err(ReadMethod::Unavailable)
     }
 }
 

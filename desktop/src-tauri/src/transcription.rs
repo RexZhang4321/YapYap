@@ -149,7 +149,11 @@ pub async fn transcribe_recording(request: tauri::ipc::Request<'_>) -> Result<St
         .get("x-dictation-profile")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("general");
-    let hints = crate::personalization::hints_for_profile(profile);
+    let session_id = request
+        .headers()
+        .get("x-dictation-session")
+        .and_then(|v| v.to_str().ok());
+    let hints = crate::personalization::hints_for_dictation(profile, session_id);
     let permit = REQUESTS
         .try_acquire()
         .map_err(|_| "transcription_busy".to_string())?;
@@ -318,6 +322,40 @@ mod tests {
             assert!(!body.contains("custom prompt injection"));
             assert!(!body.contains("TypeScript"));
         }
+    }
+
+    #[test]
+    fn multipart_includes_screen_words_and_reuses_them_for_try_again_until_forgotten() {
+        let mut p = crate::personalization::Personalization::default();
+        p.terms.push(crate::personalization::Term {
+            text: "YapYap".into(),
+            learned: false,
+            uses: 0,
+        });
+        let store = crate::personalization::Store::for_test(p, Some("code"));
+        let screen = vec!["liveTranscription.ts".to_string(), "Priya".to_string()];
+
+        // Initial upload and Try again both receive the dictation's screen words.
+        let hints = store.hints_for_profile_with_screen("code", &screen);
+        let first_body =
+            String::from_utf8_lossy(&multipart_with(&wav(), &hints).unwrap()).into_owned();
+        let retry_body =
+            String::from_utf8_lossy(&multipart_with(&wav(), &hints).unwrap()).into_owned();
+        for body in [&first_body, &retry_body] {
+            assert!(body.contains("name=\"keywords[]\"\r\n\r\nYapYap\r\n"));
+            assert!(body.contains("name=\"keywords[]\"\r\n\r\nliveTranscription.ts\r\n"));
+            assert!(body.contains("name=\"keywords[]\"\r\n\r\nPriya\r\n"));
+        }
+
+        // After screen words are turned off, Try again sends no screen words.
+        let mut p_off = crate::personalization::Personalization::default();
+        p_off.screen_words = false;
+        let store_off = crate::personalization::Store::for_test(p_off, Some("code"));
+        let hints_off = store_off.hints_for_profile_with_screen("code", &screen);
+        let body_off =
+            String::from_utf8_lossy(&multipart_with(&wav(), &hints_off).unwrap()).into_owned();
+        assert!(!body_off.contains("liveTranscription.ts"));
+        assert!(!body_off.contains("Priya"));
     }
 
     #[test]

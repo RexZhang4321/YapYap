@@ -16,6 +16,7 @@
 //! - Enforces character, element, and overall wall-clock limits (giving waking
 //!   its own bounded share of the budget), reporting `truncated = true` when
 //!   any limit is hit, and redacting screen text from `Debug` output.
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -47,16 +48,51 @@ pub(crate) const FALLBACK_MAX_LINES: usize = 60;
 pub(crate) const FALLBACK_MAX_CHARS: usize = 4_000;
 
 /// Single-flight gate so at most one screen read runs at a time.
-#[allow(dead_code)] // Step 1 (HAN-69): wired into dictation in Step 2.
 static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
+/// Maximum Chromium/Electron PIDs remembered for wake-once-per-process tracking.
+const MAX_WOKEN_PIDS: usize = 64;
+#[cfg_attr(
+    not(any(windows, target_os = "macos", test)),
+    allow(dead_code) // Unsupported stub never wakes Chromium/Electron processes.
+)]
+static WOKEN_PIDS: Mutex<VecDeque<u32>> = Mutex::new(VecDeque::new());
+
+fn claim_wake_in(woken: &Mutex<VecDeque<u32>>, pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let Ok(mut guard) = woken.lock() else {
+        return false;
+    };
+    if guard.contains(&pid) {
+        return false;
+    }
+    while guard.len() >= MAX_WOKEN_PIDS {
+        guard.pop_front();
+    }
+    guard.push_back(pid);
+    true
+}
+
+/// Records a Chromium/Electron wake attempt for `pid`, returning `true` only on
+/// the first wake for that process during this YapYap run.
+#[cfg_attr(
+    not(any(windows, target_os = "macos", test)),
+    allow(dead_code) // Unsupported stub never wakes Chromium/Electron processes.
+)]
+pub(crate) fn claim_process_wake(pid: u32) -> bool {
+    claim_wake_in(&WOKEN_PIDS, pid)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // Step 1 (HAN-69): some variants are platform-specific or used in Step 2.
+#[allow(dead_code)] // Platform-specific variants (e.g. NoPermission on macOS, SkippedSelf).
 pub enum ReadMethod {
     FocusedVisibleRange,
     TreeWalk,
     SkippedPrivateApp,
     SkippedUnknownApp,
+    SkippedSelf,
     SkippedShell,
     SkippedPassword,
     SkippedBusy,
@@ -68,13 +104,14 @@ pub enum ReadMethod {
 }
 
 impl ReadMethod {
-    #[allow(dead_code)] // Step 1 (HAN-69): used by measurement reports and Step 2.
+    #[allow(dead_code)] // Used by measurement tests and diagnostics.
     pub fn as_str(self) -> &'static str {
         match self {
             ReadMethod::FocusedVisibleRange => "focused_visible_range",
             ReadMethod::TreeWalk => "tree_walk",
             ReadMethod::SkippedPrivateApp => "skipped_private_app",
             ReadMethod::SkippedUnknownApp => "skipped_unknown_app",
+            ReadMethod::SkippedSelf => "skipped_self",
             ReadMethod::SkippedShell => "skipped_shell",
             ReadMethod::SkippedPassword => "skipped_password",
             ReadMethod::SkippedBusy => "skipped_busy",
@@ -563,10 +600,9 @@ impl Drop for InFlightGuard {
 
 /// Reads visible text from the frontmost window asynchronously. Never blocks
 /// the caller's thread or the main thread, and never runs two reads at once.
-#[allow(dead_code)] // Step 1 (HAN-69): wired into dictation in Step 2.
 pub async fn read_visible_text(options: ReadOptions) -> ScreenText {
     let opts_for_factory = options.clone();
-    read_visible_text_with(&IN_FLIGHT, options, move || {
+    read_visible_text_result(&IN_FLIGHT, options, move || {
         imp::NativeSource::new(&opts_for_factory)
     })
     .await
@@ -671,6 +707,7 @@ pub(crate) fn run_source_sync<S: ScreenTextSource>(
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn read_visible_text_with<S, F>(
     gate: &'static AtomicBool,
     options: ReadOptions,
@@ -679,6 +716,21 @@ pub(crate) async fn read_visible_text_with<S, F>(
 where
     S: ScreenTextSource,
     F: FnOnce() -> Option<S> + Send + 'static,
+{
+    read_visible_text_result(gate, options, move || {
+        factory().ok_or(ReadMethod::Unavailable)
+    })
+    .await
+}
+
+pub(crate) async fn read_visible_text_result<S, F>(
+    gate: &'static AtomicBool,
+    options: ReadOptions,
+    factory: F,
+) -> ScreenText
+where
+    S: ScreenTextSource,
+    F: FnOnce() -> Result<S, ReadMethod> + Send + 'static,
 {
     let started = Instant::now();
     if gate
@@ -699,14 +751,14 @@ where
         .spawn(move || {
             let guard = InFlightGuard(gate);
             let result = match factory() {
-                Some(source) => run_source_sync(
+                Ok(source) => run_source_sync(
                     source,
                     &worker_options,
                     started,
                     deadline,
                     &worker_collector,
                 ),
-                None => ScreenText::empty(ReadMethod::Unavailable, started.elapsed()),
+                Err(reason) => ScreenText::empty(reason, started.elapsed()),
             };
             // Release single-flight guard before notifying caller so an
             // immediate sequential call never races with `SkippedBusy`.
@@ -1214,5 +1266,31 @@ mod tests {
             truncate_last_screenful(&long_line, FALLBACK_MAX_LINES, FALLBACK_MAX_CHARS);
         assert!(cut2);
         assert_eq!(clamped.chars().count(), FALLBACK_MAX_CHARS);
+    }
+
+    #[test]
+    fn claim_process_wake_wakes_each_pid_at_most_once_and_bounds_cache() {
+        let woken = Mutex::new(VecDeque::new());
+        assert!(!claim_wake_in(&woken, 0));
+        assert!(claim_wake_in(&woken, 4242));
+        assert!(!claim_wake_in(&woken, 4242));
+        assert!(claim_wake_in(&woken, 4243));
+        assert!(!claim_wake_in(&woken, 4243));
+        for pid in 100..200 {
+            assert!(claim_wake_in(&woken, pid));
+        }
+        assert!(woken.lock().unwrap().len() <= MAX_WOKEN_PIDS);
+    }
+
+    #[tokio::test]
+    async fn skipped_self_error_propagates_without_reading() {
+        static GATE_SELF: AtomicBool = AtomicBool::new(false);
+        let res =
+            read_visible_text_result::<FakeSource, _>(&GATE_SELF, ReadOptions::default(), || {
+                Err(ReadMethod::SkippedSelf)
+            })
+            .await;
+        assert_eq!(res.how, ReadMethod::SkippedSelf);
+        assert!(res.text.is_empty());
     }
 }

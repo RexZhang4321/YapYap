@@ -20,8 +20,8 @@
 //! - Reuses `insertion_macos` Chromium detection and wake-at-most-once logic,
 //!   bounded to its own share of the read budget.
 use super::{
-    truncate_last_screenful, FocusedRead, NodeInfo, NodeKind, ReadOptions, ScreenTextSource,
-    FALLBACK_MAX_CHARS, FALLBACK_MAX_LINES,
+    claim_process_wake, truncate_last_screenful, FocusedRead, NodeInfo, NodeKind, ReadMethod,
+    ReadOptions, ScreenTextSource, FALLBACK_MAX_CHARS, FALLBACK_MAX_LINES,
 };
 use crate::platform::{app_control_macos as app_control, insertion_macos};
 use core_foundation::{
@@ -402,27 +402,34 @@ fn read_text_area(
 /// Captures BOTH PID and lowercased bundle identifier from a single
 /// `NSRunningApplication` snapshot so they can never disagree across an app
 /// switch.
-fn frontmost_app_identity() -> Option<(i32, String)> {
+fn frontmost_app_identity() -> Result<(i32, String), ReadMethod> {
     autoreleasepool(|_| unsafe {
         let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
         let application: *mut AnyObject = msg_send![workspace, frontmostApplication];
         if application.is_null() {
-            return None;
+            return Err(ReadMethod::SkippedUnknownApp);
         }
         let pid: i32 = msg_send![application, processIdentifier];
-        if pid <= 0 || pid == std::process::id() as i32 {
-            return None;
+        if pid <= 0 {
+            return Err(ReadMethod::SkippedUnknownApp);
+        }
+        if pid == std::process::id() as i32 {
+            return Err(ReadMethod::SkippedSelf);
         }
         let bundle: *mut AnyObject = msg_send![application, bundleIdentifier];
         if bundle.is_null() {
-            return None;
+            return Err(ReadMethod::SkippedUnknownApp);
         }
         let utf8: *const c_char = msg_send![bundle, UTF8String];
         if utf8.is_null() {
-            return None;
+            return Err(ReadMethod::SkippedUnknownApp);
         }
         let id = CStr::from_ptr(utf8).to_string_lossy().to_lowercase();
-        (!id.is_empty()).then_some((pid, id))
+        if id.is_empty() {
+            Err(ReadMethod::SkippedUnknownApp)
+        } else {
+            Ok((pid, id))
+        }
     })
 }
 
@@ -448,10 +455,12 @@ pub(crate) struct NativeSource {
 }
 
 impl NativeSource {
-    #[allow(dead_code)] // Step 1 (HAN-69): called by `read_visible_text` in Step 2.
-    pub(crate) fn new(options: &ReadOptions) -> Option<Self> {
+    pub(crate) fn new(options: &ReadOptions) -> Result<Self, ReadMethod> {
+        if !app_control::allowed_somewhere() {
+            return Err(ReadMethod::NoPermission);
+        }
         let (pid, app_id) = frontmost_app_identity()?;
-        Self::for_pid(pid, Some(app_id), true, options)
+        Self::for_pid(pid, Some(app_id), true, options).ok_or(ReadMethod::Unavailable)
     }
 
     fn for_pid(
@@ -568,8 +577,15 @@ impl ScreenTextSource for NativeSource {
         let Some(app) = self.app.as_ref() else {
             return;
         };
-        // Wake at most once (re-sending Chrome's flag restarts its tree build),
-        // then poll within `wake_deadline` leaving budget for the walk.
+        // Already awake: no need to send a wake flag or consume the per-PID claim.
+        if insertion_macos::chromium_app_awake_or_wake(app.raw(), false) {
+            return;
+        }
+        // Wake each Chromium/Electron process at most once (re-sending Chrome's
+        // flag restarts its tree build).
+        if !claim_process_wake(self.pid as u32) {
+            return;
+        }
         let mut sent_wake = false;
         loop {
             if insertion_macos::chromium_app_awake_or_wake(app.raw(), !sent_wake) {

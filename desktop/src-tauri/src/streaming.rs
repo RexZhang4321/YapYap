@@ -221,15 +221,36 @@ pub fn start_live_stream(
     events: Channel<LiveEvent>,
     profile: String,
     engine: String,
+    session_id: Option<String>,
     state: tauri::State<'_, LiveState>,
 ) -> Result<(), String> {
+    // Subscribe to any in-flight or completed screen words for this dictation
+    // before snapshotting context, so already-ready words go into the first
+    // session.update and later words trigger a mid-session update.
+    let (initial_screen_words, screen_words_rx) = session_id
+        .as_deref()
+        .map(crate::screen_words::subscribe)
+        .unwrap_or_default();
+    let profile_for_updates = profile.clone();
     // Snapshot this stream's hints and app style from the dictation's captured
     // profile before spawning so live transcription, realtime, upload and
     // cleanup all use the same app.
     let (kind, worker, receiver, mut cancelled, context) =
         prepare_live_start(stream_id, &engine, &state, || {
-            crate::personalization::stream_context_for_profile(&profile)
+            crate::personalization::stream_context_for_profile_with_screen(
+                &profile,
+                &initial_screen_words,
+            )
         })?;
+    let screen_updates = screen_words_rx.map(|rx| ScreenWordsUpdate {
+        rx,
+        build: Box::new(move |words| {
+            crate::personalization::stream_context_for_profile_with_screen(
+                &profile_for_updates,
+                words,
+            )
+        }),
+    });
     ACTIVE.fetch_add(1, Ordering::AcqRel);
     tauri::async_runtime::spawn(async move {
         let id = worker.id.clone();
@@ -260,7 +281,7 @@ pub fn start_live_stream(
                     configured,
                     finish_timeout: NETWORK_TIMEOUT,
                 };
-                stream(socket, receiver, &id, &emit, setup).await
+                stream_with_screen_words(socket, receiver, &id, &emit, setup, screen_updates).await
             } => {
                 if let Err(code) = result {
                     let mut event = LiveEvent::status(&id, "error"); event.code = Some(code);
@@ -1254,29 +1275,87 @@ pub(crate) fn key_changed() {
     }
 }
 
+struct ScreenWordsUpdate {
+    rx: watch::Receiver<Option<Vec<String>>>,
+    build: Box<dyn Fn(&[String]) -> crate::personalization::StreamContext + Send>,
+}
+
+/// Resolves once screen words for this dictation are ready, or returns `None`
+/// if the sender was dropped (forgotten or turned off).
+async fn next_screen_words(updates: &mut Option<ScreenWordsUpdate>) -> Option<Vec<String>> {
+    let u = updates.as_mut()?;
+    if let Some(words) = u.rx.borrow_and_update().clone() {
+        return Some(words);
+    }
+    loop {
+        if u.rx.changed().await.is_err() {
+            return None;
+        }
+        if let Some(words) = u.rx.borrow_and_update().clone() {
+            return Some(words);
+        }
+    }
+}
+
+/// Sends a best-effort mid-session `session.update` with newly arrived screen
+/// words. Never fails the dictation if sending times out or errors.
+async fn send_mid_session_update<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: &mut WebSocketStream<S>,
+    kind: StreamKind,
+    active_context: &mut crate::personalization::StreamContext,
+    next_context: crate::personalization::StreamContext,
+    mid_update_pending: &mut bool,
+) {
+    if context_matches(kind, active_context, &next_context) {
+        return;
+    }
+    let config = configuration_for_kind(kind, &next_context, Some(active_context));
+    if matches!(
+        timeout(Duration::from_secs(2), socket.send(config)).await,
+        Ok(Ok(()))
+    ) {
+        *active_context = next_context;
+        *mid_update_pending = true;
+    }
+}
+
+#[cfg(test)]
 async fn stream<S: AsyncRead + AsyncWrite + Unpin>(
+    socket: WebSocketStream<S>,
+    audio: mpsc::Receiver<Input>,
+    id: &str,
+    emit: &impl Fn(LiveEvent) -> Result<(), String>,
+    setup: Setup,
+) -> Result<(), String> {
+    stream_with_screen_words(socket, audio, id, emit, setup, None).await
+}
+
+async fn stream_with_screen_words<S: AsyncRead + AsyncWrite + Unpin>(
     mut socket: WebSocketStream<S>,
     mut audio: mpsc::Receiver<Input>,
     id: &str,
     emit: &impl Fn(LiveEvent) -> Result<(), String>,
     setup: Setup,
+    mut screen_updates: Option<ScreenWordsUpdate>,
 ) -> Result<(), String> {
     // A pre-warmed socket has already been configured and acknowledged, unless
     // this dictation's snapshotted context differs from what it was warmed with.
+    let mut active_context = setup.context.clone();
     let mut ready = setup
         .configured
         .as_ref()
-        .is_some_and(|configured| context_matches(setup.kind, configured, &setup.context));
+        .is_some_and(|configured| context_matches(setup.kind, configured, &active_context));
     if ready {
         emit(setup.ready(id))?;
     } else {
-        let config = configuration_for_kind(setup.kind, &setup.context, setup.configured.as_ref());
+        let config = configuration_for_kind(setup.kind, &active_context, setup.configured.as_ref());
         timeout(NETWORK_TIMEOUT, socket.send(config))
             .await
             .map_err(|_| "live_timeout".to_string())?
             .map_err(socket_error)?;
     }
     let mut finishing = false;
+    let mut mid_update_pending = false;
     let mut bytes_sent = 0;
     let mut deadline = Instant::now() + NETWORK_TIMEOUT;
     let mut realtime_delta_bytes = 0usize;
@@ -1284,20 +1363,39 @@ async fn stream<S: AsyncRead + AsyncWrite + Unpin>(
     loop {
         tokio::select! {
             _ = tokio::time::sleep_until(deadline), if !ready || finishing => return Err("live_timeout".into()),
+            words = next_screen_words(&mut screen_updates), if ready && !finishing && screen_updates.is_some() => {
+                // Consume the one-shot screen-word update; never wait again.
+                let builder = screen_updates.take();
+                if let (Some(words), Some(update)) = (words, builder) {
+                    if !words.is_empty() {
+                        let next_context = (update.build)(&words);
+                        send_mid_session_update(
+                            &mut socket,
+                            setup.kind,
+                            &mut active_context,
+                            next_context,
+                            &mut mid_update_pending,
+                        )
+                        .await;
+                    }
+                }
+            }
             message = socket.next() => {
                 let message = message.ok_or("live_disconnected")?.map_err(socket_error)?;
                 match message {
                     Message::Text(text) => {
                         let value: Value = serde_json::from_str(&text).map_err(|_| "live_response_invalid".to_string())?;
                         if setup.kind.is_realtime() {
-                            match parse_realtime_event(&value)? {
-                                RealtimeServerEvent::SessionUpdated => {
+                            match parse_realtime_event(&value) {
+                                Ok(RealtimeServerEvent::SessionUpdated) => {
                                     if !ready {
                                         ready = true;
                                         emit(setup.ready(id))?;
+                                    } else {
+                                        mid_update_pending = false;
                                     }
                                 }
-                                RealtimeServerEvent::TextDelta(delta) => {
+                                Ok(RealtimeServerEvent::TextDelta(delta)) => {
                                     if !finishing || delta.is_empty() {
                                         continue;
                                     }
@@ -1312,7 +1410,7 @@ async fn stream<S: AsyncRead + AsyncWrite + Unpin>(
                                     event.text = Some(delta);
                                     emit(event)?;
                                 }
-                                RealtimeServerEvent::TextDone(done) => {
+                                Ok(RealtimeServerEvent::TextDone(done)) => {
                                     if !finishing {
                                         continue;
                                     }
@@ -1322,7 +1420,7 @@ async fn stream<S: AsyncRead + AsyncWrite + Unpin>(
                                     realtime_done_text = Some(done);
                                     deadline = Instant::now() + setup.finish_timeout;
                                 }
-                                RealtimeServerEvent::ResponseDone(text) => {
+                                Ok(RealtimeServerEvent::ResponseDone(text)) => {
                                     if !finishing {
                                         continue;
                                     }
@@ -1339,19 +1437,51 @@ async fn stream<S: AsyncRead + AsyncWrite + Unpin>(
                                     let _ = timeout(Duration::from_millis(500), socket.close(None)).await;
                                     return Ok(());
                                 }
-                                RealtimeServerEvent::Other => {}
+                                Ok(RealtimeServerEvent::Other) => {}
+                                Err(code) => {
+                                    // A rejected mid-session screen-word update must never fail the dictation.
+                                    if mid_update_pending
+                                        && !finishing
+                                        && value["type"].as_str() == Some("error")
+                                        && code == "live_request_rejected"
+                                    {
+                                        mid_update_pending = false;
+                                        continue;
+                                    }
+                                    return Err(code);
+                                }
                             }
-                        } else if let Some(mut event) = provider_event(&value, id)? {
-                            if event.kind == "ready" {
-                                if ready { continue; }
-                                ready = true;
-                                event = setup.ready(id);
-                            }
-                            let completed = event.kind == "completed";
-                            emit(event)?;
-                            if finishing && completed {
-                                let _ = timeout(Duration::from_millis(500), socket.close(None)).await;
-                                return Ok(());
+                        } else {
+                            match provider_event(&value, id) {
+                                Ok(Some(mut event)) => {
+                                    if event.kind == "ready" {
+                                        if ready {
+                                            mid_update_pending = false;
+                                            continue;
+                                        }
+                                        ready = true;
+                                        event = setup.ready(id);
+                                    }
+                                    let completed = event.kind == "completed";
+                                    emit(event)?;
+                                    if finishing && completed {
+                                        let _ = timeout(Duration::from_millis(500), socket.close(None)).await;
+                                        return Ok(());
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(code) => {
+                                    // A rejected mid-session screen-word update must never fail the dictation.
+                                    if mid_update_pending
+                                        && !finishing
+                                        && value["type"].as_str() == Some("error")
+                                        && code == "live_request_rejected"
+                                    {
+                                        mid_update_pending = false;
+                                        continue;
+                                    }
+                                    return Err(code);
+                                }
                             }
                         }
                     }
@@ -1372,6 +1502,24 @@ async fn stream<S: AsyncRead + AsyncWrite + Unpin>(
                         if bytes_sent < 4_800 {
                             let _ = timeout(Duration::from_millis(500), socket.close(None)).await;
                             return Ok(());
+                        }
+                        // Non-blocking check: if screen words already arrived just before
+                        // release, apply them before commit / response.create without ever waiting.
+                        if let Some(update) = screen_updates.take() {
+                            let ready_words = update.rx.borrow().clone();
+                            if let Some(words) = ready_words {
+                                if !words.is_empty() {
+                                    let next_context = (update.build)(&words);
+                                    send_mid_session_update(
+                                        &mut socket,
+                                        setup.kind,
+                                        &mut active_context,
+                                        next_context,
+                                        &mut mid_update_pending,
+                                    )
+                                    .await;
+                                }
+                            }
                         }
                         finishing = true;
                         deadline = Instant::now() + setup.finish_timeout;
@@ -3444,6 +3592,439 @@ mod tests {
             server_task.await.unwrap();
             assert_eq!(outcome.text, expected);
             assert!(outcome.estimated_cost_usd > 0.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn screen_words_mid_session_update_live_and_unacknowledged_or_rejected_never_fail() {
+        let store = Arc::new(crate::personalization::Store::for_test(
+            crate::personalization::Personalization::default(),
+            Some("general"),
+        ));
+
+        // 1. Mid-session update on Live stream: unacknowledged update still lets audio & finish succeed.
+        {
+            let (client, mut server) = sockets().await;
+            let (sender, receiver) = mpsc::channel(QUEUE_SIZE);
+            let (sw_tx, sw_rx) = watch::channel(None);
+            let s_clone = store.clone();
+            let updates = ScreenWordsUpdate {
+                rx: sw_rx,
+                build: Box::new(move |words| {
+                    s_clone.stream_context_for_profile_with_screen("general", words)
+                }),
+            };
+            let base_ctx = store.stream_context_for_profile("general");
+            let setup = Setup {
+                kind: StreamKind::Live,
+                warm: true,
+                requested: Instant::now(),
+                context: base_ctx.clone(),
+                configured: Some(base_ctx),
+                finish_timeout: Duration::from_secs(2),
+            };
+            let observed = Arc::new(Mutex::new(Vec::new()));
+            let events = observed.clone();
+            let task = tokio::spawn(async move {
+                stream_with_screen_words(
+                    client,
+                    receiver,
+                    "live-mid",
+                    &move |e| {
+                        events.lock().unwrap().push(e);
+                        Ok(())
+                    },
+                    setup,
+                    Some(updates),
+                )
+                .await
+            });
+
+            // Stream audio chunk 1, then deliver screen words mid-session, then chunk 2 + Finish.
+            sender.send(Input::Audio(vec![1u8; 4_800])).await.unwrap();
+            let m1: Value =
+                serde_json::from_str(server.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(m1["type"], "input_audio_buffer.append");
+
+            sw_tx
+                .send(Some(vec!["liveTranscription.ts".into(), "Priya".into()]))
+                .unwrap();
+            let m2: Value =
+                serde_json::from_str(server.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(m2["type"], "session.update");
+            assert_eq!(
+                m2["session"]["audio"]["input"]["transcription"]["keywords"],
+                json!(["liveTranscription.ts", "Priya"])
+            );
+            // Intentionally do NOT send `session.updated` (unacknowledged).
+            sender.send(Input::Audio(vec![2u8; 4_800])).await.unwrap();
+            sender.send(Input::Finish).await.unwrap();
+
+            let m3: Value =
+                serde_json::from_str(server.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(m3["type"], "input_audio_buffer.append");
+            let m4: Value =
+                serde_json::from_str(server.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(m4["type"], "input_audio_buffer.commit");
+
+            server
+                .send(Message::Text(
+                    json!({
+                        "type": "conversation.item.input_audio_transcription.completed",
+                        "item_id": "item-1",
+                        "transcript": "check liveTranscription.ts"
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            assert!(task.await.unwrap().is_ok());
+            assert!(observed
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.kind == "completed"
+                    && e.text.as_deref() == Some("check liveTranscription.ts")));
+        }
+
+        // 2. Provider rejects mid-session `session.update` with `error`: dictation still succeeds.
+        {
+            let (client, mut server) = sockets().await;
+            let (sender, receiver) = mpsc::channel(QUEUE_SIZE);
+            let (sw_tx, sw_rx) = watch::channel(None);
+            let s_clone = store.clone();
+            let updates = ScreenWordsUpdate {
+                rx: sw_rx,
+                build: Box::new(move |words| {
+                    s_clone.stream_context_for_profile_with_screen("general", words)
+                }),
+            };
+            let base_ctx = store.stream_context_for_profile("general");
+            let setup = Setup {
+                kind: StreamKind::Live,
+                warm: true,
+                requested: Instant::now(),
+                context: base_ctx.clone(),
+                configured: Some(base_ctx),
+                finish_timeout: Duration::from_secs(2),
+            };
+            let task = tokio::spawn(async move {
+                stream_with_screen_words(
+                    client,
+                    receiver,
+                    "live-rej",
+                    &|_| Ok(()),
+                    setup,
+                    Some(updates),
+                )
+                .await
+            });
+
+            sw_tx.send(Some(vec!["Ghostty".into()])).unwrap();
+            let upd: Value =
+                serde_json::from_str(server.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(upd["type"], "session.update");
+            // Server rejects the mid-session update.
+            server
+                .send(Message::Text(
+                    json!({"type": "error", "error": {"code": "invalid_request_error", "message": "bad update"}})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+            sender.send(Input::Audio(vec![3u8; 4_800])).await.unwrap();
+            sender.send(Input::Finish).await.unwrap();
+            let _append = server.next().await.unwrap().unwrap();
+            let commit: Value =
+                serde_json::from_str(server.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(commit["type"], "input_audio_buffer.commit");
+            server
+                .send(Message::Text(
+                    json!({
+                        "type": "conversation.item.input_audio_transcription.completed",
+                        "item_id": "item-2",
+                        "transcript": "still worked"
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            assert!(task.await.unwrap().is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn realtime_applies_screen_words_before_response_create_ignores_late_and_never_waits_on_hung(
+    ) {
+        let store = Arc::new(crate::personalization::Store::for_test(
+            crate::personalization::Personalization::default(),
+            Some("code"),
+        ));
+
+        // 1. Words arrive right before release: sent in `Likely terms` BEFORE `response.create`.
+        {
+            let (client, mut server) = sockets().await;
+            let (sender, receiver) = mpsc::channel(QUEUE_SIZE);
+            let (sw_tx, sw_rx) = watch::channel(None);
+            let s_clone = store.clone();
+            let updates = ScreenWordsUpdate {
+                rx: sw_rx,
+                build: Box::new(move |words| {
+                    s_clone.stream_context_for_profile_with_screen("code", words)
+                }),
+            };
+            let base_ctx = store.stream_context_for_profile("code");
+            let setup = Setup {
+                kind: StreamKind::RealtimeMini,
+                warm: true,
+                requested: Instant::now(),
+                context: base_ctx.clone(),
+                configured: Some(base_ctx),
+                finish_timeout: Duration::from_secs(2),
+            };
+            let task = tokio::spawn(async move {
+                stream_with_screen_words(
+                    client,
+                    receiver,
+                    "rt-pre",
+                    &|_| Ok(()),
+                    setup,
+                    Some(updates),
+                )
+                .await
+            });
+
+            sender.send(Input::Audio(vec![1u8; 4_800])).await.unwrap();
+            let _a = server.next().await.unwrap().unwrap();
+            sw_tx
+                .send(Some(vec!["Kowalski".into(), "Supabase".into()]))
+                .unwrap();
+            sender.send(Input::Finish).await.unwrap();
+
+            let mut seen_types = Vec::new();
+            let mut saw_terms = false;
+            for _ in 0..3 {
+                let msg: Value =
+                    serde_json::from_str(server.next().await.unwrap().unwrap().to_text().unwrap())
+                        .unwrap();
+                let t = msg["type"].as_str().unwrap().to_owned();
+                if t == "session.update" {
+                    let instr = msg["session"]["instructions"].as_str().unwrap();
+                    assert!(instr.contains("Likely terms, only if they were spoken:"));
+                    assert!(instr.contains("Kowalski"));
+                    assert!(instr.contains("Supabase"));
+                    saw_terms = true;
+                }
+                seen_types.push(t);
+            }
+            assert!(saw_terms);
+            let upd_idx = seen_types
+                .iter()
+                .position(|t| t == "session.update")
+                .unwrap();
+            let create_idx = seen_types
+                .iter()
+                .position(|t| t == "response.create")
+                .unwrap();
+            assert!(
+                upd_idx < create_idx,
+                "session.update must precede response.create: {seen_types:?}"
+            );
+
+            server
+                .send(Message::Text(
+                    json!({
+                        "type": "response.done",
+                        "response": {
+                            "status": "completed",
+                            "output": [{
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [{"type": "output_text", "text": "Ask Kowalski about Supabase."}]
+                            }]
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            assert!(task.await.unwrap().is_ok());
+        }
+
+        // 2. Words never arrive (or arrive after release): finish proceeds immediately without delay.
+        {
+            let (client, mut server) = sockets().await;
+            let (sender, receiver) = mpsc::channel(QUEUE_SIZE);
+            let (sw_tx, sw_rx) = watch::channel(None);
+            let s_clone = store.clone();
+            let updates = ScreenWordsUpdate {
+                rx: sw_rx,
+                build: Box::new(move |words| {
+                    s_clone.stream_context_for_profile_with_screen("code", words)
+                }),
+            };
+            let base_ctx = store.stream_context_for_profile("code");
+            let setup = Setup {
+                kind: StreamKind::RealtimeMini,
+                warm: true,
+                requested: Instant::now(),
+                context: base_ctx.clone(),
+                configured: Some(base_ctx),
+                finish_timeout: Duration::from_secs(2),
+            };
+            let task = tokio::spawn(async move {
+                stream_with_screen_words(
+                    client,
+                    receiver,
+                    "rt-late",
+                    &|_| Ok(()),
+                    setup,
+                    Some(updates),
+                )
+                .await
+            });
+
+            sender.send(Input::Audio(vec![1u8; 4_800])).await.unwrap();
+            let _a = server.next().await.unwrap().unwrap();
+            let release_started = Instant::now();
+            sender.send(Input::Finish).await.unwrap();
+
+            let commit: Value =
+                serde_json::from_str(server.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(commit["type"], "input_audio_buffer.commit");
+            let create: Value =
+                serde_json::from_str(server.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(create["type"], "response.create");
+            assert!(
+                release_started.elapsed() < Duration::from_millis(200),
+                "release must never wait for hung screen read"
+            );
+
+            // Words arriving after release must not send another session.update.
+            let _ = sw_tx.send(Some(vec!["TooLateWord".into()]));
+            server
+                .send(Message::Text(
+                    json!({
+                        "type": "response.done",
+                        "response": {
+                            "status": "completed",
+                            "output": [{
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [{"type": "output_text", "text": "Done without screen words."}]
+                            }]
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            assert!(task.await.unwrap().is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn warm_socket_reuse_never_retains_previous_dictations_screen_words() {
+        let store = crate::personalization::Store::for_test(
+            crate::personalization::Personalization::default(),
+            Some("general"),
+        );
+        let dict1_ctx = store
+            .stream_context_for_profile_with_screen("general", &["Dict1SecretIdentifier".into()]);
+        let dict2_ctx = store.stream_context_for_profile("general");
+
+        // Live socket previously configured with Dictation 1's screen words:
+        // Dictation 2 must explicitly clear keywords to `[]`.
+        {
+            let (client, mut server) = sockets().await;
+            let (_sender, receiver) = mpsc::channel(QUEUE_SIZE);
+            let setup = Setup {
+                kind: StreamKind::Live,
+                warm: true,
+                requested: Instant::now(),
+                context: dict2_ctx.clone(),
+                configured: Some(dict1_ctx.clone()),
+                finish_timeout: Duration::from_secs(2),
+            };
+            let task = tokio::spawn(async move {
+                stream(client, receiver, "warm-live-2", &|_| Ok(()), setup).await
+            });
+            let upd: Value =
+                serde_json::from_str(server.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(upd["type"], "session.update");
+            assert_eq!(
+                upd["session"]["audio"]["input"]["transcription"]["keywords"],
+                json!([])
+            );
+            let _ = server.close(None).await;
+            let _ = task.await;
+        }
+
+        // Realtime socket previously configured with Dictation 1's screen words:
+        // Dictation 2 must send fresh instructions omitting Dictation 1's word.
+        {
+            let (client, mut server) = sockets().await;
+            let (_sender, receiver) = mpsc::channel(QUEUE_SIZE);
+            let setup = Setup {
+                kind: StreamKind::RealtimeMini,
+                warm: true,
+                requested: Instant::now(),
+                context: dict2_ctx.clone(),
+                configured: Some(dict1_ctx.clone()),
+                finish_timeout: Duration::from_secs(2),
+            };
+            let task = tokio::spawn(async move {
+                stream(client, receiver, "warm-rt-2", &|_| Ok(()), setup).await
+            });
+            let upd: Value =
+                serde_json::from_str(server.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(upd["type"], "session.update");
+            let instr = upd["session"]["instructions"].as_str().unwrap();
+            assert!(!instr.contains("Dict1SecretIdentifier"));
+            assert!(!instr.contains("Likely terms"));
+            let _ = server.close(None).await;
+            let _ = task.await;
+        }
+
+        // Words arriving BEFORE a warm stream starts also reconfigure the warm socket immediately.
+        {
+            let (client, mut server) = sockets().await;
+            let (_sender, receiver) = mpsc::channel(QUEUE_SIZE);
+            let setup = Setup {
+                kind: StreamKind::Live,
+                warm: true,
+                requested: Instant::now(),
+                context: dict1_ctx,
+                configured: Some(dict2_ctx),
+                finish_timeout: Duration::from_secs(2),
+            };
+            let task = tokio::spawn(async move {
+                stream(client, receiver, "warm-before", &|_| Ok(()), setup).await
+            });
+            let upd: Value =
+                serde_json::from_str(server.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            assert_eq!(
+                upd["session"]["audio"]["input"]["transcription"]["keywords"],
+                json!(["Dict1SecretIdentifier"])
+            );
+            let _ = server.close(None).await;
+            let _ = task.await;
         }
     }
 
