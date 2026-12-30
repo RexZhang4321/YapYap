@@ -18,8 +18,8 @@
 //!   silently woken. When `options.wake == true`, wakes within the bounded wake
 //!   budget; Chromium keeps accessibility enabled for that process until exit.
 use super::{
-    claim_process_wake, truncate_head, FocusedRead, NodeInfo, NodeKind, ProcessKey, ReadMethod,
-    ReadOptions, ScreenTextSource, MAX_WHOLE_TEXT_FALLBACK_CHARS,
+    claim_process_wake, content_above, truncate_head, FocusedRead, Level, NodeInfo, NodeKind,
+    ProcessKey, ReadMethod, ReadOptions, ScreenTextSource, MAX_WHOLE_TEXT_FALLBACK_CHARS,
 };
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -224,44 +224,56 @@ impl NativeSource {
         !self.asleep_rwh_hwnds.is_empty()
     }
 
-    /// Returns `true` if `elem` or any enclosing ancestor (before `Window` or a
-    /// content `Document`) is window chrome (toolbar, tab strip, menu, address bar).
-    unsafe fn is_in_chrome(&self, elem: &IUIAutomationElement, deadline: Instant) -> bool {
-        let mut current = elem.clone();
-        for _ in 0..MAX_ANCESTOR_HOPS {
-            if Instant::now() >= deadline {
-                return true;
-            }
-            let Ok(kind) = current.CurrentControlType() else {
-                return true;
-            };
-            let cls = current
-                .CurrentClassName()
-                .map(|s| s.to_string())
-                .unwrap_or_default();
-            let auto_id = current
-                .CurrentAutomationId()
-                .map(|s| s.to_string())
-                .unwrap_or_default();
-            if is_chrome_element(kind, &cls, &auto_id) {
-                return true;
-            }
-            if kind == UIA_WindowControlTypeId || kind == UIA_DocumentControlTypeId {
-                return false;
-            }
-            let Ok(parent) = self.control_walker.GetParentElement(&current) else {
-                return false;
-            };
-            current = parent;
-        }
-        // Too deep to tell: treat it as chrome.
-        true
+    /// What `elem` is on the way up from the focused element. `None` if that
+    /// can't be found out.
+    unsafe fn level(&self, elem: &IUIAutomationElement) -> Option<Level> {
+        let kind = elem.CurrentControlType().ok()?;
+        let cls = elem
+            .CurrentClassName()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let auto_id = elem
+            .CurrentAutomationId()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        Some(if is_chrome_element(kind, &cls, &auto_id) {
+            Level::Chrome
+        } else if kind == UIA_DocumentControlTypeId {
+            Level::Document
+        } else if kind == UIA_WindowControlTypeId
+            // Many apps' top window calls itself a pane.
+            || elem
+                .CurrentNativeWindowHandle()
+                .is_ok_and(|hwnd| hwnd.0 as isize == self.hwnd)
+        {
+            Level::Window
+        } else if [UIA_PaneControlTypeId, UIA_EditControlTypeId].contains(&kind) {
+            Level::Area
+        } else {
+            Level::Other
+        })
     }
 
-    /// Walks up from `focused` to find an enclosing `Document` or non-chrome
-    /// content `Pane` / `Edit`. Returns `None` if focus is inside window chrome
-    /// (toolbar, tab strip, address bar, title bar, menu bar) so `content_root`
-    /// falls back to the window walk with chrome excluded.
+    /// The enclosing `Document` or content `Pane` / `Edit` of `elem`. `Err` if
+    /// it is inside window chrome, or that can't be ruled out.
+    unsafe fn content_above(
+        &self,
+        elem: &IUIAutomationElement,
+        deadline: Instant,
+    ) -> Result<Option<IUIAutomationElement>, ()> {
+        content_above(
+            elem.clone(),
+            MAX_ANCESTOR_HOPS,
+            deadline,
+            |elem| self.level(elem),
+            |elem| self.control_walker.GetParentElement(elem).ok(),
+        )
+    }
+
+    /// Walks up from the focused element to the content that holds it. Returns
+    /// `None` if focus is inside window chrome (toolbar, tab strip, address bar,
+    /// title bar, menu bar) so `content_root` falls back to the window walk with
+    /// chrome excluded.
     unsafe fn focused_content_container(&self, deadline: Instant) -> Option<IUIAutomationElement> {
         if !self.verify_frontmost || Instant::now() >= deadline {
             return None;
@@ -278,44 +290,8 @@ impl NativeSource {
         if !matches!(focused.CurrentIsPassword(), Ok(v) if !v.as_bool()) {
             return None;
         }
-
-        let mut best_pane: Option<IUIAutomationElement> = None;
-        let mut current = focused;
-        for _ in 0..MAX_ANCESTOR_HOPS {
-            // Without reaching the top, a toolbar above can't be ruled out.
-            if Instant::now() >= deadline {
-                return None;
-            }
-            let kind = current.CurrentControlType().ok()?;
-            let cls = current
-                .CurrentClassName()
-                .map(|s| s.to_string())
-                .unwrap_or_default();
-            let auto_id = current
-                .CurrentAutomationId()
-                .map(|s| s.to_string())
-                .unwrap_or_default();
-            if is_chrome_element(kind, &cls, &auto_id) {
-                // Focus is inside address bar / tab strip / toolbar / title bar:
-                // not a content root, so fall back to the window walk.
-                return None;
-            }
-            if kind == UIA_WindowControlTypeId {
-                return best_pane;
-            }
-            if kind == UIA_DocumentControlTypeId {
-                return current.BuildUpdatedCache(&self.full_cache).ok();
-            }
-            if best_pane.is_none() && [UIA_PaneControlTypeId, UIA_EditControlTypeId].contains(&kind)
-            {
-                best_pane = current.BuildUpdatedCache(&self.full_cache).ok();
-            }
-            let Ok(parent) = self.control_walker.GetParentElement(&current) else {
-                return best_pane;
-            };
-            current = parent;
-        }
-        None
+        let root = self.content_above(&focused, deadline).ok()??;
+        root.BuildUpdatedCache(&self.full_cache).ok()
     }
 
     fn focus_in_asleep_chromium(&self) -> bool {
@@ -433,7 +409,7 @@ impl ScreenTextSource for NativeSource {
             if focused.CurrentControlType().is_err() {
                 return FocusedRead::Password;
             }
-            if self.is_in_chrome(&focused, deadline) {
+            if self.content_above(&focused, deadline).is_err() {
                 return FocusedRead::Unavailable;
             }
 

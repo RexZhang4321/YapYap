@@ -1387,11 +1387,15 @@ async fn stream_with_screen_words<S: AsyncRead + AsyncWrite + Unpin>(
     // `gpt-live-transcribe` throws away all audio it received before a
     // `session.update` (measured: docs/dev/verification/screen-words.md). On
     // that model the screen words may therefore only go out before the first
-    // audio, which is kept in the queue for them, for a short while. Never send
-    // this update after audio here. The realtime models lose nothing and take it
+    // audio, which is kept back for them for a short while. Never send this
+    // update after audio here. The realtime models lose nothing and take it
     // whenever the words arrive.
     let mut holding_audio = setup.kind == StreamKind::Live && screen_words.is_some();
-    let hold_until = setup.requested + SCREEN_WORDS_HOLD;
+    // The first input, kept aside while the words are awaited. The hold counts
+    // from its arrival: the microphone may take long to start, and the read
+    // starts only then.
+    let mut kept: Option<Input> = None;
+    let mut hold_until: Option<Instant> = None;
     let mut bytes_sent = 0;
     let mut deadline = Instant::now() + NETWORK_TIMEOUT;
     let mut realtime_delta_bytes = 0usize;
@@ -1414,11 +1418,12 @@ async fn stream_with_screen_words<S: AsyncRead + AsyncWrite + Unpin>(
                 }
                 None => {}
             }
-            holding_audio &= screen_words.is_some() && Instant::now() < hold_until;
+            holding_audio &=
+                screen_words.is_some() && hold_until.is_none_or(|until| Instant::now() < until);
         }
         tokio::select! {
             _ = tokio::time::sleep_until(deadline), if !ready || finishing => return Err("live_timeout".into()),
-            _ = tokio::time::sleep_until(hold_until), if holding_audio && ready && !finishing => {}
+            _ = tokio::time::sleep_until(hold_until.unwrap_or_else(Instant::now)), if holding_audio && hold_until.is_some() && ready && !finishing => {}
             _ = async {
                 if let Some(update) = screen_words.as_mut() {
                     let _ = update.rx.changed().await;
@@ -1505,7 +1510,24 @@ async fn stream_with_screen_words<S: AsyncRead + AsyncWrite + Unpin>(
                     _ => {}
                 }
             }
-            input = audio.recv(), if ready && !finishing && !holding_audio => {
+            // While holding, only the first input is taken, to start the clock.
+            input = async {
+                match kept.take() {
+                    Some(first) => Some(first),
+                    None => audio.recv().await,
+                }
+            }, if !finishing && if holding_audio { hold_until.is_none() } else { ready } => {
+                if holding_audio {
+                    match &input {
+                        Some(Input::Audio(_)) => {
+                            hold_until = Some(Instant::now() + SCREEN_WORDS_HOLD);
+                        }
+                        // Nothing to hold for.
+                        _ => holding_audio = false,
+                    }
+                    kept = input;
+                    continue;
+                }
                 match input {
                     Some(Input::Audio(bytes)) => {
                         if setup.kind == StreamKind::Live {
@@ -3755,10 +3777,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_slow_microphone_does_not_use_up_the_hold() {
+        let _shared = crate::screen_words::test_guard();
+        let mut d = dictate(StreamKind::Live, true, "sw-bluetooth").await;
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        d.audio.send(chunk(1)).await.unwrap();
+        // The read starts with the microphone and takes a moment.
+        silent_for(&mut d.server, 30).await;
+        read_done("sw-bluetooth", &["Szymanski"]);
+        d.audio.send(chunk(2)).await.unwrap();
+        assert!(screen_update_words(&next_json(&mut d.server).await).contains("Szymanski"));
+        assert_eq!(audio_mark(&next_json(&mut d.server).await), 1);
+        assert_eq!(audio_mark(&next_json(&mut d.server).await), 2);
+        release(d, StreamKind::Live).await;
+        crate::screen_words::forget_screen_words("sw-bluetooth".into());
+    }
+
+    #[tokio::test]
+    async fn a_cold_connection_still_sends_words_that_are_there_before_the_first_audio() {
+        let _shared = crate::screen_words::test_guard();
+        read_done("sw-late-ready", &["Ghostty"]);
+        let mut d = dictate(StreamKind::Live, false, "sw-late-ready").await;
+        d.audio.send(chunk(1)).await.unwrap();
+        d.audio.send(chunk(2)).await.unwrap();
+        next_json(&mut d.server).await;
+        tokio::time::sleep(SCREEN_WORDS_HOLD + Duration::from_millis(50)).await;
+        send_json(&mut d.server, json!({"type":"session.updated"})).await;
+        assert!(screen_update_words(&next_json(&mut d.server).await).contains("Ghostty"));
+        assert_eq!(audio_mark(&next_json(&mut d.server).await), 1);
+        assert_eq!(audio_mark(&next_json(&mut d.server).await), 2);
+        release(d, StreamKind::Live).await;
+        crate::screen_words::forget_screen_words("sw-late-ready".into());
+
+        // Without words by then, a connection this late holds nothing.
+        let mut d = dictate(StreamKind::Live, false, "sw-never-read").await;
+        d.audio.send(chunk(3)).await.unwrap();
+        next_json(&mut d.server).await;
+        tokio::time::sleep(SCREEN_WORDS_HOLD + Duration::from_millis(50)).await;
+        let ready = Instant::now();
+        send_json(&mut d.server, json!({"type":"session.updated"})).await;
+        assert_eq!(audio_mark(&next_json(&mut d.server).await), 3);
+        assert!(ready.elapsed() < SCREEN_WORDS_HOLD / 2);
+        release(d, StreamKind::Live).await;
+        crate::screen_words::forget_screen_words("sw-never-read".into());
+    }
+
+    #[tokio::test]
+    async fn finish_as_the_first_input_is_not_held() {
+        let _shared = crate::screen_words::test_guard();
+        let d = dictate(StreamKind::Live, true, "sw-nothing-said").await;
+        let started = Instant::now();
+        d.audio.send(Input::Finish).await.unwrap();
+        // Keeps the peer reading, so closing the socket is answered.
+        let mut server = d.server;
+        let peer = tokio::spawn(async move { while server.next().await.is_some() {} });
+        assert_eq!(d.task.await.unwrap(), Ok(()));
+        assert!(started.elapsed() < SCREEN_WORDS_HOLD);
+        peer.abort();
+        crate::screen_words::forget_screen_words("sw-nothing-said".into());
+    }
+
+    #[tokio::test]
     async fn live_releases_audio_after_350_ms_and_sends_no_update_once_audio_has_gone() {
         let _shared = crate::screen_words::test_guard();
-        let started = Instant::now();
         let mut d = dictate(StreamKind::Live, true, "sw-slow").await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let started = Instant::now();
         d.audio.send(chunk(1)).await.unwrap();
         assert_eq!(audio_mark(&next_json(&mut d.server).await), 1);
         let waited = started.elapsed();
@@ -4046,6 +4130,70 @@ mod tests {
         );
         drop(server);
         crate::screen_words::forget_screen_words("sw-full".into());
+    }
+
+    #[tokio::test]
+    async fn a_stalled_peer_gets_audio_and_finish_as_soon_as_it_reads_again() {
+        let _shared = crate::screen_words::test_guard();
+        for (kind, words_first) in [
+            (StreamKind::Live, true),
+            (StreamKind::Live, false),
+            (StreamKind::RealtimeMini, true),
+        ] {
+            if words_first {
+                read_done("sw-stall", &["liveTranscription.ts"]);
+            }
+            // The pipe holds less than any message, so every write waits for
+            // the peer.
+            let (client, server) = tokio::io::duplex(64);
+            let role = tokio_tungstenite::tungstenite::protocol::Role::Client;
+            let client = WebSocketStream::from_raw_socket(client, role, None).await;
+            let role = tokio_tungstenite::tungstenite::protocol::Role::Server;
+            let mut server = WebSocketStream::from_raw_socket(server, role, None).await;
+            let (audio, receiver) = mpsc::channel(QUEUE_SIZE);
+            let context = crate::personalization::stream_context_for_profile("general");
+            let setup = Setup {
+                kind,
+                warm: true,
+                requested: Instant::now(),
+                configured: Some(context.clone()),
+                context,
+                finish_timeout: Duration::from_secs(2),
+            };
+            let words = ScreenWordsUpdate::for_session("sw-stall", "general".into());
+            let task = tokio::spawn(async move {
+                stream_with_screen_words(client, receiver, "stall", &|_| Ok(()), setup, words).await
+            });
+            audio.send(chunk(1)).await.unwrap();
+            audio.send(chunk(2)).await.unwrap();
+            audio.send(Input::Finish).await.unwrap();
+            // The peer reads nothing for longer than the hold.
+            tokio::time::sleep(SCREEN_WORDS_HOLD + Duration::from_millis(100)).await;
+            if !words_first {
+                // Too late for the live model: audio is already on its way.
+                read_done("sw-stall", &["TooLate"]);
+            }
+            let resumed = Instant::now();
+            if words_first {
+                assert!(screen_update_words(&next_json(&mut server).await)
+                    .contains("liveTranscription.ts"));
+            }
+            assert_eq!(audio_mark(&next_json(&mut server).await), 1);
+            assert_eq!(audio_mark(&next_json(&mut server).await), 2);
+            expect_commit(&mut server, kind).await;
+            assert!(
+                resumed.elapsed() < Duration::from_secs(1),
+                "{kind:?}: {:?}",
+                resumed.elapsed()
+            );
+            answer(&mut server, kind).await;
+            // Nothing but the close follows, so no update came after the audio.
+            while let Some(Ok(message)) = server.next().await {
+                assert!(matches!(message, Message::Close(_)), "{message:?}");
+            }
+            assert_eq!(task.await.unwrap(), Ok(()));
+            crate::screen_words::forget_screen_words("sw-stall".into());
+        }
     }
 
     #[test]

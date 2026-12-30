@@ -20,8 +20,9 @@
 //! - Reuses `insertion_macos` Chromium detection and wake-at-most-once logic,
 //!   bounded to its own share of the read budget.
 use super::{
-    claim_process_wake, truncate_head, FocusedRead, NodeInfo, NodeKind, ProcessKey, ReadMethod,
-    ReadOptions, ScreenTextSource, DEFAULT_MAX_CHARS, MAX_WHOLE_TEXT_FALLBACK_CHARS,
+    claim_process_wake, content_above, label_fits, same_window, truncate_head, visible_length,
+    FocusedRead, Level, NodeInfo, NodeKind, ProcessKey, ReadMethod, ReadOptions, ScreenTextSource,
+    MAX_WHOLE_TEXT_FALLBACK_CHARS,
 };
 use crate::platform::{app_control_macos as app_control, insertion_macos};
 use core_foundation::{
@@ -566,16 +567,11 @@ fn read_text_area(
         return None;
     }
     let cap = max_chars as isize;
-    // A "visible" range longer than any screen holds is the whole document or
-    // scrollback, so it doesn't count as one.
-    if let Some(mut visible) = range_attribute(element, "AXVisibleCharacterRange")
-        .filter(|range| range.length <= DEFAULT_MAX_CHARS as isize)
-    {
-        let mut truncated = false;
-        if visible.length > cap {
-            visible.length = cap;
-            truncated = true;
-        }
+    let visible = range_attribute(element, "AXVisibleCharacterRange")
+        .and_then(|range| Some((visible_length(range.length, cap)?, range)));
+    if let Some((length, mut visible)) = visible {
+        let truncated = length < visible.length;
+        visible.length = length;
         if let Some(text) = string_for_range(element, visible) {
             if !text.trim().is_empty() {
                 return Some((text, truncated));
@@ -618,8 +614,7 @@ fn short_text(element: &AxElement, name: &str) -> Option<String> {
     let raw = value.raw();
     let fits = unsafe {
         CFGetTypeID(raw) == CFString::type_id()
-            && CFString::wrap_under_get_rule(raw as CFStringRef).char_len()
-                <= MAX_WHOLE_TEXT_FALLBACK_CHARS as isize
+            && label_fits(CFString::wrap_under_get_rule(raw as CFStringRef).char_len())
     };
     if !fits {
         return None;
@@ -757,81 +752,46 @@ impl NativeSource {
         Some(window)
     }
 
-    /// Returns `true` if `element` or an ancestor before content (`AXWebArea` /
-    /// `AXWindow`) is window chrome (toolbar, tab bar, menu, address bar), or if
-    /// that can't be found out.
-    fn focused_is_in_chrome(&self, element: &AxElement, deadline: Instant) -> bool {
-        let mut current =
-            match unsafe { AxElement::from_borrowed(element.raw(), self.timeout_secs) } {
-                Some(el) => el,
-                None => return true,
-            };
-        for _ in 0..MAX_ANCESTOR_HOPS {
-            if Instant::now() >= deadline {
-                return true;
-            }
-            let Some((role, subrole)) = safe_role_and_subrole(&current) else {
-                return true;
-            };
-            let ident = text_attribute(&current, "AXIdentifier");
-            if is_chrome_role(&role, subrole.as_deref(), ident.as_deref()) {
-                return true;
-            }
-            // A scroll area may itself sit in a toolbar, so keep climbing.
-            if matches!(role.as_str(), "AXWindow" | "AXWebArea") {
-                return false;
-            }
-            let Some(parent) = child_element(&current, "AXParent", self.timeout_secs) else {
-                return true;
-            };
-            current = parent;
+    /// What `element` is on the way up from the focused element. `None` if that
+    /// can't be found out.
+    fn level(&self, element: &AxElement) -> Option<Level> {
+        let (role, subrole) = safe_role_and_subrole(element)?;
+        let ident = text_attribute(element, "AXIdentifier");
+        if is_chrome_role(&role, subrole.as_deref(), ident.as_deref()) {
+            return Some(Level::Chrome);
         }
-        true
+        Some(match role.as_str() {
+            "AXWindow" => Level::Window,
+            "AXWebArea" => Level::Document,
+            "AXScrollArea" | "AXTextArea" => Level::Area,
+            _ => Level::Other,
+        })
     }
 
-    /// Climbs from `AXFocusedUIElement` to its enclosing `AXWebArea`,
-    /// `AXScrollArea`, or `AXTextArea`. Returns `None` if focus is inside window
-    /// chrome (so `content_root` falls back to the window walk, which leaves
-    /// chrome out). A tab group is not chrome, so the scroll area found inside
-    /// Safari's is kept.
+    /// The enclosing `AXWebArea`, `AXScrollArea` or `AXTextArea` of `element`.
+    /// `Err` if it is inside window chrome, or that can't be ruled out. A tab
+    /// group is not chrome, so the scroll area inside Safari's is found.
+    fn content_above(
+        &self,
+        element: AxElement,
+        deadline: Instant,
+    ) -> Result<Option<AxElement>, ()> {
+        content_above(
+            element,
+            MAX_ANCESTOR_HOPS,
+            deadline,
+            |element| self.level(element),
+            |element| child_element(element, "AXParent", self.timeout_secs),
+        )
+    }
+
+    /// The content that holds `AXFocusedUIElement`. Returns `None` if focus is
+    /// inside window chrome, so `content_root` falls back to the window walk,
+    /// which leaves chrome out.
     fn focused_content_container(&self, deadline: Instant) -> Option<AxElement> {
         let app = self.app.as_ref()?;
         let focused = child_element(app, "AXFocusedUIElement", self.timeout_secs)?;
-        let mut best: Option<AxElement> = None;
-        let mut current = focused;
-        for _ in 0..MAX_ANCESTOR_HOPS {
-            if Instant::now() >= deadline {
-                return best;
-            }
-            let Some((role, subrole)) = safe_role_and_subrole(&current) else {
-                return best;
-            };
-            let ident = text_attribute(&current, "AXIdentifier");
-            if is_chrome_role(&role, subrole.as_deref(), ident.as_deref()) {
-                return None;
-            }
-            if role == "AXWindow" {
-                break;
-            }
-            if role == "AXWebArea" {
-                return Some(current);
-            }
-            if best.is_none() && matches!(role.as_str(), "AXScrollArea" | "AXTextArea") {
-                best = Some(current);
-                let Some(parent) =
-                    child_element(best.as_ref().unwrap(), "AXParent", self.timeout_secs)
-                else {
-                    break;
-                };
-                current = parent;
-                continue;
-            }
-            let Some(parent) = child_element(&current, "AXParent", self.timeout_secs) else {
-                break;
-            };
-            current = parent;
-        }
-        best
+        self.content_above(focused, deadline).ok()?
     }
 }
 
@@ -866,13 +826,11 @@ impl ScreenTextSource for NativeSource {
         if frontmost_pid() != Some(self.pid) {
             return false;
         }
-        let Some(initial) = self.initial_window.as_ref() else {
-            return false;
-        };
-        let Some(current) = self.verified_window() else {
-            return false;
-        };
-        unsafe { CFEqual(initial.raw(), current.raw()) != 0 }
+        same_window(
+            self.initial_window.as_ref(),
+            self.verified_window(),
+            |first, now| unsafe { CFEqual(first.raw(), now.raw()) != 0 },
+        )
     }
 
     fn prepare_for_walk(&mut self, options: &ReadOptions, wake_deadline: Instant) {
@@ -931,7 +889,8 @@ impl ScreenTextSource for NativeSource {
         let Some((_role, _subrole)) = safe_role_and_subrole(&focused) else {
             return FocusedRead::Password;
         };
-        if self.focused_is_in_chrome(&focused, deadline) {
+        let copy = unsafe { AxElement::from_borrowed(focused.raw(), self.timeout_secs) };
+        if !copy.is_some_and(|copy| self.content_above(copy, deadline).is_ok()) {
             return FocusedRead::Unavailable;
         }
         match read_text_area(&focused, max_chars, true) {
@@ -997,10 +956,10 @@ impl ScreenTextSource for NativeSource {
                 None => NodeInfo::skip(NodeKind::TextArea),
             },
             "AXStaticText" => {
-                if let Some(len) = number_attribute(node, "AXNumberOfCharacters") {
-                    if len <= 0 || len > MAX_WHOLE_TEXT_FALLBACK_CHARS as isize {
-                        return NodeInfo::skip(NodeKind::TextLeaf);
-                    }
+                if number_attribute(node, "AXNumberOfCharacters")
+                    .is_some_and(|len| !label_fits(len))
+                {
+                    return NodeInfo::skip(NodeKind::TextLeaf);
                 }
                 let text = short_text(node, "AXValue").or_else(|| short_text(node, "AXTitle"));
                 match text {

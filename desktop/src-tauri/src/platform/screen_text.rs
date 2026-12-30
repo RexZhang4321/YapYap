@@ -49,6 +49,80 @@ pub(crate) const MAX_WALK_DEPTH: usize = 32;
 /// within this character limit; longer documents are skipped.
 pub(crate) const MAX_WHOLE_TEXT_FALLBACK_CHARS: usize = 4_000;
 
+/// What one element is, on the way up from the focused one.
+#[cfg(any(windows, target_os = "macos", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Level {
+    /// A toolbar, tab strip, menu or address bar.
+    Chrome,
+    /// The top of the window being read.
+    Window,
+    /// A web page or document.
+    Document,
+    /// A scroll area or pane.
+    Area,
+    Other,
+}
+
+/// Walks up from the focused element. `Err` means chrome is above it, or that
+/// this couldn't be ruled out: a level or a parent that can't be looked up, too
+/// many levels, or no time left. `Ok` holds the content root found on the way:
+/// a document, else the nearest area.
+#[cfg(any(windows, target_os = "macos", test))]
+pub(crate) fn content_above<N>(
+    focused: N,
+    max_hops: usize,
+    deadline: Instant,
+    level: impl Fn(&N) -> Option<Level>,
+    parent: impl Fn(&N) -> Option<N>,
+) -> Result<Option<N>, ()> {
+    let mut area = None;
+    let mut current = focused;
+    for _ in 0..max_hops {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let here = match level(&current) {
+            None | Some(Level::Chrome) => break,
+            Some(Level::Window) => return Ok(area),
+            Some(Level::Document) => return Ok(Some(current)),
+            Some(here) => here,
+        };
+        let Some(next) = parent(&current) else {
+            break;
+        };
+        if area.is_none() && here == Level::Area {
+            area = Some(current);
+        }
+        current = next;
+    }
+    Err(())
+}
+
+/// Whether the window in front now is the one that was read. Without both there
+/// is nothing to compare, so the answer is no and the text is dropped.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn same_window<W>(
+    first: Option<&W>,
+    now: Option<W>,
+    equal: impl FnOnce(&W, &W) -> bool,
+) -> bool {
+    matches!((first, now), (Some(first), Some(now)) if equal(first, &now))
+}
+
+/// A label longer than this can't all be on screen.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn label_fits(chars: isize) -> bool {
+    (1..=MAX_WHOLE_TEXT_FALLBACK_CHARS as isize).contains(&chars)
+}
+
+/// How much of a "visible" range to read. One longer than any screen holds is
+/// the whole document or scrollback, so it doesn't count.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn visible_length(length: isize, cap: isize) -> Option<isize> {
+    (length <= DEFAULT_MAX_CHARS as isize).then(|| length.min(cap))
+}
+
 /// Single-flight gate so at most one screen read runs at a time.
 static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
@@ -1310,6 +1384,87 @@ mod tests {
         assert_eq!(stuck_res.how, ReadMethod::TimedOut);
         assert!(stuck_res.text.is_empty());
         assert!(stuck_res.truncated);
+    }
+
+    #[tokio::test]
+    async fn partial_text_is_dropped_when_the_window_changed_during_the_walk() {
+        static GATE: AtomicBool = AtomicBool::new(false);
+        let opts = ReadOptions {
+            timeout: Duration::from_millis(80),
+            ..Default::default()
+        };
+        let res = read_visible_text_with(&GATE, opts, || {
+            let mut s = FakeSource::new(Some("code.exe"));
+            s.flip_focus_on_walk = true;
+            s.root = Some(FakeNode::container(
+                NodeKind::ContentContainer,
+                vec![
+                    FakeNode::leaf(NodeKind::TextLeaf, "PartialVisibleWord")
+                        .with_delay(Duration::from_millis(100)),
+                    FakeNode::leaf(NodeKind::TextLeaf, "UnreachedWord"),
+                ],
+            ));
+            Some(s)
+        })
+        .await;
+        assert_eq!(res.how, ReadMethod::FocusChanged);
+        assert!(res.text.is_empty());
+    }
+
+    #[test]
+    fn a_focused_field_under_a_toolbar_is_no_content_root() {
+        use Level::{Area, Chrome, Document, Other, Window};
+        let later = Instant::now() + Duration::from_secs(60);
+        // The focused element comes first, each next one is its parent.
+        let walk = |chain: &[Option<Level>], hops, deadline| {
+            content_above(
+                0,
+                hops,
+                deadline,
+                |&at| chain[at],
+                |&at| (at + 1 < chain.len()).then_some(at + 1),
+            )
+        };
+        let up = |chain: &[Level]| {
+            let chain: Vec<_> = chain.iter().copied().map(Some).collect();
+            walk(&chain, 32, later)
+        };
+        assert_eq!(up(&[Other, Area, Chrome, Window]), Err(()));
+        assert_eq!(up(&[Chrome, Window]), Err(()));
+        assert_eq!(up(&[Other, Area, Area, Window]), Ok(Some(1)));
+        assert_eq!(up(&[Other, Area, Document]), Ok(Some(2)));
+        assert_eq!(up(&[Other, Window]), Ok(None));
+        // A parent that can't be looked up is not the top of the window.
+        assert_eq!(up(&[Other, Area]), Err(()));
+        // Nor is anything else that leaves the way up unknown.
+        assert_eq!(walk(&[Some(Area), None, Some(Window)], 32, later), Err(()));
+        assert_eq!(walk(&[Some(Area), Some(Window)], 1, later), Err(()));
+        assert_eq!(
+            walk(&[Some(Area), Some(Window)], 32, Instant::now()),
+            Err(())
+        );
+    }
+
+    #[test]
+    fn without_a_first_window_to_compare_the_text_is_dropped() {
+        let equal = |a: &u8, b: &u8| a == b;
+        assert!(same_window(Some(&1), Some(1), equal));
+        assert!(!same_window(Some(&1), Some(2), equal));
+        assert!(!same_window(None, Some(1), equal));
+        assert!(!same_window(Some(&1), None, equal));
+        assert!(!same_window(None::<&u8>, None, equal));
+    }
+
+    #[test]
+    fn long_labels_and_unbounded_visible_ranges_are_not_read() {
+        let label = MAX_WHOLE_TEXT_FALLBACK_CHARS as isize;
+        assert!(label_fits(1) && label_fits(label));
+        assert!(!label_fits(0) && !label_fits(label + 1));
+
+        let screen = DEFAULT_MAX_CHARS as isize;
+        assert_eq!(visible_length(300, 1_000), Some(300));
+        assert_eq!(visible_length(screen, 1_000), Some(1_000));
+        assert_eq!(visible_length(screen + 1, 1_000), None);
     }
 
     #[tokio::test]
