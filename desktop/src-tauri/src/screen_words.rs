@@ -141,12 +141,235 @@ const SHOUTY_COMMON: &[&str] = &[
     "time", "type", "used", "user", "work", "zero",
 ];
 
-/// High-frequency English prose suffixes used to keep ordinary lowercase prose
-/// words out of the rare-word bucket without shipping a dictionary.
+/// Everyday UI labels, menu items, and programming keywords that must not be
+/// treated as proper names merely because they appear capitalized.
+const UI_AND_LANG_COMMON: &[&str] = &[
+    "about",
+    "access",
+    "account",
+    "add",
+    "address",
+    "after",
+    "all",
+    "almost",
+    "always",
+    "appearance",
+    "apply",
+    "archive",
+    "auto",
+    "back",
+    "bar",
+    "battery",
+    "before",
+    "bin",
+    "bookmark",
+    "bookmarks",
+    "branch",
+    "build",
+    "button",
+    "cancel",
+    "changes",
+    "check",
+    "clear",
+    "click",
+    "close",
+    "commit",
+    "computer",
+    "confirm",
+    "console",
+    "content",
+    "continue",
+    "control",
+    "copy",
+    "create",
+    "custom",
+    "cut",
+    "dark",
+    "date",
+    "debug",
+    "default",
+    "defaults",
+    "delete",
+    "desktop",
+    "details",
+    "diff",
+    "disable",
+    "disk",
+    "display",
+    "dock",
+    "document",
+    "documents",
+    "done",
+    "download",
+    "downloads",
+    "drafts",
+    "drive",
+    "edit",
+    "enable",
+    "error",
+    "explorer",
+    "export",
+    "extensions",
+    "false",
+    "favorites",
+    "file",
+    "files",
+    "find",
+    "finder",
+    "finish",
+    "folder",
+    "font",
+    "footer",
+    "forward",
+    "general",
+    "getting",
+    "go",
+    "header",
+    "help",
+    "hey",
+    "hide",
+    "history",
+    "home",
+    "import",
+    "inbox",
+    "info",
+    "install",
+    "instructions",
+    "layout",
+    "learn",
+    "library",
+    "light",
+    "link",
+    "loading",
+    "local",
+    "location",
+    "log",
+    "login",
+    "logout",
+    "main",
+    "manager",
+    "manual",
+    "maximize",
+    "menu",
+    "merge",
+    "minimize",
+    "mode",
+    "modified",
+    "more",
+    "music",
+    "name",
+    "network",
+    "new",
+    "next",
+    "none",
+    "notice",
+    "notifications",
+    "offline",
+    "online",
+    "open",
+    "option",
+    "options",
+    "output",
+    "page",
+    "panel",
+    "paste",
+    "pause",
+    "pictures",
+    "ping",
+    "please",
+    "policy",
+    "preferences",
+    "preview",
+    "print",
+    "privacy",
+    "problems",
+    "profile",
+    "project",
+    "pull",
+    "push",
+    "quick",
+    "ready",
+    "recent",
+    "recycle",
+    "redo",
+    "refresh",
+    "reload",
+    "remove",
+    "replace",
+    "reply",
+    "reset",
+    "restore",
+    "result",
+    "resume",
+    "retry",
+    "return",
+    "run",
+    "save",
+    "screen",
+    "search",
+    "security",
+    "select",
+    "selection",
+    "self",
+    "send",
+    "sent",
+    "settings",
+    "share",
+    "show",
+    "sidebar",
+    "sign",
+    "size",
+    "skip",
+    "some",
+    "sound",
+    "spell",
+    "start",
+    "started",
+    "status",
+    "steps",
+    "stop",
+    "storage",
+    "string",
+    "subject",
+    "submit",
+    "switched",
+    "system",
+    "tab",
+    "tabs",
+    "task",
+    "terminal",
+    "test",
+    "tests",
+    "text",
+    "thanks",
+    "theme",
+    "title",
+    "toolbar",
+    "tools",
+    "trash",
+    "true",
+    "type",
+    "undo",
+    "update",
+    "updates",
+    "upload",
+    "version",
+    "videos",
+    "view",
+    "warning",
+    "window",
+    "windows",
+    "word",
+    "workspace",
+    "wrap",
+];
+
+/// High-frequency English prose suffixes used to keep ordinary English words
+/// out of the proper-name and rare-word buckets without shipping a dictionary.
 const COMMON_PROSE_SUFFIXES: &[&str] = &[
     "tion", "sion", "ment", "ness", "able", "ible", "ally", "ingly", "edly", "fully", "less",
     "tive", "sive", "ious", "eous", "ical", "ance", "ence", "ship", "hood", "ward", "wise", "ized",
-    "ised", "izing", "ising", "ated", "ating", "ings",
+    "ised", "izing", "ising", "ated", "ating", "ings", "ity",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -249,13 +472,15 @@ pub fn pick_words_near(
 
         // Treat every line start as a sentence start so capitalized headings,
         // email greetings, and bullet starters aren't mistaken for proper names
-        // unless they also appear mid-sentence.
+        // unless they also appear mid-sentence in running text.
         let mut at_sentence_start = true;
+        let running_text = is_running_text_line(trimmed);
 
         scan_line(
             line,
             line_offset,
             anchor,
+            running_text,
             &known_set,
             &mut at_sentence_start,
             &mut candidates,
@@ -331,10 +556,47 @@ fn is_cjk(c: char) -> bool {
     )
 }
 
+/// Returns `true` when `line` looks like running prose rather than a UI label,
+/// heading, menu strip, or Title-Case title (which capitalizes ordinary words).
+fn is_running_text_line(line: &str) -> bool {
+    let cjk_chars = line.chars().filter(|&c| is_cjk(c)).count();
+    if cjk_chars >= 4 {
+        return true;
+    }
+    let mut lower_words = 0usize;
+    let mut non_glue_lower = 0usize;
+    let words: Vec<&str> = line
+        .split_whitespace()
+        .map(trim_edge_punct)
+        .filter(|w| w.chars().count() >= 2 && w.chars().any(char::is_alphabetic))
+        .collect();
+    // Salutations such as `Hi Marcus,` or `Dear Priya,` introduce a person's name.
+    if words.len() == 2
+        && line.trim_end().ends_with(',')
+        && matches!(
+            words[0].to_ascii_lowercase().as_str(),
+            "hi" | "hello" | "hey" | "dear"
+        )
+    {
+        return true;
+    }
+    for w in &words {
+        if w.chars().all(|c| !c.is_uppercase()) {
+            lower_words += 1;
+            let low = w.to_ascii_lowercase();
+            if !COMMON.contains(&low.as_str()) && !UI_AND_LANG_COMMON.contains(&low.as_str()) {
+                non_glue_lower += 1;
+            }
+        }
+    }
+    lower_words >= 3 || (lower_words >= 2 && non_glue_lower >= 1)
+}
+
 fn scan_line(
     line: &str,
     line_offset: usize,
     anchor: usize,
+    running_text: bool,
     known: &HashSet<String>,
     at_sentence_start: &mut bool,
     candidates: &mut HashMap<String, Candidate>,
@@ -413,6 +675,7 @@ fn scan_line(
             raw_chunk,
             chunk_pos,
             anchor,
+            running_text,
             known,
             at_sentence_start,
             candidates,
@@ -605,6 +868,7 @@ fn process_chunk(
     raw_chunk: &str,
     chunk_pos: usize,
     anchor: usize,
+    running_text: bool,
     known: &HashSet<String>,
     at_sentence_start: &mut bool,
     candidates: &mut HashMap<String, Candidate>,
@@ -668,10 +932,10 @@ fn process_chunk(
     if let Some(url_rest) = strip_url_scheme(core) {
         if let Some((host, file_name)) = extract_safe_url_parts(url_rest) {
             if let Some(h) = host {
-                consider_token(h, chunk_pos, anchor, false, true, known, candidates);
+                consider_token(h, chunk_pos, anchor, false, false, true, known, candidates);
             }
             if let Some(f) = file_name {
-                consider_token(f, chunk_pos, anchor, false, true, known, candidates);
+                consider_token(f, chunk_pos, anchor, false, false, true, known, candidates);
             }
         }
         *at_sentence_start = false;
@@ -712,7 +976,7 @@ fn process_chunk(
             let clean_base = trim_token_edges(base);
             if is_file_name(clean_base) {
                 consider_token(
-                    clean_base, chunk_pos, anchor, false, true, known, candidates,
+                    clean_base, chunk_pos, anchor, false, false, true, known, candidates,
                 );
             }
         }
@@ -754,6 +1018,7 @@ fn process_chunk(
                         sub_pos + inner_rel,
                         anchor,
                         sent_start && inner_rel == 0,
+                        running_text,
                         true,
                         known,
                         candidates,
@@ -767,6 +1032,7 @@ fn process_chunk(
                 sub_pos,
                 anchor,
                 sent_start,
+                running_text,
                 chunk_has_code_punct,
                 known,
                 candidates,
@@ -976,11 +1242,13 @@ fn is_file_name(token: &str) -> bool {
     FILE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn consider_token(
     token: &str,
     pos: usize,
     anchor: usize,
     at_sentence_start: bool,
+    running_text: bool,
     in_code_context: bool,
     known: &HashSet<String>,
     candidates: &mut HashMap<String, Candidate>,
@@ -1005,13 +1273,24 @@ fn consider_token(
         return;
     }
 
-    let kind = classify_token(token, &key, at_sentence_start, in_code_context);
+    let kind = classify_token(
+        token,
+        &key,
+        at_sentence_start,
+        running_text,
+        in_code_context,
+    );
     let is_title_cap = is_single_initial_capital(token);
     let is_all_lower = token.chars().all(|c| !c.is_uppercase());
+    let qualifies_running_cap = is_title_cap
+        && !at_sentence_start
+        && running_text
+        && !UI_AND_LANG_COMMON.contains(&key.as_str())
+        && !has_prose_suffix(&key);
 
     // Even a plain word updates stats if we already track its key (so we know
     // whether a capitalized word also appeared predominantly in lowercase).
-    if kind == Kind::Plain && !is_title_cap && !candidates.contains_key(&key) {
+    if kind == Kind::Plain && !qualifies_running_cap && !candidates.contains_key(&key) {
         return;
     }
     if !candidates.contains_key(&key) && candidates.len() >= MAX_CANDIDATES {
@@ -1038,10 +1317,10 @@ fn consider_token(
         entry.min_dist = dist;
     }
     if is_title_cap {
-        if at_sentence_start {
-            entry.sentence_start_cap = entry.sentence_start_cap.saturating_add(1);
-        } else {
+        if qualifies_running_cap {
             entry.mid_sentence_cap = entry.mid_sentence_cap.saturating_add(1);
+        } else {
+            entry.sentence_start_cap = entry.sentence_start_cap.saturating_add(1);
         }
     } else if is_all_lower {
         entry.lowercase_count = entry.lowercase_count.saturating_add(1);
@@ -1054,7 +1333,7 @@ fn consider_token(
     // `GraphQL` over `graphql`), or closer occurrence on ties.
     if prio > entry.display_priority
         || (prio == entry.display_priority && dist < entry.display_dist)
-        || (entry.display_priority == 0 && is_title_cap && !at_sentence_start)
+        || (entry.display_priority == 0 && qualifies_running_cap)
     {
         entry.display = token.to_owned();
         entry.display_priority = prio;
@@ -1066,6 +1345,7 @@ fn classify_token(
     token: &str,
     lower: &str,
     at_sentence_start: bool,
+    running_text: bool,
     in_code_context: bool,
 ) -> Kind {
     if matches!(
@@ -1092,20 +1372,20 @@ fn classify_token(
     if is_acronym(token, lower) {
         return Kind::Acronym;
     }
-    if is_common(token) {
+    if is_common(token) || UI_AND_LANG_COMMON.contains(&lower) {
         return Kind::Plain;
     }
     if is_single_initial_capital(token) {
-        return if at_sentence_start {
-            // Do not immediately promote sentence-initial capitalized words;
-            // they only survive if seen mid-sentence too or if rare.
-            if is_rare_lowercase_shape(lower, false) {
-                Kind::RareWord
-            } else {
-                Kind::Plain
-            }
-        } else {
+        if is_rare_lowercase_shape(lower, false) {
+            return Kind::RareWord;
+        }
+        // Only treat a capitalized word as a proper name if it appears
+        // mid-sentence inside running prose and does not carry an ordinary
+        // English abstract-noun suffix.
+        return if !at_sentence_start && running_text && !has_prose_suffix(lower) {
             Kind::ProperName
+        } else {
+            Kind::Plain
         };
     }
     if is_rare_lowercase_shape(lower, in_code_context) {
@@ -1212,12 +1492,32 @@ fn has_prose_suffix(lower: &str) -> bool {
     lower.len() >= 7 && COMMON_PROSE_SUFFIXES.iter().any(|s| lower.ends_with(s))
 }
 
-fn is_rare_lowercase_shape(lower: &str, in_code_context: bool) -> bool {
+fn is_rare_lowercase_shape(lower: &str, _in_code_context: bool) -> bool {
     let len = lower.chars().count();
     if len < 3 || len > 32 {
         return false;
     }
-    if COMMON.contains(&lower) || SHOUTY_COMMON.contains(&lower) {
+    if COMMON.contains(&lower)
+        || SHOUTY_COMMON.contains(&lower)
+        || UI_AND_LANG_COMMON.contains(&lower)
+    {
+        return false;
+    }
+    // Skip short primitive numeric types (`u8`..`u64`, `i8`..`i64`, `f32`, `f64`).
+    if matches!(
+        lower,
+        "u8" | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "f32"
+            | "f64"
+    ) {
         return false;
     }
     // Contains digits mixed with letters (`objc2`, `utf8`, `win32`, `base64`, `i18n`, `k8s`).
@@ -1234,31 +1534,19 @@ fn is_rare_lowercase_shape(lower: &str, in_code_context: bool) -> bool {
         return false;
     }
     // Consonant-only technical abbreviations (`hwnd`, `pnpm`, `tmux`, `nvim`,
-    // `grpc`, `bstr`, `rlib`, `dylib`, `ctrl`, `src`, `cfg`, `fmt`, `std`, `ptr`).
+    // `grpc`, `bstr`, `rlib`, `ctrl`, `src`, `cfg`, `fmt`, `std`, `ptr`).
     let vowels = lower
         .bytes()
         .filter(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y'))
         .count();
-    if vowels == 0 && (3..=8).contains(&len) {
+    if vowels == 0 && (3..=7).contains(&len) {
         return true;
     }
     // Uncommon English bigrams strongly associated with technical/foreign names
-    // (`tokio`, `reqwest`, `kubectl`, `rustc`, `tauri`, `cpal`, `webpack`,
-    // `esbuild`, `sqlite`, `postgres`, `nginx`, `systemd`, `ghostty`, `alacritty`,
-    // `zeroize`, `serde`, `wasm`, `toml`, `yaml`, `json`).
+    // (`tokio`, `reqwest`, `kubectl`, `rustc`, `cpal`, `webpack`, `esbuild`,
+    // `sqlite`, `nginx`, `wasm`, `toml`, `yaml`, `kowalski`).
     if has_unusual_english_bigram(lower) && !has_prose_suffix(lower) {
         return true;
-    }
-    // In explicit code context (backticks, `::`, `()`, `--flag`), accept
-    // non-common technical stems without prose suffixes.
-    if in_code_context && (4..=24).contains(&len) && !has_prose_suffix(lower) {
-        let rare_letters = lower
-            .bytes()
-            .filter(|b| matches!(b, b'q' | b'x' | b'z' | b'k' | b'j' | b'v' | b'w'))
-            .count();
-        if rare_letters >= 1 || (vowels as f32 / len as f32) < 0.30 {
-            return true;
-        }
     }
     false
 }
@@ -1839,6 +2127,25 @@ mod tests {
         assert!(web_words.iter().any(|w| w == "docs.tauri.app"));
         assert!(web_words.iter().any(|w| w == "CSP"));
         assert!(web_words.iter().any(|w| w == "TypeScript"));
+    }
+
+    #[test]
+    fn ordinary_ui_text_yields_no_words() {
+        let ui_samples = [
+            "File  Edit  Selection  View  Go  Run  Terminal  Help",
+            "New Tab\nBack\nForward\nReload\nAddress and search bar\nBookmarks\nHistory\nDownloads\nExtensions\nSettings\nMinimize\nMaximize\nClose",
+            "General\nPrivacy and Security\nAppearance\nNotifications\nSave Changes\nCancel\nReset to Defaults\nCheck for Updates\nLearn More",
+            "Recycle Bin\nDocuments\nDownloads\nPictures\nDesktop\nControl Panel\nNew Folder\nFile Explorer\nDate Modified\nName\nSize\nType",
+            "Getting Started\nPlease read the instructions carefully before continuing.\nNext Steps\nClick Save Changes when you are ready.",
+            "Quick Access\nLocal Disk\nMy Computer\nDark Mode\nSpell Check\nWord Wrap\nSystem Preferences",
+        ];
+        for sample in ui_samples {
+            let picked = pick_words(sample, &[], 50);
+            assert!(
+                picked.is_empty(),
+                "ordinary UI text should yield no words, got {picked:?} for:\n{sample}"
+            );
+        }
     }
 
     #[test]
