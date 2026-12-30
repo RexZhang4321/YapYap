@@ -9,7 +9,7 @@
 //! - Enforces a hard $0.45 USD spending cap persisted in a temp-dir JSONL ledger across all runs.
 
 use crate::personalization::{Hints, Personalization, Store, StreamContext};
-use crate::screen_words::{valid_screen_word, MAX_SCREEN_WORDS};
+use crate::screen_words::{valid_screen_word, ScreenWordsPayload, MAX_SCREEN_WORDS};
 use crate::streaming::{
     self, configure, stream_with_screen_words, Input, LiveEvent, OpenAiStreamingSTT,
     ScreenWordsUpdate, Setup, StreamKind, StreamingSTT, MAX_CHUNK, NETWORK_TIMEOUT, QUEUE_SIZE,
@@ -642,6 +642,7 @@ struct SafeProviderError {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct TapObservation {
     update_sent: bool,
+    audio_before_update: bool,
     update_outcome: String, // "none" | "accepted" | "rejected" | "no_answer"
     update_ack_ms: Option<u64>,
     update_to_commit_ms: Option<i64>,
@@ -754,6 +755,7 @@ async fn attach_tap<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             ..Default::default()
         };
         let mut client_updates_seen = 0usize;
+        let mut appended = false;
         let mut tracked_update_sent_at: Option<Instant> = None;
         let skip_initial = match &mode {
             TapMode::ObserveOnly {
@@ -778,6 +780,8 @@ async fn attach_tap<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                             if let Some(t) = val["type"].as_str() {
                                 if t != "input_audio_buffer.append" {
                                     obs.client_event_types.push(t.to_owned());
+                                } else if !obs.update_sent {
+                                    appended = true;
                                 }
                                 if t == "session.update" {
                                     client_updates_seen += 1;
@@ -786,6 +790,7 @@ async fn attach_tap<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                                             msg = Message::Text(invalid_payload.to_string().into());
                                         }
                                         obs.update_sent = true;
+                                        obs.audio_before_update = appended;
                                         obs.update_outcome = "no_answer".into();
                                         tracked_update_sent_at = Some(Instant::now());
                                     }
@@ -854,9 +859,21 @@ async fn attach_tap<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 enum HintDelivery {
     None,
     Initial(Vec<String>),
-    MidSession { words: Vec<String>, delay: Duration },
+    MidSession {
+        words: Vec<String>,
+        delay: Duration,
+    },
     PreCommit(Vec<String>),
-    InvalidMidSession { event_id: String, delay: Duration },
+    /// As in the app: audio in real time from the start, words this long after
+    /// the first of it.
+    AfterFirstAudio {
+        words: Vec<String>,
+        delay: Duration,
+    },
+    InvalidMidSession {
+        event_id: String,
+        delay: Duration,
+    },
 }
 
 struct StreamRunResult {
@@ -922,7 +939,7 @@ async fn run_stream_case<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let (setup, tap_mode, sw_trigger): (
         Setup,
         TapMode,
-        Option<(watch::Sender<Option<Vec<String>>>, HintDelivery)>,
+        Option<(watch::Sender<ScreenWordsPayload>, HintDelivery)>,
     ) = match delivery {
         HintDelivery::None => {
             let configured = configure(&mut raw_socket, kind).await?;
@@ -960,6 +977,7 @@ async fn run_stream_case<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         }
         HintDelivery::MidSession { .. }
         | HintDelivery::PreCommit(_)
+        | HintDelivery::AfterFirstAudio { .. }
         | HintDelivery::InvalidMidSession { .. } => {
             let configured = configure(&mut raw_socket, kind).await?;
             let (sw_tx, _dummy_rx) = watch::channel(None);
@@ -995,6 +1013,7 @@ async fn run_stream_case<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             let store_clone = store.clone();
             let upd = ScreenWordsUpdate {
                 rx,
+                allowed: Box::new(|_| true),
                 build: Box::new(move |words| {
                     store_clone.stream_context_for_profile_with_screen("general", words)
                 }),
@@ -1013,18 +1032,28 @@ async fn run_stream_case<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let completed_at_emit = completed_at.clone();
     let completed_text_emit = completed_text.clone();
 
-    let chunks: Vec<Vec<u8>> = pcm.chunks(MAX_CHUNK).map(|c| c.to_vec()).collect();
+    // The app passes audio on about every 50 ms; the older runs used 200 ms.
+    let chunk_bytes = match &trigger_plan {
+        Some((_, HintDelivery::AfterFirstAudio { .. })) => BYTES_PER_SEC / 20,
+        _ => MAX_CHUNK,
+    };
+    let chunks: Vec<Vec<u8>> = pcm.chunks(chunk_bytes).map(|c| c.to_vec()).collect();
     let feeder = async move {
         // Wait for `ready` before starting real-time audio pacing.
         let _ = tokio::time::timeout(NETWORK_TIMEOUT, ready_notify.notified()).await;
         let start = Instant::now();
 
+        let mut after_first_audio = None;
         let (mut mid_unpaced, pre_commit_words) = match trigger_plan {
+            Some((sw_tx, HintDelivery::AfterFirstAudio { words, delay })) => {
+                after_first_audio = Some((sw_tx, words, delay));
+                (None, None)
+            }
             Some((sw_tx, HintDelivery::MidSession { words, delay })) => {
                 if pace {
                     tokio::spawn(async move {
                         tokio::time::sleep_until(start + delay).await;
-                        let _ = sw_tx.send(Some(words));
+                        let _ = sw_tx.send(Some((1, words)));
                     });
                     (None, None)
                 } else {
@@ -1035,7 +1064,7 @@ async fn run_stream_case<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 if pace {
                     tokio::spawn(async move {
                         tokio::time::sleep_until(start + delay).await;
-                        let _ = sw_tx.send(Some(vec!["ProbeInvalidTrigger".into()]));
+                        let _ = sw_tx.send(Some((1, vec!["ProbeInvalidTrigger".into()])));
                     });
                     (None, None)
                 } else {
@@ -1056,15 +1085,22 @@ async fn run_stream_case<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             if sender.send(Input::Audio(chunk)).await.is_err() {
                 break;
             }
+            if let Some((sw_tx, words, delay)) = after_first_audio.take() {
+                let at = Instant::now() + delay;
+                tokio::spawn(async move {
+                    tokio::time::sleep_until(at).await;
+                    let _ = sw_tx.send(Some((1, words)));
+                });
+            }
             if idx == 0 {
                 if let Some((sw_tx, words)) = mid_unpaced.take() {
-                    let _ = sw_tx.send(Some(words));
+                    let _ = sw_tx.send(Some((1, words)));
                     tokio::time::sleep(Duration::from_millis(15)).await;
                 }
             }
         }
         if let Some((sw_tx, words)) = pre_commit_words {
-            let _ = sw_tx.send(Some(words));
+            let _ = sw_tx.send(Some((1, words)));
         }
         let finished_at = Instant::now();
         let _ = sender.send(Input::Finish).await;
@@ -1352,6 +1388,94 @@ async fn screen_words_probe_smoke() {
     );
 }
 
+/// Part C: the app's order on the live model. Audio is paced in real time from
+/// the start and the words arrive after the first of it. Cached audio only.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "Real OpenAI API Part C probe (4 sentences x 3 delays, live model); incurs ~$0.03 API cost and requires YAPYAP_SCREEN_WORDS_PROBE=1"]
+async fn screen_words_probe_part_c() {
+    require_opt_in();
+    let fixture = load_fixture().expect("load fixture");
+    let base_dir = probe_base_dir();
+    let ledger = open_probe_ledger(&base_dir).expect("open ledger");
+    let audio_dir = base_dir.join("audio");
+    let mut rows: Vec<Value> = Vec::new();
+
+    'runs: for id in ["target-01", "target-02", "target-06", "control-03"] {
+        let (index, sample) = fixture
+            .samples
+            .iter()
+            .enumerate()
+            .find(|(_, sample)| sample.id == id)
+            .expect("sample");
+        // No new speech: a missing recording stops the run.
+        let wav = fs::read(audio_dir.join(format!("{id}.wav"))).expect("cached audio");
+        let pcm = streaming::tests::parse_pcm16_24k_mono_wav(&wav).expect("cached audio format");
+        let words = build_hint_list(&fixture, sample, index);
+        for delay_ms in [30u64, 200, 600] {
+            let delivery = HintDelivery::AfterFirstAudio {
+                words: words.clone(),
+                delay: Duration::from_millis(delay_ms),
+            };
+            let condition = format!("words_{delay_ms}ms");
+            let outcome = execute_paid_stream(
+                &ledger,
+                "part_c",
+                StreamKind::Live,
+                id,
+                &condition,
+                &pcm,
+                delivery,
+            )
+            .await;
+            let (run, cost) = match outcome {
+                Ok(done) => done,
+                Err(code) => {
+                    println!("PART_C_STOPPED {code} at {id} {condition}");
+                    break 'runs;
+                }
+            };
+            let first = |text: &str| normalize_wer_tokens(text).into_iter().next();
+            let (found, total, missing) = score_expected_words(&run.text, &sample.expected_words);
+            let wrong = find_wrong_hint_insertions(&run.text, &sample.intended, &words);
+            let row = json!({
+                "sample_id": id,
+                "words_after_ms": delay_ms,
+                "ok": run.stream_result.is_ok(),
+                "error": run.stream_result.err(),
+                "first_word_kept": first(&run.text) == first(&sample.intended),
+                "expected_found": found,
+                "expected_total": total,
+                "wrong_hint_insertions": wrong.len(),
+                "update_sent": run.tap.update_sent,
+                "audio_before_update": run.tap.audio_before_update,
+                "update_outcome": run.tap.update_outcome,
+                "update_ack_ms": run.tap.update_ack_ms,
+                "commit_to_done_ms": run.commit_to_done_ms,
+                "cost_usd": cost,
+            });
+            println!("PART_C_ROW {row}");
+            let mut row = row;
+            row["transcript"] = json!(run.text);
+            row["missing_words"] = json!(missing);
+            rows.push(row);
+            let summary = ledger.lock().unwrap().summary().expect("ledger summary");
+            fs::write(
+                base_dir.join("part_c_results.json"),
+                serde_json::to_vec_pretty(&json!({ "rows": rows, "ledger": summary })).unwrap(),
+            )
+            .expect("write part C results");
+        }
+    }
+    let summary = ledger.lock().unwrap().summary().expect("ledger summary");
+    println!(
+        "PART_C_DONE runs={} ledger_total_usd={:.6} ledger_requests={} failed={}",
+        rows.len(),
+        summary.total_usd,
+        summary.requests,
+        summary.failed_requests
+    );
+}
+
 /// Part A: protocol test of mid-session, pre-commit, and invalid-with-event_id updates
 /// across `gpt-live-transcribe`, `gpt-realtime-2.1-mini`, and `gpt-realtime-2.1`.
 #[tokio::test(flavor = "multi_thread")]
@@ -1392,7 +1516,8 @@ async fn screen_words_probe_part_a() {
             kind,
             "invalid_with_event_id",
             HintDelivery::InvalidMidSession {
-                event_id: format!("probe-invalid-{}", model_label(kind)),
+                // The app ignores only a refusal of its own update.
+                event_id: streaming::SCREEN_WORDS_EVENT_ID.into(),
                 delay: Duration::from_millis(500),
             },
         ));
@@ -2125,6 +2250,64 @@ mod unit_tests {
     }
 
     #[tokio::test]
+    async fn part_c_order_on_fakes_sends_early_words_and_none_after_the_hold() {
+        for (delay_ms, expect_update) in [(30, true), (200, true), (600, false)] {
+            let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+            let (client_ws, mut server_ws) = tokio::join!(
+                WebSocketStream::from_raw_socket(client_io, Role::Client, None),
+                WebSocketStream::from_raw_socket(server_io, Role::Server, None),
+            );
+            let server = tokio::spawn(async move {
+                let mut configured = false;
+                while let Some(Ok(msg)) = server_ws.next().await {
+                    let Ok(text) = msg.to_text() else { break };
+                    let Ok(val) = serde_json::from_str::<Value>(text) else {
+                        break;
+                    };
+                    let reply = match val["type"].as_str() {
+                        Some("session.update") => {
+                            configured = true;
+                            json!({"type": "session.updated"})
+                        }
+                        Some("input_audio_buffer.commit") => json!({
+                            "type": "conversation.item.input_audio_transcription.completed",
+                            "item_id": "item-1",
+                            "transcript": "done"
+                        }),
+                        _ => continue,
+                    };
+                    assert!(configured);
+                    let _ = server_ws
+                        .send(Message::Text(reply.to_string().into()))
+                        .await;
+                }
+            });
+            // 0.9 s of audio.
+            let pcm = vec![1u8; BYTES_PER_SEC * 9 / 10];
+            let res = run_stream_case(
+                client_ws,
+                StreamKind::Live,
+                &pcm,
+                HintDelivery::AfterFirstAudio {
+                    words: vec!["liveTranscription.ts".into()],
+                    delay: Duration::from_millis(delay_ms),
+                },
+                true,
+            )
+            .await
+            .unwrap();
+            server.await.unwrap();
+            assert!(res.stream_result.is_ok());
+            assert_eq!(res.tap.update_sent, expect_update, "{delay_ms} ms");
+            assert!(!res.tap.audio_before_update);
+            assert_eq!(
+                res.tap.update_outcome,
+                if expect_update { "accepted" } else { "none" }
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn tap_observes_mid_update_ack_invalid_event_id_path_and_usage_on_fakes() {
         // 1. Mid-session valid update accepted + usage captured on RealtimeMini.
         {
@@ -2274,7 +2457,7 @@ mod unit_tests {
                 StreamKind::Live,
                 &pcm,
                 HintDelivery::InvalidMidSession {
-                    event_id: "probe-invalid-1".into(),
+                    event_id: streaming::SCREEN_WORDS_EVENT_ID.into(),
                     delay: Duration::from_millis(5),
                 },
                 false,

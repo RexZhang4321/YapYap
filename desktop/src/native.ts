@@ -145,8 +145,9 @@ export const native: Native = {
         return text;
       }
     },
-    appProfile: (sessionId) =>
-      invoke("capture_dictation_context", { sessionId: sessionId ?? null }),
+    appProfile: () => invoke("capture_dictation_context"),
+    readScreenWords: (sessionId) =>
+      invoke("read_screen_words", { sessionId }),
     forgetScreenWords: (sessionId) =>
       invoke("forget_screen_words", { sessionId }),
     rememberPlace: (sessionId, again) =>

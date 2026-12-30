@@ -378,11 +378,9 @@ test("Use words on my screen defaults on, toggles independently, and is explaine
   expect(await page.evaluate(() => fake.vocabulary.screenWords)).toBe(false);
   expect(await page.evaluate(() => fake.vocabulary.appContext)).toBe(false);
 
-  // "What YapYap sends to OpenAI" accurately describes screen words and Chromium/Electron accessibility.
   await button(page, "What YapYap sends to OpenAI").click();
   const sends = page.locator(".sends ul");
-  await expect(sends).toContainText("Use words on my screen");
-  await expect(sends).toContainText("up to 40 unusual words");
-  await expect(sends).toContainText("password fields");
-  await expect(sends).toContainText("Chromium or Electron");
+  await expect(sends).toContainText(
+    "With Use words on my screen on, up to 40 unusual words from the window you're in, like names and file names. The rest of the text stays on your device.",
+  );
 });

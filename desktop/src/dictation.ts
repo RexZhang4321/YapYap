@@ -17,8 +17,10 @@ export interface WordServices {
   tidy(text: string, profile: string): Promise<string>;
   /** Applies learned fixes. Returns the text unchanged if it can't. */
   personalize(text: string): Promise<string>;
-  /** The kind of app in front, so tidying can match it; also starts background screen-word reading. */
-  appProfile(sessionId?: string): Promise<string>;
+  /** The kind of app in front, so tidying can match it. */
+  appProfile(): Promise<string>;
+  /** Starts reading the words on screen in the background, as spelling hints. */
+  readScreenWords(sessionId: string): Promise<void>;
 }
 
 export type Outcome =
@@ -116,10 +118,18 @@ export class Dictation {
       },
       ended: reports.ended,
     });
+    // Only once the microphone really runs: a refused one means nothing is read.
+    void this.take.opened.then(
+      () => {
+        if (this.phase !== "over")
+          void services.readScreenWords(this.id).catch(() => {});
+      },
+      () => {},
+    );
     this.profile = within(
       clock,
       PROFILE_PATIENCE,
-      services.appProfile(this.id),
+      services.appProfile(),
       "profile_timeout",
     ).catch(() => "general");
     if (this.effectiveEngine === "today") {

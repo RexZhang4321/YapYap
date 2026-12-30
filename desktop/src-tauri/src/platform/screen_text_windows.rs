@@ -18,8 +18,8 @@
 //!   silently woken. When `options.wake == true`, wakes within the bounded wake
 //!   budget; Chromium keeps accessibility enabled for that process until exit.
 use super::{
-    claim_process_wake, truncate_last_screenful, FocusedRead, NodeInfo, NodeKind, ReadMethod,
-    ReadOptions, ScreenTextSource, FALLBACK_MAX_CHARS, FALLBACK_MAX_LINES,
+    claim_process_wake, content_above, truncate_head, FocusedRead, Level, NodeInfo, NodeKind,
+    ProcessKey, ReadMethod, ReadOptions, ScreenTextSource, MAX_WHOLE_TEXT_FALLBACK_CHARS,
 };
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -39,7 +39,7 @@ use windows::Win32::UI::Accessibility::*;
 const MIN_UIA_TIMEOUT_MS: u32 = 100;
 const MAX_UIA_TIMEOUT_MS: u32 = 350;
 /// Maximum upward hops when climbing from focus to an enclosing content container.
-const MAX_ANCESTOR_HOPS: usize = 16;
+const MAX_ANCESTOR_HOPS: usize = 32;
 /// Chromium's `kIdScreenReaderHoneyPot` custom object ID in `legacy_render_widget_host_win.cc`.
 const CHROMIUM_HONEYPOT_OBJ_ID: isize = 1;
 const WM_GETOBJECT: u32 = 0x003D;
@@ -68,6 +68,13 @@ unsafe extern "system" {
     fn GetGUIThreadInfo(thread_id: u32, info: *mut GuiThreadInfo) -> i32;
 }
 
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct FileTime {
+    low: u32,
+    high: u32,
+}
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn OpenProcess(access: u32, inherit: i32, process_id: u32) -> isize;
@@ -76,6 +83,13 @@ unsafe extern "system" {
         flags: u32,
         name: *mut u16,
         size: *mut u32,
+    ) -> i32;
+    fn GetProcessTimes(
+        process: isize,
+        creation_time: *mut FileTime,
+        exit_time: *mut FileTime,
+        kernel_time: *mut FileTime,
+        user_time: *mut FileTime,
     ) -> i32;
     fn CloseHandle(handle: isize) -> i32;
 }
@@ -123,6 +137,7 @@ pub(crate) struct NativeSource {
     hwnd: isize,
     window_class: String,
     pid: u32,
+    process_start_time: u64,
     app_id: Option<String>,
     verify_frontmost: bool,
     asleep_rwh_hwnds: HashSet<isize>,
@@ -168,7 +183,7 @@ impl NativeSource {
         if pid == 0 || pid == std::process::id() {
             return None;
         }
-        let app_id = exe_name_for_pid(pid);
+        let (app_id, process_start_time) = process_identity_for_pid(pid);
         let window_class = window_class_name(hwnd);
 
         unsafe {
@@ -196,6 +211,7 @@ impl NativeSource {
                 hwnd,
                 window_class,
                 pid,
+                process_start_time,
                 app_id,
                 verify_frontmost,
                 asleep_rwh_hwnds: HashSet::new(),
@@ -208,10 +224,56 @@ impl NativeSource {
         !self.asleep_rwh_hwnds.is_empty()
     }
 
-    /// Walks up from `focused` to find an enclosing `Document` or non-chrome
-    /// content `Pane` / `Edit`. Returns `None` if focus is inside window chrome
-    /// (toolbar, tab strip, address bar, title bar, menu bar) or no content
-    /// container is found before the top-level window.
+    /// What `elem` is on the way up from the focused element. `None` if that
+    /// can't be found out.
+    unsafe fn level(&self, elem: &IUIAutomationElement) -> Option<Level> {
+        let kind = elem.CurrentControlType().ok()?;
+        let cls = elem
+            .CurrentClassName()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let auto_id = elem
+            .CurrentAutomationId()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        Some(if is_chrome_element(kind, &cls, &auto_id) {
+            Level::Chrome
+        } else if kind == UIA_DocumentControlTypeId {
+            Level::Document
+        } else if kind == UIA_WindowControlTypeId
+            // Many apps' top window calls itself a pane.
+            || elem
+                .CurrentNativeWindowHandle()
+                .is_ok_and(|hwnd| hwnd.0 as isize == self.hwnd)
+        {
+            Level::Window
+        } else if [UIA_PaneControlTypeId, UIA_EditControlTypeId].contains(&kind) {
+            Level::Area
+        } else {
+            Level::Other
+        })
+    }
+
+    /// The enclosing `Document` or content `Pane` / `Edit` of `elem`. `Err` if
+    /// it is inside window chrome, or that can't be ruled out.
+    unsafe fn content_above(
+        &self,
+        elem: &IUIAutomationElement,
+        deadline: Instant,
+    ) -> Result<Option<IUIAutomationElement>, ()> {
+        content_above(
+            elem.clone(),
+            MAX_ANCESTOR_HOPS,
+            deadline,
+            |elem| self.level(elem),
+            |elem| self.control_walker.GetParentElement(elem).ok(),
+        )
+    }
+
+    /// Walks up from the focused element to the content that holds it. Returns
+    /// `None` if focus is inside window chrome (toolbar, tab strip, address bar,
+    /// title bar, menu bar) so `content_root` falls back to the window walk with
+    /// chrome excluded.
     unsafe fn focused_content_container(&self, deadline: Instant) -> Option<IUIAutomationElement> {
         if !self.verify_frontmost || Instant::now() >= deadline {
             return None;
@@ -228,42 +290,8 @@ impl NativeSource {
         if !matches!(focused.CurrentIsPassword(), Ok(v) if !v.as_bool()) {
             return None;
         }
-
-        let mut best_pane: Option<IUIAutomationElement> = None;
-        let mut current = focused;
-        for _ in 0..MAX_ANCESTOR_HOPS {
-            if Instant::now() >= deadline {
-                return None;
-            }
-            let kind = current.CurrentControlType().ok()?;
-            let cls = current
-                .CurrentClassName()
-                .map(|s| s.to_string())
-                .unwrap_or_default();
-            let auto_id = current
-                .CurrentAutomationId()
-                .map(|s| s.to_string())
-                .unwrap_or_default();
-            if is_chrome_element(kind, &cls, &auto_id) {
-                // Focus is inside address bar / tab strip / toolbar / title bar.
-                return None;
-            }
-            if kind == UIA_WindowControlTypeId {
-                break;
-            }
-            if kind == UIA_DocumentControlTypeId {
-                return current.BuildUpdatedCache(&self.full_cache).ok();
-            }
-            if best_pane.is_none() && [UIA_PaneControlTypeId, UIA_EditControlTypeId].contains(&kind)
-            {
-                best_pane = current.BuildUpdatedCache(&self.full_cache).ok();
-            }
-            let Ok(parent) = self.control_walker.GetParentElement(&current) else {
-                break;
-            };
-            current = parent;
-        }
-        best_pane
+        let root = self.content_above(&focused, deadline).ok()??;
+        root.BuildUpdatedCache(&self.full_cache).ok()
     }
 
     fn focus_in_asleep_chromium(&self) -> bool {
@@ -305,12 +333,18 @@ impl ScreenTextSource for NativeSource {
     }
 
     fn prepare_for_walk(&mut self, options: &ReadOptions, wake_deadline: Instant) {
+        if options.cancelled() {
+            return;
+        }
         let rwh_hwnds = find_chromium_render_hosts(self.hwnd);
         if rwh_hwnds.is_empty() {
             return;
         }
         let mut wake_allowed: Option<bool> = None;
         for rwh in rwh_hwnds {
+            if options.cancelled() {
+                return;
+            }
             if Instant::now() >= wake_deadline {
                 if !options.wake {
                     self.asleep_rwh_hwnds.insert(rwh);
@@ -328,8 +362,12 @@ impl ScreenTextSource for NativeSource {
                     self.asleep_web_root_ids.insert(id);
                 }
             } else {
-                // Wake each Chromium/Electron process at most once.
-                let may_wake = *wake_allowed.get_or_insert_with(|| claim_process_wake(self.pid));
+                // Wake each Chromium/Electron process instance at most once.
+                let key = ProcessKey {
+                    pid: self.pid,
+                    start_time: self.process_start_time,
+                };
+                let may_wake = *wake_allowed.get_or_insert_with(|| claim_process_wake(key));
                 if may_wake {
                     wake_chromium_host(&self.automation, &self.raw_walker, rwh, wake_deadline);
                 } else {
@@ -366,21 +404,13 @@ impl ScreenTextSource for NativeSource {
                 Ok(v) if !v.as_bool() => {}
                 _ => return FocusedRead::Password,
             }
-            // Never read focused browser chrome (address bar, tab strip, toolbar).
-            if let Ok(kind) = focused.CurrentControlType() {
-                let cls = focused
-                    .CurrentClassName()
-                    .map(|s| s.to_string())
-                    .unwrap_or_default();
-                let auto_id = focused
-                    .CurrentAutomationId()
-                    .map(|s| s.to_string())
-                    .unwrap_or_default();
-                if is_chrome_element(kind, &cls, &auto_id) {
-                    return FocusedRead::Unavailable;
-                }
-            } else {
+            // Never read a focused field inside browser/window chrome
+            // (address bar, tab strip, toolbar, menu).
+            if focused.CurrentControlType().is_err() {
                 return FocusedRead::Password;
+            }
+            if self.content_above(&focused, deadline).is_err() {
+                return FocusedRead::Unavailable;
             }
 
             let Ok(pattern) =
@@ -497,7 +527,7 @@ impl ScreenTextSource for NativeSource {
                 cached.GetCachedPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
             {
                 if let Some((text, cut)) =
-                    read_text_pattern_visible_or_tail(&pattern, remaining_chars, deadline)
+                    read_text_pattern_visible_or_small(&pattern, remaining_chars, deadline)
                 {
                     if !text.trim().is_empty() {
                         let stop = [UIA_EditControlTypeId, UIA_DocumentControlTypeId]
@@ -512,19 +542,6 @@ impl ScreenTextSource for NativeSource {
                             text: Some((text, cut)),
                             stop_descending: stop,
                         };
-                    }
-                }
-            }
-
-            if is_value_control(control_type) {
-                if let Ok(val_pat) =
-                    cached.GetCachedPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
-                {
-                    if let Ok(val) = val_pat.CurrentValue() {
-                        let s = val.to_string();
-                        if !s.trim().is_empty() {
-                            return NodeInfo::leaf(NodeKind::TextArea, s, false);
-                        }
                     }
                 }
             }
@@ -656,24 +673,43 @@ fn is_chrome_element(kind: UIA_CONTROLTYPE_ID, class_name: &str, auto_id: &str) 
     .any(|needle| aid.contains(needle) || cls.contains(needle))
 }
 
-fn exe_name_for_pid(pid: u32) -> Option<String> {
+fn process_identity_for_pid(pid: u32) -> (Option<String>, u64) {
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if process == 0 {
-            return None;
+            return (None, 0);
         }
+        let mut creation = FileTime::default();
+        let mut exit = FileTime::default();
+        let mut kernel = FileTime::default();
+        let mut user = FileTime::default();
+        let start_time =
+            if GetProcessTimes(process, &mut creation, &mut exit, &mut kernel, &mut user) != 0 {
+                ((creation.high as u64) << 32) | (creation.low as u64)
+            } else {
+                0
+            };
         let mut buffer = [0u16; 1024];
         let mut size = buffer.len() as u32;
         let ok = QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut size);
         CloseHandle(process);
         if ok == 0 || size == 0 {
-            return None;
+            return (None, start_time);
         }
         let path = String::from_utf16_lossy(&buffer[..size as usize]);
-        let name = path.rsplit(['\\', '/']).next()?.to_lowercase();
-        (!name.is_empty()).then_some(name)
+        let name = path
+            .rsplit(['\\', '/'])
+            .next()
+            .map(str::to_lowercase)
+            .filter(|n| !n.is_empty());
+        (name, start_time)
     }
+}
+
+#[cfg(test)]
+fn exe_name_for_pid(pid: u32) -> Option<String> {
+    process_identity_for_pid(pid).0
 }
 
 fn window_class_name(hwnd: isize) -> String {
@@ -826,7 +862,6 @@ unsafe fn build_full_cache_request(
     req.AddProperty(UIA_IsPasswordPropertyId)?;
     req.AddProperty(UIA_NativeWindowHandlePropertyId)?;
     req.AddPattern(UIA_TextPatternId)?;
-    req.AddPattern(UIA_ValuePatternId)?;
     Ok(req)
 }
 
@@ -838,10 +873,6 @@ unsafe fn build_hwnd_only_cache_request(
     // `UIA_NativeWindowHandlePropertyId` is explicitly non-waking in Chromium.
     req.AddProperty(UIA_NativeWindowHandlePropertyId)?;
     Ok(req)
-}
-
-fn is_value_control(kind: UIA_CONTROLTYPE_ID) -> bool {
-    [UIA_EditControlTypeId, UIA_ComboBoxControlTypeId].contains(&kind)
 }
 
 fn is_content_name_control(kind: UIA_CONTROLTYPE_ID) -> bool {
@@ -912,7 +943,11 @@ unsafe fn read_text_pattern_visible(
     Some((out, truncated))
 }
 
-unsafe fn read_text_pattern_visible_or_tail(
+/// Prefers `GetVisibleRanges()`. Without visible ranges, reads the document
+/// ONLY when its whole text is at most `MAX_WHOLE_TEXT_FALLBACK_CHARS` (4,000);
+/// longer documents without visible ranges are skipped so off-screen text is
+/// never read.
+unsafe fn read_text_pattern_visible_or_small(
     pattern: &IUIAutomationTextPattern,
     max_chars: usize,
     deadline: Instant,
@@ -925,18 +960,17 @@ unsafe fn read_text_pattern_visible_or_tail(
     if Instant::now() >= deadline {
         return None;
     }
-    // Without a visible range, keep only about the last screenful (60 lines, <= 4,000 chars).
     let doc = pattern.DocumentRange().ok()?;
-    let cap = (max_chars.min(FALLBACK_MAX_CHARS).saturating_mul(2)).min(16_000) as i32;
-    let raw = doc.GetText(cap).ok()?.to_string();
-    if raw.trim().is_empty() {
+    let probe = (MAX_WHOLE_TEXT_FALLBACK_CHARS + 1) as i32;
+    let raw = doc.GetText(probe).ok()?.to_string();
+    if raw.chars().count() > MAX_WHOLE_TEXT_FALLBACK_CHARS {
         return None;
     }
-    Some(truncate_last_screenful(
-        raw.trim(),
-        FALLBACK_MAX_LINES,
-        max_chars.min(FALLBACK_MAX_CHARS),
-    ))
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(truncate_head(trimmed, max_chars))
 }
 
 #[cfg(test)]

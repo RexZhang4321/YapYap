@@ -154,6 +154,7 @@
     cleanup_transcript: ({ text }) => fake.tidied ?? text,
     personalize_transcript: ({ text }) => text,
     capture_dictation_context: () => "general",
+    read_screen_words: () => {},
     forget_screen_words: () => {},
     last_screen_words: () => structuredClone(fake.screenWords),
 

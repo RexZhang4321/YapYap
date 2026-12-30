@@ -14,19 +14,20 @@
 //!   window walks, starts from the focused element's `AXWebArea`, `AXScrollArea`,
 //!   or `AXTextArea` when available, and prunes toolbars, tab groups, menus,
 //!   address/search bars, bookmarks, and caption buttons.
-//! - Without a visible range, reads only about the last screenful (60 lines,
-//!   <= 4,000 chars) and checks `AXNumberOfCharacters` first so huge terminal
-//!   scrollback (`AXValue`) is never copied.
+//! - Without a visible range, reads a text box only when its whole text is at
+//!   most 4,000 characters (`AXNumberOfCharacters` is asked first, so huge
+//!   scrollback is never copied) and otherwise skips it.
 //! - Reuses `insertion_macos` Chromium detection and wake-at-most-once logic,
 //!   bounded to its own share of the read budget.
 use super::{
-    claim_process_wake, truncate_last_screenful, FocusedRead, NodeInfo, NodeKind, ReadMethod,
-    ReadOptions, ScreenTextSource, FALLBACK_MAX_CHARS, FALLBACK_MAX_LINES,
+    claim_process_wake, content_above, label_fits, same_window, truncate_head, visible_length,
+    FocusedRead, Level, NodeInfo, NodeKind, ProcessKey, ReadMethod, ReadOptions, ScreenTextSource,
+    MAX_WHOLE_TEXT_FALLBACK_CHARS,
 };
 use crate::platform::{app_control_macos as app_control, insertion_macos};
 use core_foundation::{
     array::CFArray,
-    base::{CFGetTypeID, CFRange, CFRelease, CFRetain, CFType, CFTypeRef, TCFType},
+    base::{CFEqual, CFGetTypeID, CFRange, CFRelease, CFRetain, CFType, CFTypeRef, TCFType},
     number::CFNumber,
     string::{CFString, CFStringGetCharacters, CFStringRef},
 };
@@ -37,12 +38,44 @@ use std::{
     time::{Duration, Instant},
 };
 
+const AX_CGPOINT: u32 = 1; // kAXValueCGPointType
+const AX_CGSIZE: u32 = 2; // kAXValueCGSizeType
 const AX_RANGE: u32 = 4; // kAXValueCFRangeType
+const AX_ERROR: u32 = 5; // kAXValueAXErrorType
 const AX_UNSUPPORTED: i32 = -25205;
 const AX_NO_VALUE: i32 = -25212;
 const MAX_AX_TIMEOUT_SECS: f32 = 0.3;
-const MAX_ANCESTOR_HOPS: usize = 16;
+const MAX_ANCESTOR_HOPS: usize = 32;
 const WAKE_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+struct CGPoint {
+    x: f64,
+    y: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+struct CGSize {
+    width: f64,
+    height: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct AxRect {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+fn rects_intersect(a: AxRect, b: AxRect) -> bool {
+    if a.width <= 0.0 || a.height <= 0.0 || b.width <= 0.0 || b.height <= 0.0 {
+        return false;
+    }
+    a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
@@ -61,6 +94,24 @@ extern "C" {
         name: CFTypeRef,
         value: *mut CFTypeRef,
     ) -> i32;
+    fn AXUIElementCopyMultipleAttributeValues(
+        element: CFTypeRef,
+        attributes: CFTypeRef,
+        options: u32,
+        values: *mut CFTypeRef,
+    ) -> i32;
+    fn AXUIElementGetAttributeValueCount(
+        element: CFTypeRef,
+        attribute: CFTypeRef,
+        count: *mut isize,
+    ) -> i32;
+    fn AXUIElementCopyAttributeValues(
+        element: CFTypeRef,
+        attribute: CFTypeRef,
+        index: isize,
+        max_values: isize,
+        values: *mut CFTypeRef,
+    ) -> i32;
     fn AXUIElementCopyParameterizedAttributeValue(
         element: CFTypeRef,
         name: CFTypeRef,
@@ -75,7 +126,11 @@ extern "C" {
 struct OwnedCf(usize);
 impl OwnedCf {
     unsafe fn new(value: CFTypeRef) -> Option<Self> {
-        (!value.is_null()).then_some(Self(value as usize))
+        if value.is_null() {
+            None
+        } else {
+            Some(Self(value as usize))
+        }
     }
 
     fn raw(&self) -> CFTypeRef {
@@ -147,13 +202,12 @@ fn child_element(owner: &AxElement, name: &str, timeout_secs: f32) -> Option<AxE
     unsafe { AxElement::from_owned(owned, timeout_secs) }
 }
 
-/// Read as UTF-16 so half a surrogate pair never panics (same as `insertion_macos.rs`).
-fn cf_string(value: &OwnedCf) -> Option<String> {
+fn cf_string_raw(raw: CFTypeRef) -> Option<String> {
     unsafe {
-        if CFGetTypeID(value.raw()) != CFString::type_id() {
+        if raw.is_null() || CFGetTypeID(raw) != CFString::type_id() {
             return None;
         }
-        let string = CFString::wrap_under_get_rule(value.raw() as CFStringRef);
+        let string = CFString::wrap_under_get_rule(raw as CFStringRef);
         let len = string.char_len();
         if len <= 0 {
             return Some(String::new());
@@ -163,6 +217,147 @@ fn cf_string(value: &OwnedCf) -> Option<String> {
         CFStringGetCharacters(string.as_concrete_TypeRef(), all, units.as_mut_ptr());
         Some(String::from_utf16_lossy(&units))
     }
+}
+
+/// Read as UTF-16 so half a surrogate pair never panics (same as `insertion_macos.rs`).
+fn cf_string(value: &OwnedCf) -> Option<String> {
+    cf_string_raw(value.raw())
+}
+
+fn ax_error_raw(raw: CFTypeRef) -> Option<i32> {
+    if raw.is_null() {
+        return Some(AX_NO_VALUE);
+    }
+    let mut err = 0i32;
+    let ok = unsafe {
+        CFGetTypeID(raw) == AXValueGetTypeID()
+            && AXValueGetValue(raw, AX_ERROR, &mut err as *mut _ as _) != 0
+    };
+    ok.then_some(err)
+}
+
+fn ax_point_raw(raw: CFTypeRef) -> Option<CGPoint> {
+    if raw.is_null() {
+        return None;
+    }
+    let mut pt = CGPoint::default();
+    let ok = unsafe {
+        CFGetTypeID(raw) == AXValueGetTypeID()
+            && AXValueGetValue(raw, AX_CGPOINT, &mut pt as *mut _ as _) != 0
+    };
+    ok.then_some(pt)
+}
+
+fn ax_size_raw(raw: CFTypeRef) -> Option<CGSize> {
+    if raw.is_null() {
+        return None;
+    }
+    let mut sz = CGSize::default();
+    let ok = unsafe {
+        CFGetTypeID(raw) == AXValueGetTypeID()
+            && AXValueGetValue(raw, AX_CGSIZE, &mut sz as *mut _ as _) != 0
+    };
+    ok.then_some(sz)
+}
+
+struct NodeAttrs {
+    role: String,
+    subrole: Option<String>,
+    identifier: Option<String>,
+    frame: Option<AxRect>,
+}
+
+/// Fetches `AXRole`, `AXSubrole`, `AXIdentifier`, `AXPosition`, and `AXSize`
+/// in one `AXUIElementCopyMultipleAttributeValues` IPC call. Fail-closed on
+/// missing/timed-out `AXRole`, unexpected `AXSubrole` errors, or
+/// `AXSecureTextField`.
+fn fetch_node_attrs(element: &AxElement) -> Option<NodeAttrs> {
+    let names = CFArray::from_CFTypes(&[
+        CFString::new("AXRole"),
+        CFString::new("AXSubrole"),
+        CFString::new("AXIdentifier"),
+        CFString::new("AXPosition"),
+        CFString::new("AXSize"),
+    ]);
+    let mut raw_values = ptr::null();
+    let status = unsafe {
+        AXUIElementCopyMultipleAttributeValues(
+            element.raw(),
+            names.as_CFTypeRef(),
+            0,
+            &mut raw_values,
+        )
+    };
+    let values = answer(status, raw_values).ok()?;
+    let cf = unsafe { CFType::wrap_under_get_rule(values.raw()) };
+    let array = cf.downcast::<CFArray>()?;
+    if array.len() < 5 {
+        return None;
+    }
+    let item = |idx: isize| -> CFTypeRef { *array.get(idx).unwrap() };
+
+    // 0: AXRole (mandatory, fail-closed)
+    let role_raw = item(0);
+    if ax_error_raw(role_raw).is_some() {
+        return None;
+    }
+    let role = cf_string_raw(role_raw)?;
+    if role == "AXSecureTextField" {
+        return None;
+    }
+
+    // 1: AXSubrole (unsupported/no-value is fine; other errors fail closed)
+    let sub_raw = item(1);
+    let subrole = match ax_error_raw(sub_raw) {
+        Some(AX_UNSUPPORTED) | Some(AX_NO_VALUE) => None,
+        Some(_) => return None,
+        None => {
+            let sub = cf_string_raw(sub_raw)?;
+            if sub == "AXSecureTextField" {
+                return None;
+            }
+            Some(sub)
+        }
+    };
+
+    // 2: AXIdentifier (optional)
+    let id_raw = item(2);
+    let identifier = if ax_error_raw(id_raw).is_some() {
+        None
+    } else {
+        cf_string_raw(id_raw)
+    };
+
+    // 3 & 4: AXPosition + AXSize (optional frame)
+    let frame = match (ax_point_raw(item(3)), ax_size_raw(item(4))) {
+        (Some(pos), Some(size)) => Some(AxRect {
+            x: pos.x,
+            y: pos.y,
+            width: size.width,
+            height: size.height,
+        }),
+        _ => None,
+    };
+
+    Some(NodeAttrs {
+        role,
+        subrole,
+        identifier,
+        frame,
+    })
+}
+
+fn element_frame(element: &AxElement) -> Option<AxRect> {
+    let pos_val = copy_attribute(element, "AXPosition").ok()?;
+    let size_val = copy_attribute(element, "AXSize").ok()?;
+    let pos = ax_point_raw(pos_val.raw())?;
+    let size = ax_size_raw(size_val.raw())?;
+    Some(AxRect {
+        x: pos.x,
+        y: pos.y,
+        width: size.width,
+        height: size.height,
+    })
 }
 
 fn text_attribute(element: &AxElement, name: &str) -> Option<String> {
@@ -229,10 +424,15 @@ fn safe_role_and_subrole(element: &AxElement) -> Option<(String, Option<String>)
 }
 
 fn is_chrome_role(role: &str, subrole: Option<&str>, identifier: Option<&str>) -> bool {
+    // Note: `AXTabGroup` is NOT chrome — Safari places its `AXWebArea` inside
+    // an `AXTabGroup`. Individual tabs (`AXRadioButton` / `AXTabButton` / `AXTabBar`)
+    // are skipped as chrome instead.
     if matches!(
         role,
         "AXToolbar"
-            | "AXTabGroup"
+            | "AXTabBar"
+            | "AXTab"
+            | "AXRadioButton"
             | "AXMenuBar"
             | "AXMenu"
             | "AXMenuItem"
@@ -266,7 +466,8 @@ fn is_chrome_role(role: &str, subrole: Option<&str>, identifier: Option<&str>) -
     }) {
         return true;
     }
-    if role != "AXWebArea" {
+    // A tab group holds the page in Safari, whatever it is called.
+    if role != "AXWebArea" && role != "AXTabGroup" {
         if let Some(id) = identifier {
             let lower = id.to_ascii_lowercase();
             if [
@@ -290,9 +491,10 @@ fn is_chrome_role(role: &str, subrole: Option<&str>, identifier: Option<&str>) -
     false
 }
 
-/// Copies at most `max_children` child elements (setting messaging timeouts on
-/// each), falling back to `AXChildren` when `AXVisibleChildren` fails OR is
-/// empty. Returns `(children, hit_cap)`.
+/// Copies at most `max_children` child elements using bounded
+/// `AXUIElementGetAttributeValueCount` + `AXUIElementCopyAttributeValues`,
+/// falling back to `AXChildren` when `AXVisibleChildren` fails or is empty.
+/// Returns `(children, hit_cap)`.
 fn element_children(
     element: &AxElement,
     max_children: usize,
@@ -301,23 +503,46 @@ fn element_children(
     if max_children == 0 {
         return (Vec::new(), false);
     }
-    let fetch_array = |attr: &str| -> Option<OwnedCf> {
-        let val = copy_attribute(element, attr).ok()?;
-        let cf = unsafe { CFType::wrap_under_get_rule(val.raw()) };
-        let array = cf.downcast::<CFArray>()?;
-        (array.len() > 0).then_some(val)
+    let count_attr = |attr: &str| -> Option<usize> {
+        let name = CFString::new(attr);
+        let mut count = 0isize;
+        let status = unsafe {
+            AXUIElementGetAttributeValueCount(element.raw(), name.as_CFTypeRef(), &mut count)
+        };
+        if status == 0 && count > 0 {
+            Some(count as usize)
+        } else {
+            None
+        }
     };
-    let Some(array_val) = fetch_array("AXVisibleChildren").or_else(|| fetch_array("AXChildren"))
-    else {
+    let (attr_name, total) = match count_attr("AXVisibleChildren") {
+        Some(n) => ("AXVisibleChildren", n),
+        None => match count_attr("AXChildren") {
+            Some(n) => ("AXChildren", n),
+            None => return (Vec::new(), false),
+        },
+    };
+    let ask = total.min(max_children);
+    let capped = total > max_children;
+    let name = CFString::new(attr_name);
+    let mut raw_values = ptr::null();
+    let status = unsafe {
+        AXUIElementCopyAttributeValues(
+            element.raw(),
+            name.as_CFTypeRef(),
+            0,
+            ask as isize,
+            &mut raw_values,
+        )
+    };
+    let Ok(values) = answer(status, raw_values) else {
         return (Vec::new(), false);
     };
-    let cf = unsafe { CFType::wrap_under_get_rule(array_val.raw()) };
+    let cf = unsafe { CFType::wrap_under_get_rule(values.raw()) };
     let Some(array) = cf.downcast::<CFArray>() else {
         return (Vec::new(), false);
     };
-    let total = array.len().max(0) as usize;
-    let take = total.min(max_children);
-    let capped = total > max_children;
+    let take = (array.len().max(0) as usize).min(ask);
     let mut out = Vec::with_capacity(take);
     for item in array.iter().take(take) {
         let raw: CFTypeRef = *item;
@@ -330,25 +555,23 @@ fn element_children(
 
 /// Reads visible text from a text area/field.
 /// - Prefers `AXVisibleCharacterRange` + `AXStringForRange`.
-/// - Without a visible range, checks `AXNumberOfCharacters` first so huge
-///   scrollback (`AXValue`) is never copied, and keeps only about the last
-///   screenful (60 lines, <= 4,000 chars).
+/// - Without a visible range, reads the element ONLY if `AXNumberOfCharacters`
+///   is known and at most `MAX_WHOLE_TEXT_FALLBACK_CHARS` (4,000); longer or
+///   unbounded documents are skipped so off-screen text is never copied.
 fn read_text_area(
     element: &AxElement,
     max_chars: usize,
-    allow_value_fallback: bool,
+    allow_small_whole_fallback: bool,
 ) -> Option<(String, bool)> {
     if max_chars == 0 {
         return None;
     }
     let cap = max_chars as isize;
-    if let Some(mut visible) = range_attribute(element, "AXVisibleCharacterRange") {
-        let mut truncated = false;
-        if visible.length > cap {
-            visible.location = visible.location.saturating_add(visible.length - cap);
-            visible.length = cap;
-            truncated = true;
-        }
+    let visible = range_attribute(element, "AXVisibleCharacterRange")
+        .and_then(|range| Some((visible_length(range.length, cap)?, range)));
+    if let Some((length, mut visible)) = visible {
+        let truncated = length < visible.length;
+        visible.length = length;
         if let Some(text) = string_for_range(element, visible) {
             if !text.trim().is_empty() {
                 return Some((text, truncated));
@@ -356,53 +579,53 @@ fn read_text_area(
         }
     }
 
-    let fallback_cap = max_chars.min(FALLBACK_MAX_CHARS);
-    if let Some(total) = number_attribute(element, "AXNumberOfCharacters") {
-        if total <= 0 {
-            return None;
-        }
-        let ask = fallback_cap as isize;
-        let len = total.min(ask);
-        let loc = total.saturating_sub(len);
-        if let Some(text) = string_for_range(
-            element,
-            Range {
-                location: loc,
-                length: len,
-            },
-        ) {
-            if !text.trim().is_empty() {
-                let (clamped, cut) =
-                    truncate_last_screenful(text.trim(), FALLBACK_MAX_LINES, fallback_cap);
-                return Some((clamped, total > len || cut));
-            }
-        }
-        // Length is known: do NOT copy a huge `AXValue` when it exceeds our
-        // last-screenful cap (e.g. a terminal's entire scrollback buffer).
-        if !allow_value_fallback || total > FALLBACK_MAX_CHARS as isize {
-            return None;
-        }
-    }
-
-    if !allow_value_fallback {
+    if !allow_small_whole_fallback {
         return None;
     }
+    let total = number_attribute(element, "AXNumberOfCharacters")?;
+    if total <= 0 || total > MAX_WHOLE_TEXT_FALLBACK_CHARS as isize {
+        return None;
+    }
+    let ask = total.min(cap);
+    if let Some(text) = string_for_range(
+        element,
+        Range {
+            location: 0,
+            length: ask,
+        },
+    ) {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            return Some((trimmed.to_owned(), total > ask));
+        }
+    }
+    // Length was verified <= 4,000 above, so `AXValue` is bounded.
     let value = text_attribute(element, "AXValue")?;
     let trimmed = value.trim();
     if trimmed.is_empty() {
         return None;
     }
-    Some(truncate_last_screenful(
-        trimmed,
-        FALLBACK_MAX_LINES,
-        fallback_cap,
-    ))
+    Some(truncate_head(trimmed, max_chars))
 }
 
-/// Captures BOTH PID and lowercased bundle identifier from a single
-/// `NSRunningApplication` snapshot so they can never disagree across an app
-/// switch.
-fn frontmost_app_identity() -> Result<(i32, String), ReadMethod> {
+/// A label's text, or nothing when it is too long to be all on screen.
+fn short_text(element: &AxElement, name: &str) -> Option<String> {
+    let value = copy_attribute(element, name).ok()?;
+    let raw = value.raw();
+    let fits = unsafe {
+        CFGetTypeID(raw) == CFString::type_id()
+            && label_fits(CFString::wrap_under_get_rule(raw as CFStringRef).char_len())
+    };
+    if !fits {
+        return None;
+    }
+    cf_string(&value).filter(|text| !text.trim().is_empty())
+}
+
+/// Captures PID, lowercased bundle identifier, and process launch timestamp
+/// from a single `NSRunningApplication` snapshot so they can never disagree
+/// across an app switch.
+fn frontmost_app_identity() -> Result<(i32, String, u64), ReadMethod> {
     autoreleasepool(|_| unsafe {
         let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
         let application: *mut AnyObject = msg_send![workspace, frontmostApplication];
@@ -426,10 +649,20 @@ fn frontmost_app_identity() -> Result<(i32, String), ReadMethod> {
         }
         let id = CStr::from_ptr(utf8).to_string_lossy().to_lowercase();
         if id.is_empty() {
-            Err(ReadMethod::SkippedUnknownApp)
-        } else {
-            Ok((pid, id))
+            return Err(ReadMethod::SkippedUnknownApp);
         }
+        let launch_date: *mut AnyObject = msg_send![application, launchDate];
+        let start_time = if launch_date.is_null() {
+            0
+        } else {
+            let secs: f64 = msg_send![launch_date, timeIntervalSinceReferenceDate];
+            if secs.is_finite() && secs >= 0.0 {
+                (secs * 1_000_000.0) as u64
+            } else {
+                0
+            }
+        };
+        Ok((pid, id, start_time))
     })
 }
 
@@ -447,11 +680,16 @@ fn frontmost_pid() -> Option<i32> {
 
 pub(crate) struct NativeSource {
     pid: i32,
+    process_start_time: u64,
     app_id: Option<String>,
     permission: bool,
     verify_frontmost: bool,
     timeout_secs: f32,
     app: Option<AxElement>,
+    initial_window: Option<AxElement>,
+    window_frame: Option<AxRect>,
+    window_title: Option<String>,
+    title_element: Option<AxElement>,
 }
 
 impl NativeSource {
@@ -459,13 +697,14 @@ impl NativeSource {
         if !app_control::allowed_somewhere() {
             return Err(ReadMethod::NoPermission);
         }
-        let (pid, app_id) = frontmost_app_identity()?;
-        Self::for_pid(pid, Some(app_id), true, options).ok_or(ReadMethod::Unavailable)
+        let (pid, app_id, start_time) = frontmost_app_identity()?;
+        Self::for_pid(pid, Some(app_id), start_time, true, options).ok_or(ReadMethod::Unavailable)
     }
 
     fn for_pid(
         pid: i32,
         app_id: Option<String>,
+        process_start_time: u64,
         verify_frontmost: bool,
         options: &ReadOptions,
     ) -> Option<Self> {
@@ -480,14 +719,26 @@ impl NativeSource {
         } else {
             None
         };
-        Some(Self {
+        let mut source = Self {
             pid,
+            process_start_time,
             app_id,
             permission,
             verify_frontmost,
             timeout_secs,
             app,
-        })
+            initial_window: None,
+            window_frame: None,
+            window_title: None,
+            title_element: None,
+        };
+        if let Some(win) = source.verified_window() {
+            source.window_frame = element_frame(&win);
+            source.window_title = text_attribute(&win, "AXTitle").filter(|s| !s.trim().is_empty());
+            source.title_element = child_element(&win, "AXTitleUIElement", timeout_secs);
+            source.initial_window = Some(win);
+        }
+        Some(source)
     }
 
     fn verified_window(&self) -> Option<AxElement> {
@@ -501,45 +752,46 @@ impl NativeSource {
         Some(window)
     }
 
-    /// Climbs from `AXFocusedUIElement` to its enclosing `AXWebArea`,
-    /// `AXScrollArea`, or `AXTextArea`. Returns `None` if focus is secure,
-    /// unknown, or inside window chrome (toolbar/tab bar/address bar).
+    /// What `element` is on the way up from the focused element. `None` if that
+    /// can't be found out.
+    fn level(&self, element: &AxElement) -> Option<Level> {
+        let (role, subrole) = safe_role_and_subrole(element)?;
+        let ident = text_attribute(element, "AXIdentifier");
+        if is_chrome_role(&role, subrole.as_deref(), ident.as_deref()) {
+            return Some(Level::Chrome);
+        }
+        Some(match role.as_str() {
+            "AXWindow" => Level::Window,
+            "AXWebArea" => Level::Document,
+            "AXScrollArea" | "AXTextArea" => Level::Area,
+            _ => Level::Other,
+        })
+    }
+
+    /// The enclosing `AXWebArea`, `AXScrollArea` or `AXTextArea` of `element`.
+    /// `Err` if it is inside window chrome, or that can't be ruled out. A tab
+    /// group is not chrome, so the scroll area inside Safari's is found.
+    fn content_above(
+        &self,
+        element: AxElement,
+        deadline: Instant,
+    ) -> Result<Option<AxElement>, ()> {
+        content_above(
+            element,
+            MAX_ANCESTOR_HOPS,
+            deadline,
+            |element| self.level(element),
+            |element| child_element(element, "AXParent", self.timeout_secs),
+        )
+    }
+
+    /// The content that holds `AXFocusedUIElement`. Returns `None` if focus is
+    /// inside window chrome, so `content_root` falls back to the window walk,
+    /// which leaves chrome out.
     fn focused_content_container(&self, deadline: Instant) -> Option<AxElement> {
         let app = self.app.as_ref()?;
         let focused = child_element(app, "AXFocusedUIElement", self.timeout_secs)?;
-        let mut best: Option<AxElement> = None;
-        let mut current = focused;
-        for _ in 0..MAX_ANCESTOR_HOPS {
-            if Instant::now() >= deadline {
-                return None;
-            }
-            let (role, subrole) = safe_role_and_subrole(&current)?;
-            let ident = text_attribute(&current, "AXIdentifier");
-            if is_chrome_role(&role, subrole.as_deref(), ident.as_deref()) {
-                return None;
-            }
-            if role == "AXWindow" {
-                break;
-            }
-            if role == "AXWebArea" {
-                return Some(current);
-            }
-            if best.is_none() && matches!(role.as_str(), "AXScrollArea" | "AXTextArea") {
-                best = Some(current);
-                let Some(parent) =
-                    child_element(best.as_ref().unwrap(), "AXParent", self.timeout_secs)
-                else {
-                    break;
-                };
-                current = parent;
-                continue;
-            }
-            let Some(parent) = child_element(&current, "AXParent", self.timeout_secs) else {
-                break;
-            };
-            current = parent;
-        }
-        best
+        self.content_above(focused, deadline).ok()?
     }
 }
 
@@ -558,17 +810,31 @@ impl ScreenTextSource for NativeSource {
         match self.app_id.as_deref() {
             Some("com.apple.dock") => true,
             // Finder's desktop has no ordinary AXWindow (or has AXDesktop subrole).
-            Some("com.apple.finder") => self.verified_window().is_none(),
+            Some("com.apple.finder") => self.initial_window.is_none(),
             _ => false,
         }
     }
 
+    fn window_title(&self) -> Option<&str> {
+        self.window_title.as_deref()
+    }
+
     fn still_frontmost(&self) -> bool {
-        !self.verify_frontmost || frontmost_pid() == Some(self.pid)
+        if !self.verify_frontmost {
+            return true;
+        }
+        if frontmost_pid() != Some(self.pid) {
+            return false;
+        }
+        same_window(
+            self.initial_window.as_ref(),
+            self.verified_window(),
+            |first, now| unsafe { CFEqual(first.raw(), now.raw()) != 0 },
+        )
     }
 
     fn prepare_for_walk(&mut self, options: &ReadOptions, wake_deadline: Instant) {
-        if !options.wake || Instant::now() >= wake_deadline {
+        if !options.wake || options.cancelled() || Instant::now() >= wake_deadline {
             return;
         }
         if !insertion_macos::is_chromium_pid(self.pid) {
@@ -577,17 +843,26 @@ impl ScreenTextSource for NativeSource {
         let Some(app) = self.app.as_ref() else {
             return;
         };
-        // Already awake: no need to send a wake flag or consume the per-PID claim.
+        // Already awake: no need to send a wake flag or consume the per-process claim.
         if insertion_macos::chromium_app_awake_or_wake(app.raw(), false) {
             return;
         }
-        // Wake each Chromium/Electron process at most once (re-sending Chrome's
-        // flag restarts its tree build).
-        if !claim_process_wake(self.pid as u32) {
+        if options.cancelled() {
+            return;
+        }
+        // Wake each Chromium/Electron process instance at most once.
+        let key = ProcessKey {
+            pid: self.pid as u32,
+            start_time: self.process_start_time,
+        };
+        if !claim_process_wake(key) {
             return;
         }
         let mut sent_wake = false;
         loop {
+            if options.cancelled() {
+                return;
+            }
             if insertion_macos::chromium_app_awake_or_wake(app.raw(), !sent_wake) {
                 return;
             }
@@ -611,15 +886,14 @@ impl ScreenTextSource for NativeSource {
             return FocusedRead::Unavailable;
         };
         // Fail-closed: unknown/failed role or subrole counts as secure.
-        let Some((role, subrole)) = safe_role_and_subrole(&focused) else {
+        let Some((_role, _subrole)) = safe_role_and_subrole(&focused) else {
             return FocusedRead::Password;
         };
-        let ident = text_attribute(&focused, "AXIdentifier");
-        if is_chrome_role(&role, subrole.as_deref(), ident.as_deref()) {
+        let copy = unsafe { AxElement::from_borrowed(focused.raw(), self.timeout_secs) };
+        if !copy.is_some_and(|copy| self.content_above(copy, deadline).is_ok()) {
             return FocusedRead::Unavailable;
         }
-        // Only use focused visible/tail range (never copy huge raw AXValue here).
-        match read_text_area(&focused, max_chars, false) {
+        match read_text_area(&focused, max_chars, true) {
             Some((text, truncated)) => FocusedRead::Text { text, truncated },
             None => FocusedRead::Unavailable,
         }
@@ -628,6 +902,9 @@ impl ScreenTextSource for NativeSource {
     fn content_root(&mut self, deadline: Instant) -> Option<AxElement> {
         if let Some(focused_area) = self.focused_content_container(deadline) {
             return Some(focused_area);
+        }
+        if let Some(win) = self.initial_window.as_ref() {
+            return unsafe { AxElement::from_borrowed(win.raw(), self.timeout_secs) };
         }
         self.verified_window()
     }
@@ -639,33 +916,52 @@ impl ScreenTextSource for NativeSource {
         remaining_chars: usize,
         _deadline: Instant,
     ) -> NodeInfo {
-        let Some((role, subrole)) = safe_role_and_subrole(node) else {
+        if let Some(title_el) = self.title_element.as_ref() {
+            if unsafe { CFEqual(node.raw(), title_el.raw()) != 0 } {
+                return NodeInfo::skip(NodeKind::Chrome);
+            }
+        }
+        let Some(attrs) = fetch_node_attrs(node) else {
             return NodeInfo::skip(NodeKind::SecureOrUnknown);
         };
-        if role == "AXWindow" {
-            if subrole.as_deref() == Some("AXDesktop") {
+        if attrs.role == "AXWindow" {
+            if attrs.subrole.as_deref() == Some("AXDesktop") {
                 return NodeInfo::skip(NodeKind::Chrome);
             }
             return NodeInfo::container(NodeKind::Window);
         }
-        let ident = text_attribute(node, "AXIdentifier");
-        if is_chrome_role(&role, subrole.as_deref(), ident.as_deref()) {
+        if is_chrome_role(
+            &attrs.role,
+            attrs.subrole.as_deref(),
+            attrs.identifier.as_deref(),
+        ) {
             return NodeInfo::skip(NodeKind::Chrome);
         }
-        if is_root && role == "AXWebArea" {
+        // Skip elements positioned outside the window's visible bounds.
+        if !is_root {
+            if let (Some(win_rect), Some(el_rect)) = (self.window_frame, attrs.frame) {
+                if !rects_intersect(win_rect, el_rect) {
+                    return NodeInfo::skip(NodeKind::Offscreen);
+                }
+            }
+        }
+        if is_root && attrs.role == "AXWebArea" {
             return NodeInfo::container(NodeKind::ContentContainer);
         }
 
-        match role.as_str() {
+        match attrs.role.as_str() {
             "AXWebArea" | "AXScrollArea" => NodeInfo::container(NodeKind::ContentContainer),
             "AXTextArea" | "AXTextField" => match read_text_area(node, remaining_chars, true) {
                 Some((text, cut)) => NodeInfo::leaf(NodeKind::TextArea, text, cut),
                 None => NodeInfo::skip(NodeKind::TextArea),
             },
             "AXStaticText" => {
-                let text = text_attribute(node, "AXValue")
-                    .filter(|s| !s.trim().is_empty())
-                    .or_else(|| text_attribute(node, "AXTitle"));
+                if number_attribute(node, "AXNumberOfCharacters")
+                    .is_some_and(|len| !label_fits(len))
+                {
+                    return NodeInfo::skip(NodeKind::TextLeaf);
+                }
+                let text = short_text(node, "AXValue").or_else(|| short_text(node, "AXTitle"));
                 match text {
                     Some(t) => NodeInfo::leaf(NodeKind::TextLeaf, t, false),
                     None => NodeInfo::skip(NodeKind::TextLeaf),
@@ -697,20 +993,62 @@ mod measure_tests {
     use crate::screen_words::pick_words;
 
     #[test]
-    fn mac_chrome_roles_are_filtered() {
+    fn mac_chrome_roles_and_frame_intersection_work() {
         assert!(is_chrome_role("AXToolbar", None, None));
-        assert!(is_chrome_role("AXTabGroup", None, None));
+        assert!(is_chrome_role("AXRadioButton", None, None));
         assert!(is_chrome_role("AXMenuBar", None, None));
         assert!(is_chrome_role("AXButton", Some("AXCloseButton"), None));
+        assert!(is_chrome_role("AXButton", Some("AXTabButton"), None));
         assert!(is_chrome_role("AXTextField", Some("AXSearchField"), None));
         assert!(is_chrome_role(
             "AXTextField",
             None,
             Some("WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD")
         ));
+        // Safari hosts AXWebArea inside AXTabGroup, so AXTabGroup must be traversed.
+        assert!(!is_chrome_role("AXTabGroup", None, None));
+        assert!(!is_chrome_role(
+            "AXTabGroup",
+            None,
+            Some("BrowserTabStripGroup")
+        ));
         assert!(!is_chrome_role("AXWebArea", None, None));
         assert!(!is_chrome_role("AXStaticText", None, None));
         assert!(!is_chrome_role("AXTextArea", None, None));
+
+        let win = AxRect {
+            x: 100.0,
+            y: 100.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        assert!(rects_intersect(
+            win,
+            AxRect {
+                x: 200.0,
+                y: 200.0,
+                width: 100.0,
+                height: 20.0
+            }
+        ));
+        assert!(!rects_intersect(
+            win,
+            AxRect {
+                x: 950.0,
+                y: 200.0,
+                width: 100.0,
+                height: 20.0
+            }
+        ));
+        assert!(!rects_intersect(
+            win,
+            AxRect {
+                x: 200.0,
+                y: 200.0,
+                width: 0.0,
+                height: 20.0
+            }
+        ));
     }
 
     fn running_pids(bundle: &str) -> Vec<i32> {
@@ -731,7 +1069,7 @@ mod measure_tests {
     fn measure_pid_once(pid: i32, bundle: &str, options: &ReadOptions) -> Option<ScreenText> {
         let started = Instant::now();
         let collector = TextCollector::new(options.max_chars, options.max_elements);
-        let source = NativeSource::for_pid(pid, Some(bundle.to_lowercase()), false, options)?;
+        let source = NativeSource::for_pid(pid, Some(bundle.to_lowercase()), 0, false, options)?;
         Some(run_source_sync(
             source,
             options,
@@ -804,7 +1142,7 @@ mod measure_tests {
             }
             for (index, pid) in pids.into_iter().enumerate() {
                 let allowed = app_control::allowed_in(pid);
-                let has_window = NativeSource::for_pid(pid, None, false, &options)
+                let has_window = NativeSource::for_pid(pid, None, 0, false, &options)
                     .is_some_and(|source| source.verified_window().is_some());
                 for run in 1..=5 {
                     if let Some(result) = measure_pid_once(pid, bundle, &options) {

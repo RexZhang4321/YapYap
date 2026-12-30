@@ -328,37 +328,56 @@ mod tests {
     }
 
     #[test]
-    fn multipart_includes_screen_words_and_reuses_them_for_try_again_until_forgotten() {
-        let mut p = crate::personalization::Personalization::default();
-        p.terms.push(crate::personalization::Term {
-            text: "YapYap".into(),
-            learned: false,
-            uses: 0,
-        });
-        let store = crate::personalization::Store::for_test(p, Some("code"));
-        let screen = vec!["liveTranscription.ts".to_string(), "Priya".to_string()];
+    fn upload_and_try_again_use_live_session_screen_words_until_forgotten_or_disabled() {
+        let _shared = crate::screen_words::test_guard();
+        let sid = "transcribe-retry-session-1";
+        crate::screen_words::seed_session_for_test(
+            sid,
+            vec!["liveTranscription.ts".into(), "Priya".into()],
+        );
 
-        // Initial upload and Try again both receive the dictation's screen words.
-        let hints = store.hints_for_profile_with_screen("code", &screen);
+        // Try again may come after many other dictations.
+        for other in 0..10 {
+            crate::screen_words::seed_session_for_test(
+                &format!("transcribe-other-{other}"),
+                vec![format!("OtherWord{other}")],
+            );
+        }
+
+        // Initial upload and Try again both resolve hints through the real session store.
+        let first_hints = crate::personalization::hints_for_dictation("code", Some(sid));
+        let retry_hints = crate::personalization::hints_for_dictation("code", Some(sid));
         let first_body =
-            String::from_utf8_lossy(&multipart_with(&wav(), &hints).unwrap()).into_owned();
+            String::from_utf8_lossy(&multipart_with(&wav(), &first_hints).unwrap()).into_owned();
         let retry_body =
-            String::from_utf8_lossy(&multipart_with(&wav(), &hints).unwrap()).into_owned();
+            String::from_utf8_lossy(&multipart_with(&wav(), &retry_hints).unwrap()).into_owned();
         for body in [&first_body, &retry_body] {
-            assert!(body.contains("name=\"keywords[]\"\r\n\r\nYapYap\r\n"));
             assert!(body.contains("name=\"keywords[]\"\r\n\r\nliveTranscription.ts\r\n"));
             assert!(body.contains("name=\"keywords[]\"\r\n\r\nPriya\r\n"));
         }
 
-        // After screen words are turned off, Try again sends no screen words.
-        let mut p_off = crate::personalization::Personalization::default();
-        p_off.screen_words = false;
-        let store_off = crate::personalization::Store::for_test(p_off, Some("code"));
-        let hints_off = store_off.hints_for_profile_with_screen("code", &screen);
-        let body_off =
-            String::from_utf8_lossy(&multipart_with(&wav(), &hints_off).unwrap()).into_owned();
-        assert!(!body_off.contains("liveTranscription.ts"));
-        assert!(!body_off.contains("Priya"));
+        // Forgetting the session removes its words from subsequent uploads.
+        crate::screen_words::forget_screen_words(sid.into());
+        let after_forget = crate::personalization::hints_for_dictation("code", Some(sid));
+        let body_forgotten =
+            String::from_utf8_lossy(&multipart_with(&wav(), &after_forget).unwrap()).into_owned();
+        assert!(!body_forgotten.contains("liveTranscription.ts"));
+        assert!(!body_forgotten.contains("Priya"));
+
+        // Revoking/disabling clears another kept session before its retry runs.
+        let sid2 = "transcribe-retry-session-2";
+        crate::screen_words::seed_session_for_test(sid2, vec!["Kowalski".into()]);
+        assert!(
+            crate::personalization::hints_for_dictation("general", Some(sid2))
+                .keywords
+                .iter()
+                .any(|k| k == "Kowalski")
+        );
+        crate::screen_words::disable_and_clear();
+        let after_disable = crate::personalization::hints_for_dictation("general", Some(sid2));
+        let body_disabled =
+            String::from_utf8_lossy(&multipart_with(&wav(), &after_disable).unwrap()).into_owned();
+        assert!(!body_disabled.contains("Kowalski"));
     }
 
     #[test]
