@@ -410,7 +410,10 @@ export class Dictation {
         "cleanup_timeout",
       );
       this.check(attempt);
-      if (usableTidying(result)) tidied = result.trim();
+      if (usableTidying(result)) {
+        tidied = result.trim();
+        this.timings.tidied = true;
+      }
     } catch {
       this.check(attempt);
       // The words are fine the way they were said.

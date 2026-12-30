@@ -201,6 +201,7 @@ export class LiveTranscription {
 
   private receive(event: LiveEvent): void {
     if (this.over || event.streamId !== this.id) return;
+    if (event.kind === "delta" && !event.text) return;
     this.listenForQuiet();
     const elapsed = Math.round(this.clock.now() - this.began);
     if (event.kind === "error") {

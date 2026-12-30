@@ -17,6 +17,8 @@ export class Timings {
   engine: Engine = "today";
   /** Whether a realtime choice fell back to today's models. */
   fallback = false;
+  /** Whether clean-up returned usable text that was used. */
+  tidied = false;
   private readonly from: number;
   private last: number;
   private skipped = 0;

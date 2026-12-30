@@ -592,6 +592,7 @@ fn parse_realtime_event(value: &Value) -> Result<RealtimeServerEvent, String> {
                 });
             }
             let mut extracted = String::new();
+            let mut found_text = false;
             if let Some(items) = response.get("output").and_then(|v| v.as_array()) {
                 for item in items {
                     if item.get("type").and_then(|v| v.as_str()) == Some("message")
@@ -602,6 +603,7 @@ fn parse_realtime_event(value: &Value) -> Result<RealtimeServerEvent, String> {
                                 if part.get("type").and_then(|v| v.as_str()) == Some("output_text")
                                 {
                                     if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
+                                        found_text = true;
                                         extracted.push_str(text);
                                     }
                                 }
@@ -610,11 +612,7 @@ fn parse_realtime_event(value: &Value) -> Result<RealtimeServerEvent, String> {
                     }
                 }
             }
-            let text = if extracted.is_empty() {
-                None
-            } else {
-                Some(extracted)
-            };
+            let text = found_text.then_some(extracted);
             Ok(RealtimeServerEvent::ResponseDone(text))
         }
         Some("error") => Err(classify_api_error(
@@ -651,6 +649,9 @@ fn provider_event(value: &Value, id: &str) -> Result<Option<LiveEvent>, String> 
         .ok_or("live_response_invalid")?;
         if text.len() > MAX_EVENT {
             return Err("live_response_too_large".into());
+        }
+        if kind == "delta" && text.is_empty() {
+            return Ok(None);
         }
         event.item_id = Some(item.into());
         event.text = Some(text.into());
@@ -1122,7 +1123,7 @@ async fn stream<S: AsyncRead + AsyncWrite + Unpin>(
     let mut finishing = false;
     let mut bytes_sent = 0;
     let mut deadline = Instant::now() + NETWORK_TIMEOUT;
-    let mut realtime_accumulated = String::new();
+    let mut realtime_delta_bytes = 0usize;
     let mut realtime_done_text: Option<String> = None;
     loop {
         tokio::select! {
@@ -1141,13 +1142,14 @@ async fn stream<S: AsyncRead + AsyncWrite + Unpin>(
                                     }
                                 }
                                 RealtimeServerEvent::TextDelta(delta) => {
-                                    if !finishing {
+                                    if !finishing || delta.is_empty() {
                                         continue;
                                     }
-                                    if realtime_accumulated.len().saturating_add(delta.len()) > MAX_REALTIME_TEXT_BYTES {
+                                    realtime_delta_bytes =
+                                        realtime_delta_bytes.saturating_add(delta.len());
+                                    if realtime_delta_bytes > MAX_REALTIME_TEXT_BYTES {
                                         return Err("live_response_too_large".into());
                                     }
-                                    realtime_accumulated.push_str(&delta);
                                     deadline = Instant::now() + setup.finish_timeout;
                                     let mut event = LiveEvent::status(id, "delta");
                                     event.item_id = Some(REALTIME_ITEM_ID.into());
@@ -1168,9 +1170,11 @@ async fn stream<S: AsyncRead + AsyncWrite + Unpin>(
                                     if !finishing {
                                         continue;
                                     }
+                                    // Never paste provisional accumulated deltas: require finalized
+                                    // text from `response.output` or `response.output_text.done`.
                                     let raw = text
                                         .or_else(|| realtime_done_text.take())
-                                        .unwrap_or_else(|| std::mem::take(&mut realtime_accumulated));
+                                        .ok_or_else(|| "live_incomplete".to_string())?;
                                     let final_text = validate_realtime_reply(&raw)?;
                                     let mut event = LiveEvent::status(id, "completed");
                                     event.item_id = Some(REALTIME_ITEM_ID.into());
@@ -2189,7 +2193,7 @@ mod tests {
         let _ = server.next().await; // commit
         let _ = server.next().await; // response.create
 
-        // Total time > 150 ms (> 80 ms finish_timeout), kept alive by deltas every 50 ms.
+        // Total time > 150 ms (> 80 ms finish_timeout), kept alive by non-empty deltas every 50 ms.
         for chunk in ["One ", "two ", "three."] {
             tokio::time::sleep(Duration::from_millis(50)).await;
             server
@@ -2201,6 +2205,14 @@ mod tests {
                 .await
                 .unwrap();
         }
+        server
+            .send(Message::Text(
+                json!({"type": "response.output_text.done", "text": "One two three."})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
         server
             .send(Message::Text(
                 json!({
@@ -2220,6 +2232,135 @@ mod tests {
             events.last().unwrap().text.as_deref(),
             Some("One two three.")
         );
+
+        // Missing finalized text (neither response.output nor output_text.done) fails
+        // even when provisional deltas arrived — provisional deltas are never returned.
+        let (client, mut server) = sockets().await;
+        let (sender, receiver) = mpsc::channel(QUEUE_SIZE);
+        let setup = Setup {
+            kind: StreamKind::RealtimeMini,
+            warm: true,
+            requested: Instant::now(),
+            context: crate::personalization::StreamContext::default(),
+            configured: Some(crate::personalization::StreamContext::default()),
+            finish_timeout: NETWORK_TIMEOUT,
+        };
+        let task =
+            tokio::spawn(
+                async move { stream(client, receiver, "rt-prov", &|_| Ok(()), setup).await },
+            );
+        sender.send(Input::Audio(vec![3; 4_800])).await.unwrap();
+        sender.send(Input::Finish).await.unwrap();
+        let _ = server.next().await; // append
+        let _ = server.next().await; // commit
+        let _ = server.next().await; // response.create
+        server
+            .send(Message::Text(
+                json!({"type": "response.output_text.delta", "delta": "Provisional only"})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        server
+            .send(Message::Text(
+                json!({
+                    "type": "response.done",
+                    "response": { "status": "completed", "output": [] }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(task.await.unwrap().unwrap_err(), "live_incomplete");
+
+        // Present-but-blank output_text counts as empty (does not fail).
+        let (client, mut server) = sockets().await;
+        let (sender, receiver) = mpsc::channel(QUEUE_SIZE);
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let events = observed.clone();
+        let setup = Setup {
+            kind: StreamKind::RealtimeMini,
+            warm: true,
+            requested: Instant::now(),
+            context: crate::personalization::StreamContext::default(),
+            configured: Some(crate::personalization::StreamContext::default()),
+            finish_timeout: NETWORK_TIMEOUT,
+        };
+        let task = tokio::spawn(async move {
+            stream(
+                client,
+                receiver,
+                "rt-blank",
+                &|event| {
+                    events.lock().unwrap().push(event);
+                    Ok(())
+                },
+                setup,
+            )
+            .await
+        });
+        sender.send(Input::Audio(vec![3; 4_800])).await.unwrap();
+        sender.send(Input::Finish).await.unwrap();
+        let _ = server.next().await;
+        let _ = server.next().await;
+        let _ = server.next().await;
+        server
+            .send(Message::Text(
+                json!({
+                    "type": "response.done",
+                    "response": {
+                        "status": "completed",
+                        "output": [{
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": "   "}]
+                        }]
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let _ = server.next().await;
+        assert!(task.await.unwrap().is_ok());
+        assert_eq!(
+            observed.lock().unwrap().last().unwrap().text.as_deref(),
+            Some("")
+        );
+
+        // Empty deltas are ignored and cannot extend the finishing deadline.
+        let (client, mut server) = sockets().await;
+        let (sender, receiver) = mpsc::channel(QUEUE_SIZE);
+        let setup = Setup {
+            kind: StreamKind::RealtimeMini,
+            warm: true,
+            requested: Instant::now(),
+            context: crate::personalization::StreamContext::default(),
+            configured: Some(crate::personalization::StreamContext::default()),
+            finish_timeout: Duration::from_millis(70),
+        };
+        let task = tokio::spawn(async move {
+            stream(client, receiver, "rt-empty-delta", &|_| Ok(()), setup).await
+        });
+        sender.send(Input::Audio(vec![3; 4_800])).await.unwrap();
+        sender.send(Input::Finish).await.unwrap();
+        let _ = server.next().await; // append
+        let _ = server.next().await; // commit
+        let _ = server.next().await; // response.create
+        for _ in 0..4 {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ = server
+                .send(Message::Text(
+                    json!({"type": "response.output_text.delta", "delta": ""})
+                        .to_string()
+                        .into(),
+                ))
+                .await;
+        }
+        assert_eq!(task.await.unwrap().unwrap_err(), "live_timeout");
 
         // Quiet past finish_timeout returns live_timeout.
         let (client, mut server) = sockets().await;
@@ -2655,8 +2796,18 @@ mod tests {
         })
     }
 
+    fn probe_text_stats(text: &str) -> (usize, usize, bool) {
+        let chars = text.chars().count();
+        let words = text.split_whitespace().count();
+        let empty = text.trim().is_empty();
+        (chars, words, empty)
+    }
+
     #[test]
     fn realtime_probe_config_audio_loading_synthetics_and_budget_work() {
+        assert_eq!(probe_text_stats(""), (0, 0, true));
+        assert_eq!(probe_text_stats("   "), (3, 0, true));
+        assert_eq!(probe_text_stats("Hello world!"), (12, 2, false));
         assert_eq!(parse_probe_engine(None).unwrap(), StreamKind::RealtimeMini);
         assert_eq!(
             parse_probe_engine(Some("realtime-mini")).unwrap(),
@@ -2890,6 +3041,7 @@ mod tests {
             let outcome = run_realtime_probe_case(socket, kind, &pcm, true)
                 .await
                 .expect("realtime stream failed with fixed code");
+            let (chars, words, empty) = probe_text_stats(&outcome.text);
             println!(
                 "REALTIME_PROBE {}",
                 json!({
@@ -2902,7 +3054,9 @@ mod tests {
                     "audioSeconds": pcm.len() as f64 / PROBE_BYTES_PER_SEC as f64,
                     "finishToCompletedMs": outcome.finish_to_completed_ms,
                     "estimatedCostUsd": (outcome.estimated_cost_usd * 1_000_000.0).round() / 1_000_000.0,
-                    "text": outcome.text
+                    "chars": chars,
+                    "words": words,
+                    "empty": empty
                 })
             );
         }

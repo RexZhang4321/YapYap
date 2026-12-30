@@ -156,6 +156,17 @@ test("silence from the connection counts from the last sign of life", async () =
   assert.equal(s.names().at(-1), "cancel");
 });
 
+test("empty deltas are ignored and cannot extend the quiet timer", async () => {
+  const s = setup();
+  await settle();
+  const finished = assert.rejects(s.live.finish(2500), (code) => code === "live_timeout");
+  await s.clock.advance(2000);
+  s.event({ kind: "delta", itemId: "a", text: "" });
+  await s.clock.advance(600);
+  await finished;
+  assert.equal(s.names().at(-1), "cancel");
+});
+
 test("late or foreign events change nothing", async () => {
   const s = setup();
   await settle();

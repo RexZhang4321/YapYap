@@ -88,7 +88,7 @@ export function Dev() {
               {recent.map((item, index) => {
                 const notes: string[] = [];
                 if (item.fallback) notes.push("fell back to today's models");
-                if (item.get("tidying") !== null) notes.push("tidied");
+                if (item.tidied) notes.push("tidied");
                 const label =
                   notes.length > 0
                     ? `${modelName[item.engine]} · ${notes.join(", ")}`

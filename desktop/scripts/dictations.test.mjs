@@ -1828,17 +1828,30 @@ test("Esc, discard, and Stop waiting during capture and processing cancel both s
     preferences: { welcomed: true, engine: "realtime", showWords: true, check: "never", tidy: true },
   });
   stall.native.reply("live.finish", () => {});
-  // Keep alive with periodic deltas so quiet timeout doesn't fire before STALLED_MS.
+  // Keep both streams alive with non-empty deltas every 2 s (< QUIET_MS) until STALLED_MS.
   await stall.press();
   await stall.speak();
   const stallIds = [...stall.native.streams.keys()];
+  assert.equal(stallIds.length, 2);
   await stall.release();
-  await stall.clock.advance(6000);
-  for (const id of stallIds) {
-    stall.native.streams.get(id)?.({ streamId: id, kind: "delta", itemId: "response", text: "." });
+  for (let elapsed = 0; elapsed < STALLED_MS; elapsed += 2000) {
+    await stall.clock.advance(2000);
+    for (const id of stallIds) {
+      stall.native.streams.get(id)?.({
+        streamId: id,
+        kind: "delta",
+        itemId: stall.native.streamEngines.get(id) === "today" ? "a" : "response",
+        text: ".",
+      });
+    }
   }
-  await stall.clock.advance(6100);
+  await stall.clock.advance(100);
   assert.equal(stall.app.dictations.stalled, true);
+  assert.equal(
+    stall.native.count("live.cancel"),
+    0,
+    "both streams stay active until Stop waiting is pressed",
+  );
   stall.app.dictations.stopWaiting();
   await settle();
   const stallCancelled = stall.native.calls
@@ -1848,6 +1861,34 @@ test("Esc, discard, and Stop waiting during capture and processing cancel both s
   assert.deepEqual(stall.app.dictations.kept.map((k) => k.code), ["stopped"]);
   stall.app.dictations.discard(stall.app.dictations.kept[0].dictation);
   assert.deepEqual(stall.app.dictations.kept, []);
+});
+
+test("timings.tidied is true only when clean-up returns usable text that was used", async () => {
+  const w = await open({
+    dev: true,
+    preferences: { welcomed: true, engine: "realtime-mini", showWords: false, tidy: true },
+  });
+  // Clean-up fails -> step ran, but tidied must be false.
+  w.native.fail("tidy", "cleanup_timeout");
+  w.native.realtimeSaid = "Book April, no wait, May.";
+  await w.talk();
+  assert.equal(w.native.count("tidy"), 1);
+  assert.ok(w.app.dictations.last.get("tidying") !== null);
+  assert.equal(w.app.dictations.last.tidied, false);
+  assert.deepEqual(w.native.pasted, ["Book April, no wait, May."]);
+
+  // Clean-up returns unusable control chars -> tidied must stay false.
+  w.native.reply("tidy", "bad\u0007text");
+  w.native.realtimeSaid = "Book April, no wait, May.";
+  await w.talk();
+  assert.equal(w.app.dictations.last.tidied, false);
+
+  // Clean-up returns usable text -> tidied is true.
+  w.native.reply("tidy", "Book May.");
+  w.native.realtimeSaid = "Book April, no wait, May.";
+  await w.talk();
+  assert.equal(w.app.dictations.last.tidied, true);
+  assert.deepEqual(w.native.pasted.at(-1), "Book May.");
 });
 
 test("recent timings track only the newest five pasted dictations", async () => {

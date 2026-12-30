@@ -65,9 +65,17 @@ test("Dev tab appears last in dev builds, persists speech model, warns when Tidy
     fake.tidied = null;
   });
   await say(page, "Another private phrase.");
+
+  // Dictate when clean-up fails: "tidied" must not appear on that row.
   await page.evaluate(() => {
     fake.realtimeError = null;
+    fake.realtimeSaid = "Ship Friday. Actually, make that Monday.";
+    fake.refuse("cleanup_transcript", "cleanup_timeout");
+  });
+  await say(page, "Ship Friday. Actually, make that Monday.");
+  await page.evaluate(() => {
     fake.realtimeSaid = null;
+    fake.answer("cleanup_transcript", ({ text }) => fake.tidied ?? text);
   });
 
   await button(page, "Settings").click();
@@ -77,11 +85,13 @@ test("Dev tab appears last in dev builds, persists speech model, warns when Tidy
 
   await button(page, "Dev").click();
   const rows = page.locator(".rows li");
-  await expect(rows).toHaveCount(2);
+  await expect(rows).toHaveCount(3);
   await expect(rows.nth(0)).toContainText("GPT Realtime 2.1 mini");
-  await expect(rows.nth(0)).toContainText("fell back to today's models");
+  await expect(rows.nth(0)).not.toContainText("tidied");
   await expect(rows.nth(1)).toContainText("GPT Realtime 2.1 mini");
-  await expect(rows.nth(1)).toContainText("tidied");
+  await expect(rows.nth(1)).toContainText("fell back to today's models");
+  await expect(rows.nth(2)).toContainText("GPT Realtime 2.1 mini");
+  await expect(rows.nth(2)).toContainText("tidied");
   const panelText = await page.locator("main.panel").innerText();
   expect(panelText.toLowerCase()).not.toContain("secret");
   expect(panelText.toLowerCase()).not.toContain("private");
