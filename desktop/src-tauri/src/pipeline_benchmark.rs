@@ -43,6 +43,7 @@ const GPT_LIVE_CLOSE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_WS_EVENT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_TTS_RESPONSE_BYTES: u64 = 25 * 1024 * 1024;
 const WAV_BOUNDARY: &str = "yapyap-bench-wav-boundary";
+const DEFAULT_MAX_USD: f64 = 1.50;
 
 // Models
 const MODEL_REALTIME_MINI: &str = "gpt-realtime-2.1-mini";
@@ -52,7 +53,8 @@ const MODEL_TTS: &str = "gpt-4o-mini-tts";
 const TTS_VOICE: &str = "marin";
 const GPT_LIVE_VOICE: &str = "marin";
 
-const CODING_PROMPT: &str = "Dictation into a code editor. Expect programming terms, identifiers, file names and technical vocabulary.";
+// Matches `profile_prompt("assistant")` from `personalization.rs` on `origin/factory/coding-context`.
+const CODING_PROMPT: &str = "An instruction to an AI assistant, usually about software; expect programming terms, identifiers and file names in ordinary sentences.";
 const TTS_INSTRUCTIONS: &str = "Speak naturally at a normal conversational pace, like someone dictating text into an app. Pronounce hesitation sounds like um and uh, stutters, and self-corrections naturally as written.";
 
 // Copied from cleanup.rs `INSTRUCTIONS` so single-model arms follow identical cleanup rules.
@@ -84,6 +86,8 @@ const PRICE_RT_FULL_IMAGE_IN_PER_M: f64 = 5.00;
 const PRICE_RT_FULL_IMAGE_CACHED_PER_M: f64 = 0.50;
 
 const PRICE_GPT_LIVE_ACTIVE_PER_MIN: f64 = 0.05;
+const PRICE_TTS_TEXT_IN_PER_M: f64 = 0.60;
+const PRICE_TTS_AUDIO_OUT_PER_M: f64 = 12.00;
 
 type Socket = WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
@@ -175,6 +179,7 @@ struct BenchConfig {
     sample_filter: Option<HashSet<String>>,
     audio_dir: PathBuf,
     out_path: PathBuf,
+    max_usd: f64,
 }
 
 fn load_fixture_samples() -> Result<Vec<SampleFixture>, String> {
@@ -233,6 +238,41 @@ fn parse_samples_env(raw: Option<&str>) -> Option<HashSet<String>> {
     }
 }
 
+fn parse_max_usd_env(raw: Option<&str>) -> Result<f64, String> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(DEFAULT_MAX_USD);
+    };
+    let val: f64 = raw.parse().map_err(|_| "invalid_max_usd".to_string())?;
+    if !val.is_finite() || val <= 0.0 {
+        return Err("invalid_max_usd".into());
+    }
+    Ok(val)
+}
+
+fn format_utc_run_id(now: std::time::SystemTime) -> String {
+    let secs = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+    // Howard Hinnant's civil-from-days algorithm (UTC).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
 fn load_config_from_env() -> Result<BenchConfig, String> {
     let arms = parse_arms_env(std::env::var("YAPYAP_BENCH_ARMS").ok().as_deref())?;
     let rounds = match std::env::var("YAPYAP_BENCH_ROUNDS").ok() {
@@ -257,12 +297,14 @@ fn load_config_from_env() -> Result<BenchConfig, String> {
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .ok_or_else(|| "missing_env:YAPYAP_BENCH_OUT".to_string())?;
+    let max_usd = parse_max_usd_env(std::env::var("YAPYAP_BENCH_MAX_USD").ok().as_deref())?;
     Ok(BenchConfig {
         arms,
         rounds,
         sample_filter,
         audio_dir,
         out_path,
+        max_usd,
     })
 }
 
@@ -286,6 +328,7 @@ struct RealtimeUsage {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct BenchResult {
+    run_id: String,
     arm: String,
     sample_id: String,
     round: usize,
@@ -300,9 +343,23 @@ struct BenchResult {
     transcript: Option<String>,
     final_text: Option<String>,
     accepted_cleanup: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transcript_wer: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transcript_terms_found: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transcript_terms_expected: Option<usize>,
     wer: Option<f64>,
     terms_found: Option<usize>,
     terms_expected: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    listed_terms_found: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    listed_terms_expected: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unlisted_terms_found: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unlisted_terms_expected: Option<usize>,
     estimated_cost_usd: Option<f64>,
     pricing_as_of: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -315,8 +372,9 @@ struct BenchResult {
 }
 
 impl BenchResult {
-    fn base(arm: Arm, sample: &BenchSample, round: usize) -> Self {
+    fn base(run_id: &str, arm: Arm, sample: &BenchSample, round: usize) -> Self {
         Self {
+            run_id: run_id.to_owned(),
             arm: arm.as_str().to_owned(),
             sample_id: sample.id.clone(),
             round,
@@ -331,9 +389,16 @@ impl BenchResult {
             transcript: None,
             final_text: None,
             accepted_cleanup: None,
+            transcript_wer: None,
+            transcript_terms_found: None,
+            transcript_terms_expected: None,
             wer: None,
             terms_found: None,
             terms_expected: None,
+            listed_terms_found: None,
+            listed_terms_expected: None,
+            unlisted_terms_found: None,
+            unlisted_terms_expected: None,
             estimated_cost_usd: None,
             pricing_as_of: PRICING_AS_OF.to_owned(),
             usage: None,
@@ -349,14 +414,33 @@ impl BenchResult {
         if self.own_voice {
             self.transcript = None;
             self.final_text = None;
+            self.transcript_wer = None;
+            self.transcript_terms_found = None;
+            self.transcript_terms_expected = None;
             self.wer = None;
             self.terms_found = None;
             self.terms_expected = None;
+            self.listed_terms_found = None;
+            self.listed_terms_expected = None;
+            self.unlisted_terms_found = None;
+            self.unlisted_terms_expected = None;
         }
         self
     }
 
-    fn apply_accuracy(&mut self, sample: &BenchSample, final_text: &str) {
+    fn apply_transcript_accuracy(&mut self, sample: &BenchSample, raw_transcript: &str) {
+        if sample.own_voice {
+            return;
+        }
+        if let Some(intended) = &sample.intended {
+            self.transcript_wer = Some(word_error_rate(intended, raw_transcript, &sample.language));
+        }
+        let (found, expected) = match_terms(raw_transcript, &sample.terms);
+        self.transcript_terms_found = Some(found);
+        self.transcript_terms_expected = Some(expected);
+    }
+
+    fn apply_accuracy(&mut self, sample: &BenchSample, final_text: &str, coding_terms: &[String]) {
         if sample.own_voice {
             return;
         }
@@ -366,7 +450,33 @@ impl BenchResult {
         let (found, expected) = match_terms(final_text, &sample.terms);
         self.terms_found = Some(found);
         self.terms_expected = Some(expected);
+        if sample.is_coding() {
+            let (listed, unlisted) = split_terms_by_fixture(&sample.terms, coding_terms);
+            let (lf, le) = match_terms(final_text, &listed);
+            let (uf, ue) = match_terms(final_text, &unlisted);
+            self.listed_terms_found = Some(lf);
+            self.listed_terms_expected = Some(le);
+            self.unlisted_terms_found = Some(uf);
+            self.unlisted_terms_expected = Some(ue);
+        }
     }
+}
+
+fn split_terms_by_fixture(
+    sample_terms: &[String],
+    fixture_terms: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let listed_set: HashSet<String> = fixture_terms.iter().map(|t| t.to_lowercase()).collect();
+    let mut listed = Vec::new();
+    let mut unlisted = Vec::new();
+    for term in sample_terms {
+        if listed_set.contains(&term.to_lowercase()) {
+            listed.push(term.clone());
+        } else {
+            unlisted.push(term.clone());
+        }
+    }
+    (listed, unlisted)
 }
 
 // ---- Metrics: WER, Term Matching, stable_ms, Cost, Pacing -----------------
@@ -625,6 +735,86 @@ fn estimate_gpt_live_cost_usd(usage_seconds: f64) -> f64 {
     (usage_seconds.max(0.0) / 60.0) * PRICE_GPT_LIVE_ACTIVE_PER_MIN
 }
 
+fn estimate_tts_cost_usd(spoken: &str, pcm_bytes: usize) -> f64 {
+    let text_tokens = estimate_text_tokens(spoken) + estimate_text_tokens(TTS_INSTRUCTIONS);
+    let audio_seconds = pcm_bytes as f64 / BYTES_PER_SEC as f64;
+    // Output audio is billed at 1 token per 50 ms (20 tokens/s).
+    let audio_out_tokens = audio_seconds * 20.0;
+    (text_tokens as f64 / 1_000_000.0) * PRICE_TTS_TEXT_IN_PER_M
+        + (audio_out_tokens / 1_000_000.0) * PRICE_TTS_AUDIO_OUT_PER_M
+}
+
+/// Cautious pre-call cost estimate for generating speech audio with `gpt-4o-mini-tts`.
+fn cautious_tts_cost_usd(spoken: &str) -> f64 {
+    let words = spoken.split_whitespace().count() as f64;
+    let non_ascii = spoken.chars().filter(|c| !c.is_ascii()).count() as f64;
+    let cautious_secs = ((words / 2.0) + (non_ascii / 3.0)).max(5.0) * 1.5;
+    let text_tokens = estimate_text_tokens(spoken) + estimate_text_tokens(TTS_INSTRUCTIONS);
+    let audio_out_tokens = cautious_secs * 20.0;
+    (text_tokens as f64 / 1_000_000.0) * PRICE_TTS_TEXT_IN_PER_M
+        + (audio_out_tokens / 1_000_000.0) * PRICE_TTS_AUDIO_OUT_PER_M
+}
+
+/// Cautious cost estimate from audio length, used both before starting a run (for the
+/// hard spending cap) and after a failed run that reported no usage.
+fn cautious_arm_cost_usd(arm: Arm, audio_seconds: f64) -> f64 {
+    let secs = audio_seconds.max(1.0);
+    match arm {
+        Arm::LiveLow | Arm::LiveLowTerms | Arm::LiveHigh => {
+            (secs / 60.0) * PRICE_LIVE_TRANSCRIBE_PER_MIN + 0.001
+        }
+        Arm::Wav => (secs / 60.0) * PRICE_TRANSCRIBE_PER_MIN + 0.001,
+        Arm::RealtimeMini => {
+            let audio_in = secs * 10.0 * 1.25;
+            (audio_in / 1_000_000.0) * PRICE_RT_MINI_AUDIO_IN_PER_M
+                + (600.0 / 1_000_000.0) * PRICE_RT_MINI_TEXT_IN_PER_M
+                + (250.0 / 1_000_000.0) * PRICE_RT_MINI_TEXT_OUT_PER_M
+        }
+        Arm::RealtimeFull => {
+            let audio_in = secs * 10.0 * 1.25;
+            (audio_in / 1_000_000.0) * PRICE_RT_FULL_AUDIO_IN_PER_M
+                + (600.0 / 1_000_000.0) * PRICE_RT_FULL_TEXT_IN_PER_M
+                + (250.0 / 1_000_000.0) * PRICE_RT_FULL_TEXT_OUT_PER_M
+        }
+        Arm::GptLive => {
+            // Speech + spoken reply + 3 s quiet tail, floored at 20 s (>= 15 s init minimum).
+            let cautious_secs = (secs * 2.0 + 10.0).max(20.0);
+            estimate_gpt_live_cost_usd(cautious_secs)
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SpendTracker {
+    max_usd: f64,
+    spent_usd: f64,
+}
+
+impl SpendTracker {
+    fn new(max_usd: f64) -> Self {
+        Self {
+            max_usd,
+            spent_usd: 0.0,
+        }
+    }
+
+    fn would_exceed(&self, next_cautious_usd: f64) -> bool {
+        self.spent_usd + next_cautious_usd.max(0.0) > self.max_usd
+    }
+
+    fn record(&mut self, amount_usd: f64) {
+        self.spent_usd += amount_usd.max(0.0);
+    }
+
+    fn record_result(&mut self, arm: Arm, audio_seconds: f64, result: &BenchResult) -> f64 {
+        let charge = result
+            .estimated_cost_usd
+            .unwrap_or_else(|| cautious_arm_cost_usd(arm, audio_seconds));
+        self.record(charge);
+        charge
+    }
+}
+
 // ---- Audio WAV/PCM Encoding & Synthesis -----------------------------------
 
 fn encode_wav_24k_mono(pcm: &[u8]) -> Result<Vec<u8>, String> {
@@ -766,20 +956,30 @@ fn synthesize_pcm_blocking(spoken: &str) -> Result<Vec<u8>, String> {
     })
 }
 
-fn ensure_fixture_pcm(audio_dir: &Path, sample: &SampleFixture) -> Result<Vec<u8>, String> {
+fn read_cached_fixture_pcm(audio_dir: &Path, sample_id: &str) -> Result<Option<Vec<u8>>, String> {
+    let path = audio_dir.join(format!("{sample_id}.pcm"));
+    if !path.exists() {
+        return Ok(None);
+    }
+    let pcm = std::fs::read(&path).map_err(|_| "audio_cache_read_failed".to_string())?;
+    if !pcm.is_empty() && pcm.len() % BYTES_PER_SAMPLE == 0 {
+        Ok(Some(pcm))
+    } else {
+        Ok(None)
+    }
+}
+
+fn ensure_fixture_pcm(audio_dir: &Path, sample: &SampleFixture) -> Result<(Vec<u8>, bool), String> {
     std::fs::create_dir_all(audio_dir).map_err(|_| "audio_dir_create_failed".to_string())?;
-    let path = audio_dir.join(format!("{}.pcm", sample.id));
-    if path.exists() {
-        let pcm = std::fs::read(&path).map_err(|_| "audio_cache_read_failed".to_string())?;
-        if !pcm.is_empty() && pcm.len() % BYTES_PER_SAMPLE == 0 {
-            return Ok(pcm);
-        }
+    if let Some(pcm) = read_cached_fixture_pcm(audio_dir, &sample.id)? {
+        return Ok((pcm, false));
     }
     let pcm = synthesize_pcm_blocking(&sample.spoken)?;
+    let path = audio_dir.join(format!("{}.pcm", sample.id));
     let tmp = audio_dir.join(format!("{}.pcm.tmp", sample.id));
     std::fs::write(&tmp, &pcm).map_err(|_| "audio_cache_write_failed".to_string())?;
     std::fs::rename(&tmp, &path).map_err(|_| "audio_cache_write_failed".to_string())?;
-    Ok(pcm)
+    Ok((pcm, true))
 }
 
 fn discover_extra_wavs(
@@ -1702,10 +1902,8 @@ async fn run_gpt_live_session<S: AsyncRead + AsyncWrite + Unpin>(
     }
     let _ = timeout(Duration::from_millis(500), socket.close(None)).await;
 
-    if output_transcript.trim().is_empty() {
-        return Err("gpt_live_no_output".into());
-    }
-
+    // Silence is recorded as a result (with `gpt_live_no_output` at the caller) so input
+    // transcript, timing, and billed `usage.seconds` are never discarded.
     Ok(GptLiveTurnOutcome {
         configure_ms,
         input_transcript: input_transcript.trim().to_owned(),
@@ -1716,6 +1914,33 @@ async fn run_gpt_live_session<S: AsyncRead + AsyncWrite + Unpin>(
         spoke_before_time_zero,
         usage_seconds: latest_usage_seconds,
     })
+}
+
+fn finalize_gpt_live_result(
+    res: &mut BenchResult,
+    sample: &BenchSample,
+    connect_ms: f64,
+    turn: GptLiveTurnOutcome,
+    coding_terms: &[String],
+) {
+    res.setup_ms = Some(connect_ms + turn.configure_ms);
+    res.transcript_ms = turn.transcript_ms;
+    res.first_text_ms = turn.first_text_ms;
+    res.total_ms = turn.total_ms;
+    res.spoke_before_time_zero = Some(turn.spoke_before_time_zero);
+    res.live_usage_seconds = turn.usage_seconds;
+    res.estimated_cost_usd = turn.usage_seconds.map(estimate_gpt_live_cost_usd);
+    if !sample.own_voice && !turn.input_transcript.is_empty() {
+        res.transcript = Some(turn.input_transcript);
+    }
+    if turn.output_transcript.is_empty() {
+        res.error = Some("gpt_live_no_output".into());
+    } else {
+        res.apply_accuracy(sample, &turn.output_transcript, coding_terms);
+        if !sample.own_voice {
+            res.final_text = Some(turn.output_transcript);
+        }
+    }
 }
 
 // ---- Per-Arm Execution ----------------------------------------------------
@@ -1734,12 +1959,13 @@ async fn run_cleanup_stage(transcript: &str) -> (f64, String, bool, Option<Strin
 }
 
 async fn run_arm(
+    run_id: &str,
     arm: Arm,
     sample: &BenchSample,
     round: usize,
     coding_terms: &[String],
 ) -> BenchResult {
-    let mut res = BenchResult::base(arm, sample, round);
+    let mut res = BenchResult::base(run_id, arm, sample, round);
     match arm {
         Arm::LiveLow | Arm::LiveLowTerms | Arm::LiveHigh => {
             let (delay, prompt, keywords) = match arm {
@@ -1770,6 +1996,7 @@ async fn run_arm(
                     res.transcript_ms = Some(turn.transcript_ms);
                     res.first_text_ms = turn.first_text_ms;
                     res.stable_ms = turn.stable_ms;
+                    res.apply_transcript_accuracy(sample, &turn.transcript);
                     let (cleanup_ms, final_text, accepted, cleanup_err) =
                         run_cleanup_stage(&turn.transcript).await;
                     res.cleanup_ms = Some(cleanup_ms);
@@ -1780,7 +2007,7 @@ async fn run_arm(
                         &turn.transcript,
                         &final_text,
                     ));
-                    res.apply_accuracy(sample, &final_text);
+                    res.apply_accuracy(sample, &final_text, coding_terms);
                     if !sample.own_voice {
                         res.transcript = Some(turn.transcript);
                         res.final_text = Some(final_text);
@@ -1831,6 +2058,7 @@ async fn run_arm(
             match transcript_res {
                 Ok(transcript) => {
                     res.transcript_ms = Some(transcript_ms);
+                    res.apply_transcript_accuracy(sample, &transcript);
                     let (cleanup_ms, final_text, accepted, cleanup_err) =
                         run_cleanup_stage(&transcript).await;
                     res.cleanup_ms = Some(cleanup_ms);
@@ -1841,7 +2069,7 @@ async fn run_arm(
                         &transcript,
                         &final_text,
                     ));
-                    res.apply_accuracy(sample, &final_text);
+                    res.apply_accuracy(sample, &final_text, coding_terms);
                     if !sample.own_voice {
                         res.transcript = Some(transcript);
                         res.final_text = Some(final_text);
@@ -1880,7 +2108,7 @@ async fn run_arm(
                         .as_ref()
                         .map(|u| estimate_realtime_cost_usd(arm, u));
                     res.usage = turn.usage;
-                    res.apply_accuracy(sample, &turn.final_text);
+                    res.apply_accuracy(sample, &turn.final_text, coding_terms);
                     if !sample.own_voice {
                         res.final_text = Some(turn.final_text);
                     }
@@ -1913,18 +2141,7 @@ async fn run_arm(
             .await
             {
                 Ok(turn) => {
-                    res.setup_ms = Some(connect_ms + turn.configure_ms);
-                    res.transcript_ms = turn.transcript_ms;
-                    res.first_text_ms = turn.first_text_ms;
-                    res.total_ms = turn.total_ms;
-                    res.spoke_before_time_zero = Some(turn.spoke_before_time_zero);
-                    res.live_usage_seconds = turn.usage_seconds;
-                    res.estimated_cost_usd = turn.usage_seconds.map(estimate_gpt_live_cost_usd);
-                    res.apply_accuracy(sample, &turn.output_transcript);
-                    if !sample.own_voice {
-                        res.transcript = Some(turn.input_transcript);
-                        res.final_text = Some(turn.output_transcript);
-                    }
+                    finalize_gpt_live_result(&mut res, sample, connect_ms, turn, coding_terms);
                 }
                 Err(code) => {
                     res.error = Some(code);
@@ -1953,8 +2170,8 @@ fn median(values: &[f64]) -> Option<f64> {
 
 fn format_summary_table(arms: &[Arm], results: &[BenchResult]) -> String {
     let mut out = String::new();
-    out.push_str("| Arm | Ok/N | Median total_ms | Worst total_ms | Median cleanup_ms | Median WER | Terms found | Cost / audio min |\n");
-    out.push_str("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
+    out.push_str("| Arm | Ok/N | Median total_ms | Worst total_ms | Median cleanup_ms | Median WER | Terms found | Listed / Unlisted | Cost / audio min |\n");
+    out.push_str("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
 
     let fmt_opt = |v: Option<f64>, decimals: usize| match v {
         Some(n) => format!("{n:.decimals$}"),
@@ -1990,8 +2207,22 @@ fn format_summary_table(arms: &[Arm], results: &[BenchResult]) -> String {
             "-".to_owned()
         };
 
-        let cost_sum: f64 = ok_rows.iter().filter_map(|r| r.estimated_cost_usd).sum();
-        let audio_mins: f64 = ok_rows
+        let listed_found: usize = ok_rows.iter().filter_map(|r| r.listed_terms_found).sum();
+        let listed_expected: usize = ok_rows.iter().filter_map(|r| r.listed_terms_expected).sum();
+        let unlisted_found: usize = ok_rows.iter().filter_map(|r| r.unlisted_terms_found).sum();
+        let unlisted_expected: usize = ok_rows
+            .iter()
+            .filter_map(|r| r.unlisted_terms_expected)
+            .sum();
+        let split_col = if listed_expected + unlisted_expected > 0 {
+            format!("{listed_found}/{listed_expected} | {unlisted_found}/{unlisted_expected}")
+        } else {
+            "-".to_owned()
+        };
+
+        // Include billed runs even when gpt_live returned no output so spend is never hidden.
+        let cost_sum: f64 = arm_rows.iter().filter_map(|r| r.estimated_cost_usd).sum();
+        let audio_mins: f64 = arm_rows
             .iter()
             .filter(|r| r.estimated_cost_usd.is_some())
             .map(|r| r.audio_seconds / 60.0)
@@ -2003,7 +2234,7 @@ fn format_summary_table(arms: &[Arm], results: &[BenchResult]) -> String {
         };
 
         out.push_str(&format!(
-            "| {name} | {}/{} | {} | {} | {} | {} | {terms_col} | {cost_col} |\n",
+            "| {name} | {}/{} | {} | {} | {} | {} | {terms_col} | {split_col} | {cost_col} |\n",
             ok_rows.len(),
             arm_rows.len(),
             fmt_opt(med_total, 0),
@@ -2021,8 +2252,7 @@ fn open_jsonl_writer(path: &Path) -> Result<BufWriter<File>, String> {
     }
     let file = OpenOptions::new()
         .create(true)
-        .write(true)
-        .truncate(true)
+        .append(true)
         .open(path)
         .map_err(|_| "output_file_open_failed".to_string())?;
     Ok(BufWriter::new(file))
@@ -2040,11 +2270,14 @@ mod tests {
     #[ignore = "Real OpenAI WebSocket/HTTPS benchmark using the saved key; incurs API cost"]
     async fn pipeline_benchmark() {
         let config = load_config_from_env().expect("valid benchmark environment");
+        let run_id = format_utc_run_id(std::time::SystemTime::now());
         let fixture_samples = load_fixture_samples().expect("fixture samples");
         let coding_terms = load_fixture_terms().expect("fixture terms");
         let fixture_ids: HashSet<String> = fixture_samples.iter().map(|s| s.id.clone()).collect();
+        let mut spend = SpendTracker::new(config.max_usd);
+        let mut stopped_early = false;
 
-        // Prepare cached audio for selected fixture samples.
+        // Prepare cached audio for selected fixture samples (respecting the spending cap for TTS).
         let mut samples: Vec<BenchSample> = Vec::new();
         for fixture in &fixture_samples {
             if let Some(filter) = &config.sample_filter {
@@ -2052,12 +2285,38 @@ mod tests {
                     continue;
                 }
             }
-            let audio_dir = config.audio_dir.clone();
-            let fx = fixture.clone();
-            let pcm = tokio::task::spawn_blocking(move || ensure_fixture_pcm(&audio_dir, &fx))
-                .await
-                .expect("tts task")
-                .expect("fixture pcm audio");
+            let cached = read_cached_fixture_pcm(&config.audio_dir, &fixture.id)
+                .expect("read cached fixture pcm");
+            let pcm = if let Some(pcm) = cached {
+                pcm
+            } else {
+                let cautious_tts = cautious_tts_cost_usd(&fixture.spoken);
+                if spend.would_exceed(cautious_tts) {
+                    println!(
+                        "BENCH_STOPPED_EARLY stage=tts sample={} spent_usd={:.4} next_cautious_usd={:.4} max_usd={:.4}",
+                        fixture.id, spend.spent_usd, cautious_tts, spend.max_usd
+                    );
+                    stopped_early = true;
+                    break;
+                }
+                let audio_dir = config.audio_dir.clone();
+                let fx = fixture.clone();
+                match tokio::task::spawn_blocking(move || ensure_fixture_pcm(&audio_dir, &fx))
+                    .await
+                    .expect("tts task")
+                {
+                    Ok((pcm, synthesized)) => {
+                        if synthesized {
+                            spend.record(estimate_tts_cost_usd(&fixture.spoken, pcm.len()));
+                        }
+                        pcm
+                    }
+                    Err(code) => {
+                        spend.record(cautious_tts);
+                        panic!("TTS synthesis failed for {}: {code}", fixture.id);
+                    }
+                }
+            };
             samples.push(BenchSample {
                 id: fixture.id.clone(),
                 language: fixture.language.clone(),
@@ -2070,21 +2329,25 @@ mod tests {
         }
 
         // Also include any user-supplied 24 kHz mono PCM16 `<id>.wav` files in YAPYAP_BENCH_AUDIO.
-        let extra_wavs = discover_extra_wavs(
-            &config.audio_dir,
-            &fixture_ids,
-            config.sample_filter.as_ref(),
-        )
-        .expect("extra wav discovery");
-        samples.extend(extra_wavs);
-        assert!(!samples.is_empty(), "No benchmark samples selected");
+        if !stopped_early {
+            let extra_wavs = discover_extra_wavs(
+                &config.audio_dir,
+                &fixture_ids,
+                config.sample_filter.as_ref(),
+            )
+            .expect("extra wav discovery");
+            samples.extend(extra_wavs);
+        }
 
         let mut writer = open_jsonl_writer(&config.out_path).expect("open JSONL output");
         let mut results: Vec<BenchResult> = Vec::new();
 
         // Interleave arms per sample (rotating arm start index per sample/round) so network drift
         // is shared across arms and one failed run never stops the rest.
-        for round in 1..=config.rounds {
+        'outer: for round in 1..=config.rounds {
+            if stopped_early {
+                break;
+            }
             for (sample_idx, sample) in samples.iter().enumerate() {
                 let n = config.arms.len();
                 let rotate = (sample_idx + round - 1) % n;
@@ -2093,13 +2356,27 @@ mod tests {
                     if arm == Arm::LiveLowTerms && !sample.is_coding() {
                         continue;
                     }
-                    let result = run_arm(arm, sample, round, &coding_terms).await;
+                    let next_cautious = cautious_arm_cost_usd(arm, sample.audio_seconds());
+                    if spend.would_exceed(next_cautious) {
+                        println!(
+                            "BENCH_STOPPED_EARLY round={round} sample={} arm={} spent_usd={:.4} next_cautious_usd={:.4} max_usd={:.4}",
+                            sample.id,
+                            arm.as_str(),
+                            spend.spent_usd,
+                            next_cautious,
+                            spend.max_usd
+                        );
+                        stopped_early = true;
+                        break 'outer;
+                    }
+                    let result = run_arm(&run_id, arm, sample, round, &coding_terms).await;
+                    let charged = spend.record_result(arm, sample.audio_seconds(), &result);
                     let line = serde_json::to_string(&result).expect("serialize result");
                     writeln!(writer, "{line}").expect("write result line");
                     writer.flush().expect("flush result line");
                     println!(
-                        "BENCH round={round} sample={} arm={} total_ms={:?} err={:?}",
-                        result.sample_id, result.arm, result.total_ms, result.error
+                        "BENCH run_id={run_id} round={round} sample={} arm={} total_ms={:?} cost=${charged:.4} spent=${:.4} err={:?}",
+                        result.sample_id, result.arm, result.total_ms, spend.spent_usd, result.error
                     );
                     results.push(result);
                 }
@@ -2107,6 +2384,10 @@ mod tests {
         }
 
         println!("\n{}", format_summary_table(&config.arms, &results));
+        println!(
+            "BENCH_TOTAL_SPENT_USD={:.4} cap={:.4} stopped_early={stopped_early}",
+            spend.spent_usd, spend.max_usd
+        );
     }
 
     // ---- Offline Unit Tests (always run, zero network, zero key access) ----
@@ -2574,8 +2855,10 @@ mod tests {
             .unwrap();
         assert!(long_sample.spoken.split_whitespace().count() >= 55);
 
-        // Coding terms fixture: ~40 unique valid keywords.
-        assert!((35..=50).contains(&terms.len()));
+        // Coding terms fixture: exact 64 production keywords from personalization/coding_terms.rs.
+        assert_eq!(terms.len(), 64);
+        assert_eq!(terms.first().map(String::as_str), Some("TypeScript"));
+        assert_eq!(terms.last().map(String::as_str), Some("Anthropic"));
         let mut seen = HashSet::new();
         for term in &terms {
             assert!(valid_keyword(term), "invalid keyword: {term:?}");
@@ -2584,6 +2867,17 @@ mod tests {
                 "duplicate keyword: {term}"
             );
         }
+        // Coding samples deliberately contain both listed and unlisted terms.
+        let (mut total_listed, mut total_unlisted) = (0usize, 0usize);
+        for s in samples
+            .iter()
+            .filter(|s| s.tags.iter().any(|t| t == "coding"))
+        {
+            let (listed, unlisted) = split_terms_by_fixture(&s.terms, &terms);
+            total_listed += listed.len();
+            total_unlisted += unlisted.len();
+        }
+        assert!(total_listed > 0 && total_unlisted > 0);
     }
 
     #[test]
@@ -2597,7 +2891,8 @@ mod tests {
             own_voice: true,
             pcm: vec![0u8; BYTES_PER_SEC * 3],
         };
-        let mut result = BenchResult::base(Arm::LiveLow, &sample, 1);
+        let coding_terms = load_fixture_terms().unwrap();
+        let mut result = BenchResult::base("2026-12-30T00:00:00Z", Arm::LiveLow, &sample, 1);
         result.setup_ms = Some(120.0);
         result.transcript_ms = Some(210.0);
         result.cleanup_ms = Some(340.0);
@@ -2606,14 +2901,20 @@ mod tests {
         // Simulate accidental population before redaction guard.
         result.transcript = Some("PRIVATE USER SPEECH CANARY".into());
         result.final_text = Some("PRIVATE CLEANED CANARY".into());
-        result.apply_accuracy(&sample, "PRIVATE CLEANED CANARY");
+        result.apply_transcript_accuracy(&sample, "PRIVATE USER SPEECH CANARY");
+        result.apply_accuracy(&sample, "PRIVATE CLEANED CANARY", &coding_terms);
 
         let redacted = result.redact_for_output();
         assert!(redacted.transcript.is_none());
         assert!(redacted.final_text.is_none());
+        assert!(redacted.transcript_wer.is_none());
+        assert!(redacted.transcript_terms_found.is_none());
+        assert!(redacted.transcript_terms_expected.is_none());
         assert!(redacted.wer.is_none());
         assert!(redacted.terms_found.is_none());
         assert!(redacted.terms_expected.is_none());
+        assert!(redacted.listed_terms_found.is_none());
+        assert!(redacted.unlisted_terms_found.is_none());
         assert_eq!(redacted.total_ms, Some(550.0));
         assert_eq!(redacted.estimated_cost_usd, Some(0.0009));
 
@@ -3000,25 +3301,232 @@ mod tests {
         let sample = BenchSample {
             id: "code-01".into(),
             language: "en".into(),
-            intended: Some("Check useEffect".into()),
-            terms: vec!["useEffect".into()],
+            intended: Some("Check useEffect in tsconfig.json".into()),
+            terms: vec!["useEffect".into(), "tsconfig.json".into()],
             tags: vec!["coding".into()],
             own_voice: false,
             pcm: vec![0u8; BYTES_PER_SEC * 60],
         };
-        let mut r1 = BenchResult::base(Arm::LiveLow, &sample, 1);
+        let coding_terms = load_fixture_terms().unwrap();
+        let mut r1 = BenchResult::base("2026-12-30T00:00:00Z", Arm::LiveLow, &sample, 1);
         r1.total_ms = Some(400.0);
         r1.cleanup_ms = Some(250.0);
-        r1.wer = Some(0.0);
-        r1.terms_found = Some(1);
-        r1.terms_expected = Some(1);
+        r1.apply_accuracy(&sample, "Check useEffect in tsconfig.json", &coding_terms);
         r1.estimated_cost_usd = Some(0.0171);
 
-        let mut r2 = BenchResult::base(Arm::LiveLow, &sample, 2);
+        let mut r2 = BenchResult::base("2026-12-30T00:00:00Z", Arm::LiveLow, &sample, 2);
         r2.error = Some("live_timeout".into());
 
         let table = format_summary_table(&[Arm::LiveLow], &[r1, r2]);
-        assert!(table
-            .contains("| live_low | 1/2 | 400 | 400 | 250 | 0.0% | 1/1 (100.0%) | $0.0171/min |"));
+        assert!(table.contains(
+            "| live_low | 1/2 | 400 | 400 | 250 | 0.0% | 2/2 (100.0%) | 1/1 | 1/1 | $0.0171/min |"
+        ));
+    }
+
+    #[test]
+    fn listed_vs_unlisted_terms_and_pre_cleanup_transcript_accuracy_are_recorded() {
+        let coding_terms = load_fixture_terms().unwrap();
+        let sample = BenchSample {
+            id: "code-02".into(),
+            language: "en".into(),
+            intended: Some("In Tauri add tokio and serde_json to Cargo.toml".into()),
+            terms: vec![
+                "Tauri".into(),
+                "tokio".into(),
+                "serde_json".into(),
+                "Cargo.toml".into(),
+            ],
+            tags: vec!["coding".into()],
+            own_voice: false,
+            pcm: vec![0u8; BYTES_PER_SEC * 5],
+        };
+        // Listed (case-insensitive against fixture): Tauri (1). Unlisted: tokio, serde_json, Cargo.toml (3).
+        let mut res = BenchResult::base("2026-12-30T01:02:03Z", Arm::LiveLow, &sample, 1);
+        res.apply_transcript_accuracy(
+            &sample,
+            "uh in tauri add tokio and serde json to Cargo.toml",
+        );
+        res.apply_accuracy(
+            &sample,
+            "In Tauri add tokio and serde_json to cargo.toml",
+            &coding_terms,
+        );
+        // Raw transcript had wrong case on "tauri" and split "serde json" -> 2/4 terms found, higher WER.
+        assert_eq!(res.transcript_terms_found, Some(2));
+        assert_eq!(res.transcript_terms_expected, Some(4));
+        assert!(res.transcript_wer.unwrap() > 0.0);
+        // Final text got Tauri (listed 1/1) + tokio & serde_json (unlisted 2/3, missed Cargo.toml casing).
+        assert_eq!(res.terms_found, Some(3));
+        assert_eq!(res.terms_expected, Some(4));
+        assert_eq!(res.listed_terms_found, Some(1));
+        assert_eq!(res.listed_terms_expected, Some(1));
+        assert_eq!(res.unlisted_terms_found, Some(2));
+        assert_eq!(res.unlisted_terms_expected, Some(3));
+        assert_eq!(res.wer, Some(0.0));
+
+        // Non-coding samples omit listed/unlisted breakdown.
+        let plain = BenchSample {
+            id: "names-01".into(),
+            language: "en".into(),
+            intended: Some("Ask Priya Nair".into()),
+            terms: vec!["Priya Nair".into()],
+            tags: vec!["names".into()],
+            own_voice: false,
+            pcm: vec![0u8; BYTES_PER_SEC * 3],
+        };
+        let mut plain_res = BenchResult::base("2026-12-30T01:02:03Z", Arm::RealtimeMini, &plain, 1);
+        plain_res.apply_accuracy(&plain, "Ask Priya Nair", &coding_terms);
+        assert!(plain_res.listed_terms_found.is_none());
+        assert!(plain_res.unlisted_terms_found.is_none());
+    }
+
+    #[tokio::test]
+    async fn gpt_live_silence_preserves_input_transcript_timing_usage_and_cost() {
+        let pcm = vec![0u8; CHUNK_BYTES];
+        let (client, mut server) = mock_sockets().await;
+        let task = tokio::spawn(async move {
+            run_gpt_live_session(
+                client,
+                &pcm,
+                false,
+                Duration::from_millis(60),
+                Duration::from_millis(120),
+                Duration::from_secs(2),
+            )
+            .await
+        });
+        let _start = server.next().await.unwrap().unwrap();
+        server
+            .send(Message::Text(
+                json!({"type": "session.started", "session": {"id": "s_silent"}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let _append = server.next().await.unwrap().unwrap();
+        server
+            .send(Message::Text(
+                json!({"type": "session.input_transcript.delta", "delta": "um hello there"})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        // Server never emits output transcript; wait for graceful close at max_wait.
+        loop {
+            let msg: Value =
+                serde_json::from_str(server.next().await.unwrap().unwrap().to_text().unwrap())
+                    .unwrap();
+            if msg["type"] == "session.close" {
+                server
+                    .send(Message::Text(
+                        json!({
+                            "type": "session.closed",
+                            "reason": "close_requested",
+                            "usage": {"seconds": 18.0}
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                    .await
+                    .unwrap();
+                break;
+            }
+        }
+        let outcome = task.await.unwrap().unwrap();
+        assert_eq!(outcome.input_transcript, "um hello there");
+        assert!(outcome.output_transcript.is_empty());
+        assert!(outcome.transcript_ms.is_some());
+        assert_eq!(outcome.usage_seconds, Some(18.0));
+
+        let sample = BenchSample {
+            id: "short-01".into(),
+            language: "en".into(),
+            intended: Some("Hello there.".into()),
+            terms: vec![],
+            tags: vec!["short".into()],
+            own_voice: false,
+            pcm: vec![0u8; CHUNK_BYTES],
+        };
+        let coding_terms = load_fixture_terms().unwrap();
+        let mut res = BenchResult::base("2026-12-30T01:02:03Z", Arm::GptLive, &sample, 1);
+        finalize_gpt_live_result(&mut res, &sample, 85.0, outcome, &coding_terms);
+        let res = res.redact_for_output();
+        assert_eq!(res.error.as_deref(), Some("gpt_live_no_output"));
+        assert_eq!(res.transcript.as_deref(), Some("um hello there"));
+        assert!(res.final_text.is_none());
+        assert!(res.transcript_ms.is_some());
+        assert_eq!(res.live_usage_seconds, Some(18.0));
+        assert!((res.estimated_cost_usd.unwrap() - 0.015).abs() < 1e-9);
+    }
+
+    #[test]
+    fn spending_cap_tracks_tts_actual_and_cautious_failed_runs() {
+        assert_eq!(parse_max_usd_env(None).unwrap(), 1.50);
+        assert_eq!(parse_max_usd_env(Some("0.40")).unwrap(), 0.40);
+        assert!(parse_max_usd_env(Some("0")).is_err());
+        assert!(parse_max_usd_env(Some("-1")).is_err());
+        assert!(parse_max_usd_env(Some("nan")).is_err());
+
+        let mut spend = SpendTracker::new(0.05);
+        // Record TTS spend
+        let tts = estimate_tts_cost_usd("Hello world", BYTES_PER_SEC * 5);
+        assert!(tts > 0.0 && tts < 0.01);
+        spend.record(tts);
+
+        // Failed run with no reported usage adds cautious estimate from audio length.
+        let sample = BenchSample {
+            id: "short-01".into(),
+            language: "en".into(),
+            intended: None,
+            terms: vec![],
+            tags: vec!["short".into()],
+            own_voice: false,
+            pcm: vec![0u8; BYTES_PER_SEC * 10],
+        };
+        let mut failed = BenchResult::base("2026-12-30T01:02:03Z", Arm::GptLive, &sample, 1);
+        failed.error = Some("gpt_live_timeout".into());
+        let charged = spend.record_result(Arm::GptLive, 10.0, &failed);
+        assert_eq!(charged, cautious_arm_cost_usd(Arm::GptLive, 10.0));
+        assert!(charged >= estimate_gpt_live_cost_usd(20.0));
+
+        // Next cautious gpt_live run (30 s -> $0.025) pushes total over $0.05 cap -> stop cleanly.
+        assert!(spend.would_exceed(cautious_arm_cost_usd(Arm::GptLive, 10.0)));
+    }
+
+    #[test]
+    fn jsonl_writer_appends_to_existing_file_and_stamps_utc_run_id() {
+        let epoch_id = format_utc_run_id(std::time::UNIX_EPOCH);
+        assert_eq!(epoch_id, "1970-01-01T00:00:00Z");
+        // 2026-12-30T08:00:00Z = 20817 days * 86400 + 28800
+        let sample_ts = std::time::UNIX_EPOCH + Duration::from_secs(20_817 * 86_400 + 28_800);
+        assert_eq!(format_utc_run_id(sample_ts), "2026-12-30T08:00:00Z");
+
+        let path = std::env::temp_dir().join(format!(
+            "yapyap-bench-append-{}-{}.jsonl",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        {
+            let mut w1 = open_jsonl_writer(&path).unwrap();
+            writeln!(w1, "{{\"run_id\":\"run-1\"}}").unwrap();
+            w1.flush().unwrap();
+        }
+        {
+            let mut w2 = open_jsonl_writer(&path).unwrap();
+            writeln!(w2, "{{\"run_id\":\"run-2\"}}").unwrap();
+            w2.flush().unwrap();
+        }
+        let content = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(
+            lines,
+            vec!["{\"run_id\":\"run-1\"}", "{\"run_id\":\"run-2\"}"]
+        );
     }
 }
