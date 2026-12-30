@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { PROFILE_PATIENCE } from "../src/dictation.ts";
 import { DONE_MS, ESCAPE_MS, STALLED_MS, STILL_WORKING_MS } from "../src/dictations.ts";
 import { defaultPreferences } from "../src/preferences.ts";
-import { open, room, settle } from "./fakes.mjs";
+import { open, room, settle, wav } from "./fakes.mjs";
 
 const refused = (message) => ({
   pasteAttempted: false,
@@ -702,6 +703,403 @@ test("tidying matches the app in front, and learned words are applied first", as
   await w.talk("um open tari");
   const [call] = w.native.calls.filter((item) => item.name === "tidy");
   assert.deepEqual(call.args, ["um open Tauri", "chat"]);
+});
+
+test("overlapping full-recording fallbacks keep each dictation's own app profile", async () => {
+  const w = await open();
+  const waiting = [];
+  w.native.reply("live.finish", (id) => void waiting.push(id));
+  const profiles = ["chat", "assistant"];
+  w.native.reply("appProfile", () => profiles.shift());
+  w.native.reply("transcribe", (_wav, profile) => `um from ${profile}`);
+
+  // Start A in chat; before A falls back to WAV, start B in assistant.
+  await w.talk();
+  await w.talk();
+  w.native.streams.get(waiting[0])({
+    streamId: waiting[0],
+    kind: "error",
+    code: "live_disconnected",
+  });
+  w.native.streams.get(waiting[1])({
+    streamId: waiting[1],
+    kind: "error",
+    code: "live_disconnected",
+  });
+  await settle();
+
+  assert.deepEqual(
+    w.native.calls.filter((item) => item.name === "live.start").map((item) => item.args[2]),
+    ["chat", "assistant"],
+  );
+  assert.deepEqual(
+    w.native.calls.filter((item) => item.name === "transcribe").map((item) => item.args[1]),
+    ["chat", "assistant"],
+  );
+  assert.deepEqual(
+    w.native.calls.filter((item) => item.name === "tidy").map((item) => item.args[1]),
+    ["chat", "assistant"],
+  );
+  assert.deepEqual(w.native.pasted, ["um from chat", "um from assistant"]);
+});
+
+test("retrying a kept recording uses its original app profile after dictating elsewhere", async () => {
+  const w = await open({ preferences: { welcomed: true, check: "always" } });
+  const profiles = ["assistant", "chat"];
+  w.native.reply("appProfile", () => profiles.shift());
+  w.native.fail("transcribe", "transcription_network_failed");
+  await w.talk();
+  assert.equal(w.app.dictations.kept.length, 1);
+
+  w.native.reply("transcribe", (_wav, profile) => `recorded in ${profile}`);
+  await w.talk();
+  await w.app.dictations.retry();
+  await settle();
+
+  const uploads = w.native.calls
+    .filter((item) => item.name === "transcribe")
+    .map((item) => item.args[1]);
+  assert.deepEqual(uploads, ["assistant", "chat", "assistant"]);
+  assert.deepEqual(
+    w.app.dictations.entries.map((entry) => entry.text).sort(),
+    ["recorded in assistant", "recorded in chat"],
+  );
+});
+
+test("a dictation captures the app profile once and shares it across live, upload, retry and cleanup", async () => {
+  const w = await open();
+  const frontmost = ["chat", "assistant", "docs"];
+  w.native.reply("appProfile", () => frontmost.shift());
+  w.native.fail("live.finish", "live_disconnected");
+  w.native.fail("transcribe", "transcription_network_failed");
+
+  await w.talk();
+  w.native.reply("transcribe", () => "um hello there");
+  await w.app.dictations.retry();
+  await settle();
+
+  assert.equal(w.native.count("appProfile"), 1);
+  assert.deepEqual(
+    w.native.calls.filter((item) => item.name === "live.start").map((item) => item.args[2]),
+    ["chat"],
+  );
+  assert.deepEqual(
+    w.native.calls.filter((item) => item.name === "transcribe").map((item) => item.args[1]),
+    ["chat", "chat"],
+  );
+  assert.deepEqual(
+    w.native.calls.filter((item) => item.name === "tidy").map((item) => item.args[1]),
+    ["chat"],
+  );
+});
+
+test("cancelling before the app profile arrives never starts a live session", async () => {
+  const w = await open();
+  const profile = w.native.hold("appProfile");
+  await w.press();
+  await w.press("Escape");
+  profile.answer("assistant");
+  await settle();
+  assert.equal(w.native.count("live.start"), 0);
+  assert.equal(w.native.count("live.cancel"), 0);
+});
+
+test("releasing before the app profile arrives still delivers the live words", async () => {
+  const w = await open({ preferences: { welcomed: true, talk: "tap" } });
+  const profile = w.native.hold("appProfile");
+  await w.press();
+  await w.release();
+  await w.speak(0.1);
+  await w.press();
+  await w.release();
+  assert.equal(w.native.count("live.start"), 0);
+  profile.answer("assistant");
+  await settle();
+  assert.deepEqual(
+    w.native.calls.filter((item) => item.name === "live.start").map((item) => item.args[2]),
+    ["assistant"],
+  );
+  assert.deepEqual(w.native.pasted, ["Let's meet at ten."]);
+});
+
+test("a slow app profile falls back to general for every stage, even if the real answer arrives late", async () => {
+  const w = await open();
+  const profile = w.native.hold("appProfile");
+  w.native.fail("live.finish", "live_disconnected");
+  w.native.fail("transcribe", "transcription_network_failed");
+
+  await w.press();
+  await w.clock.advance(PROFILE_PATIENCE + 1);
+  assert.deepEqual(
+    w.native.calls.filter((item) => item.name === "live.start").map((item) => item.args[2]),
+    ["general"],
+  );
+  // Real answer arrives after the limit; later stages must still use "general".
+  profile.answer("assistant");
+  await w.speak();
+  await w.release();
+  w.native.reply("transcribe", () => "um hello there");
+  await w.app.dictations.retry();
+  await settle();
+
+  assert.deepEqual(
+    w.native.calls.filter((item) => item.name === "transcribe").map((item) => item.args[1]),
+    ["general", "general"],
+  );
+  assert.deepEqual(
+    w.native.calls.filter((item) => item.name === "tidy").map((item) => item.args[1]),
+    ["general"],
+  );
+});
+
+test("Esc while waiting for live words sends no upload, personalization or cleanup", async () => {
+  const w = await open({ preferences: { welcomed: true, check: "needed" } });
+  w.native.recorded = "um cancelled words";
+  w.native.reply("live.finish", () => {});
+  await w.talk();
+  assert.equal(w.native.count("transcribe"), 0);
+  await w.press("Escape");
+  await w.clock.advance(5000);
+  assert.equal(w.native.count("transcribe"), 0);
+  assert.equal(w.native.count("personalize"), 0);
+  assert.equal(w.native.count("tidy"), 0);
+});
+
+test("Esc before the app profile is known sends nothing once it arrives", async () => {
+  for (const check of ["needed", "always"]) {
+    const w = await open({ preferences: { welcomed: true, check, talk: "tap" } });
+    w.native.recorded = "um cancelled words";
+    const profile = w.native.hold("appProfile");
+    await w.press();
+    await w.release();
+    await w.speak(0.1);
+    await w.press();
+    await w.release();
+    await w.press("Escape");
+    profile.answer("assistant");
+    await w.clock.advance(5000);
+    assert.equal(w.native.count("transcribe"), 0, check);
+    assert.equal(w.native.count("personalize"), 0, check);
+    assert.equal(w.native.count("tidy"), 0, check);
+  }
+});
+
+test("Esc during an upload ignores its result and runs no personalization or cleanup", async () => {
+  const w = await open({ preferences: { welcomed: true, check: "always" } });
+  const slow = w.native.hold("transcribe");
+  await w.talk();
+  assert.equal(w.native.count("transcribe"), 1);
+  await w.press("Escape");
+  slow.answer("um too late");
+  await settle();
+  assert.equal(w.native.count("transcribe"), 1);
+  assert.equal(w.native.count("personalize"), 0);
+  assert.equal(w.native.count("tidy"), 0);
+});
+
+test("Esc between upload retries when OpenAI is busy sends no second upload", async () => {
+  const w = await open({ preferences: { welcomed: true, check: "always" } });
+  w.native.fail("transcribe", "transcription_busy");
+  await w.talk();
+  assert.equal(w.native.count("transcribe"), 1);
+  await w.clock.advance(200);
+  await w.press("Escape");
+  await w.clock.advance(5000);
+  assert.equal(w.native.count("transcribe"), 1);
+  assert.equal(w.native.count("personalize"), 0);
+  assert.equal(w.native.count("tidy"), 0);
+});
+
+test("stop waiting while stalled then Try again runs one upload and one result", async () => {
+  // Stalled while waiting for live words under "needed": stopWaiting must not
+  // trigger a background fallback upload; Try again uploads once cleanly.
+  const w = await open({ preferences: { welcomed: true, check: "needed" } });
+  w.native.recorded = "um kept words";
+  w.native.reply("live.finish", () => {});
+  await w.talk();
+  await w.clock.advance(2000);
+  w.app.dictations.stopWaiting();
+  await settle();
+  assert.equal(w.native.count("transcribe"), 0);
+  assert.equal(w.native.count("personalize"), 0);
+  assert.equal(w.native.count("tidy"), 0);
+  assert.equal(w.app.dictations.kept.length, 1);
+
+  await w.app.dictations.retry();
+  await settle();
+  assert.equal(w.native.count("transcribe"), 1);
+  assert.equal(w.native.count("personalize"), 1);
+  assert.equal(w.native.count("tidy"), 1);
+  assert.equal(w.app.dictations.entries.length, 1);
+
+  // Stalled during upload: if the first upload finishes during Try again, its
+  // leftover work must not trigger extra personalization or cleanup.
+  const w2 = await open({ preferences: { welcomed: true, check: "always" } });
+  const first = w2.native.hold("transcribe");
+  await w2.talk();
+  await w2.clock.advance(STALLED_MS + 100);
+  w2.app.dictations.stopWaiting();
+  await settle();
+  assert.equal(w2.app.dictations.kept.length, 1);
+
+  const second = w2.native.hold("transcribe");
+  const retrying = w2.app.dictations.retry();
+  await settle();
+  first.answer("um stale attempt");
+  await settle();
+  assert.equal(w2.native.count("personalize"), 0);
+  assert.equal(w2.native.count("tidy"), 0);
+
+  second.answer("um fresh attempt");
+  await retrying;
+  assert.equal(w2.native.count("transcribe"), 2);
+  assert.equal(w2.native.count("personalize"), 1);
+  assert.equal(w2.native.count("tidy"), 1);
+  assert.deepEqual(
+    w2.app.dictations.entries.map((entry) => entry.text),
+    ["um fresh attempt"],
+  );
+});
+
+test("stop waiting while capture is closing keeps the recording for every check mode", async () => {
+  for (const check of ["never", "needed", "always"]) {
+    const w = await open({ preferences: { welcomed: true, check } });
+    const closing = w.native.hold("capture.stop");
+    await w.talk();
+    await w.clock.advance(STALLED_MS + 100);
+    w.app.dictations.stopWaiting();
+    await settle();
+    const { receive, frames } = w.native.microphone;
+    closing.answer({ frameCount: frames, sampleRate: 48_000 });
+    receive({ type: "flushed" });
+    await settle();
+
+    assert.deepEqual(
+      w.app.dictations.kept.map((kept) => kept.code),
+      ["stopped"],
+      check,
+    );
+    assert.equal(w.native.count("transcribe"), 0, check);
+
+    await w.app.dictations.retry();
+    await settle();
+    assert.equal(w.native.count("transcribe"), 1, check);
+    assert.equal(w.app.dictations.entries.length, 1, check);
+  }
+});
+
+test("stop waiting while WAV extraction is pending keeps the recording for every check mode", async () => {
+  for (const check of ["never", "needed", "always"]) {
+    const w = await open({ preferences: { welcomed: true, check } });
+    w.native.reply("live.finish", () => {});
+    const extracting = w.native.hold("capture.wav");
+    await w.talk();
+    // Keep the live connection alive past STALLED_MS so stopWaiting cancels it
+    // while WAV extraction is still pending.
+    for (let elapsed = 0; elapsed < STALLED_MS; elapsed += 2000) {
+      await w.clock.advance(2000);
+      if (check !== "always") await w.hears("still coming");
+    }
+    await w.clock.advance(100);
+    w.app.dictations.stopWaiting();
+    await settle();
+    extracting.answer(wav());
+    await settle();
+
+    assert.deepEqual(
+      w.app.dictations.kept.map((kept) => kept.code),
+      ["stopped"],
+      check,
+    );
+    assert.equal(w.native.count("transcribe"), 0, check);
+
+    await w.app.dictations.retry();
+    await settle();
+    assert.equal(w.native.count("transcribe"), 1, check);
+    assert.equal(w.app.dictations.entries.length, 1, check);
+  }
+});
+
+test("Esc after stopWaiting while capture is still closing drops everything", async () => {
+  const w = await open({ preferences: { welcomed: true, check: "always" } });
+  const closing = w.native.hold("capture.stop");
+  await w.talk();
+  await w.clock.advance(1000);
+  w.app.dictations.stopWaiting();
+  await settle();
+  await w.press("Escape");
+  const { receive, frames } = w.native.microphone;
+  closing.answer({ frameCount: frames, sampleRate: 48_000 });
+  receive({ type: "flushed" });
+  await settle();
+
+  assert.deepEqual(w.app.dictations.kept, []);
+  assert.equal(w.native.count("transcribe"), 0);
+  assert.deepEqual(w.app.dictations.entries, []);
+});
+
+test("calling stopWaiting twice while capture is closing keeps one recording", async () => {
+  const w = await open({ preferences: { welcomed: true, check: "always" } });
+  const closing = w.native.hold("capture.stop");
+  await w.talk();
+  await w.clock.advance(STALLED_MS + 100);
+  w.app.dictations.stopWaiting();
+  w.app.dictations.stopWaiting();
+  await settle();
+  const { receive, frames } = w.native.microphone;
+  closing.answer({ frameCount: frames, sampleRate: 48_000 });
+  receive({ type: "flushed" });
+  await settle();
+
+  assert.deepEqual(
+    w.app.dictations.kept.map((kept) => kept.code),
+    ["stopped"],
+  );
+  assert.equal(w.native.count("transcribe"), 0);
+});
+
+test("Esc or stopWaiting during WAV conversion sends no upload, and Try again uploads once", async (t) => {
+  const original = Blob.prototype.arrayBuffer;
+  const escPending = Promise.withResolvers();
+  t.mock.method(Blob.prototype, "arrayBuffer", () => escPending.promise);
+  const w = await open({ preferences: { welcomed: true, check: "always" } });
+  await w.talk();
+  await w.press("Escape");
+  escPending.resolve(wav().buffer);
+  await settle();
+  assert.equal(w.native.count("transcribe"), 0);
+
+  const stopPending = Promise.withResolvers();
+  let hold = true;
+  t.mock.method(Blob.prototype, "arrayBuffer", function () {
+    return hold ? stopPending.promise : original.call(this);
+  });
+  const w2 = await open({ preferences: { welcomed: true, check: "always" } });
+  await w2.talk();
+  await w2.clock.advance(STALLED_MS + 100);
+  w2.app.dictations.stopWaiting();
+  await settle();
+  hold = false;
+  stopPending.resolve(wav().buffer);
+  await settle();
+  assert.equal(w2.native.count("transcribe"), 0);
+  assert.deepEqual(
+    w2.app.dictations.kept.map((kept) => kept.code),
+    ["stopped"],
+  );
+
+  await w2.app.dictations.retry();
+  await settle();
+  assert.equal(w2.native.count("transcribe"), 1);
+  assert.equal(w2.app.dictations.entries.length, 1);
+});
+
+test("a normal full-recording dictation passes the full WAV bytes to transcribe", async () => {
+  const w = await open({ preferences: { welcomed: true, check: "always" } });
+  await w.talk();
+  const [call] = w.native.calls.filter((item) => item.name === "transcribe");
+  assert.ok(call.args[0] instanceof Uint8Array);
+  assert.deepEqual(call.args[0], wav());
 });
 
 test("a busy connection to OpenAI is tried again for a while", async () => {

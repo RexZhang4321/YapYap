@@ -407,7 +407,7 @@ fn finalize(text: &str, provider: &impl CleanupModel) -> Result<String, String> 
 #[tauri::command]
 pub async fn cleanup_transcript(text: String, profile: String) -> Result<String, String> {
     validate_text(&text)?;
-    let style = crate::personalization::cleanup_style(&profile);
+    let style = crate::personalization::cleanup_style_for_profile(&profile);
     let permit = REQUESTS
         .try_acquire()
         .map_err(|_| "cleanup_busy".to_string())?;

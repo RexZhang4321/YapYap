@@ -12,7 +12,11 @@ export interface LiveEvent {
 }
 
 export interface StreamingSTT {
-  start(id: string, receive: (event: LiveEvent) => void): Promise<void>;
+  start(
+    id: string,
+    receive: (event: LiveEvent) => void,
+    profile: string,
+  ): Promise<void>;
   append(id: string, audio: Uint8Array): Promise<void>;
   finish(id: string): Promise<void>;
   cancel(id: string): Promise<void>;
@@ -51,6 +55,7 @@ export class LiveTranscription {
   };
   private readonly id: string;
   private readonly began: number;
+  private opened = false;
   private readonly started: Promise<void>;
   private readonly items = new Map<string, { text: string; done: boolean }>();
   private queue: Uint8Array[] = [];
@@ -64,12 +69,18 @@ export class LiveTranscription {
     private readonly provider: StreamingSTT,
     private readonly changed: () => void,
     private readonly clock: Clock = systemClock,
+    profile: Promise<string> = Promise.resolve("general"),
     newId: () => string = () => crypto.randomUUID(),
   ) {
     this.id = newId();
     this.began = clock.now();
-    this.started = provider
-      .start(this.id, (event) => this.receive(event))
+    this.started = profile
+      .catch(() => "general")
+      .then((kind) => {
+        if (this.over) return;
+        this.opened = true;
+        return provider.start(this.id, (event) => this.receive(event), kind);
+      })
       .catch((code: unknown) => this.fail(String(code)));
   }
 
@@ -145,7 +156,9 @@ export class LiveTranscription {
       this.settle?.failed(this.errorCode ?? "live_cancelled");
       // The connection may still be opening; it can only be closed after that.
       void this.started
-        .then(() => this.provider.cancel(this.id))
+        .then(() => {
+          if (this.opened) return this.provider.cancel(this.id);
+        })
         .catch(() => undefined);
     }
   }

@@ -44,7 +44,7 @@ export function DictationPanel() {
       {app.vocabulary && (
         <Switch
           name="Match the app I'm in"
-          hint="Casual in chat, exact in code."
+          hint="Casual in chat, exact in code, with programming terms in coding apps."
           on={app.vocabulary.appContext}
           onChange={(on) =>
             void app.changeVocabulary((data) => ({ ...data, appContext: on }))
@@ -64,7 +64,11 @@ export function DictationPanel() {
           <ul>
             <li>Your voice, to turn it into words.</li>
             <li>Those words, if you have them tidied up.</li>
-            <li>Your vocabulary and the kind of app you're in, as hints.</li>
+            <li>Your vocabulary, as spelling hints for transcription.</li>
+            <li>
+              With Match the app I'm in on, the kind of app you're in, plus
+              common programming terms in coding apps.
+            </li>
             <li>Never window titles or what's in the text box.</li>
           </ul>
         )}
