@@ -534,6 +534,38 @@ const STRONG_SECRET_LABELS: &[&str] = &[
     "cvv",
     "cvc",
     "pin",
+    "passcode",
+];
+
+/// Labels of two words, in the singular.
+const SECRET_PHRASES: &[(&str, &str)] = &[
+    ("access", "code"),
+    ("access", "key"),
+    ("api", "key"),
+    ("auth", "code"),
+    ("backup", "code"),
+    ("encryption", "key"),
+    ("license", "key"),
+    ("licence", "key"),
+    ("master", "key"),
+    ("pin", "code"),
+    ("private", "key"),
+    ("product", "key"),
+    ("recovery", "code"),
+    ("recovery", "key"),
+    ("secret", "key"),
+    ("security", "code"),
+    ("signing", "key"),
+    ("verification", "code"),
+];
+
+/// Words that are common in English and not in the other languages that use its
+/// letters, so their share tells whether a text is English.
+const ENGLISH_MARKERS: &[&str] = &[
+    "the", "and", "of", "is", "are", "were", "with", "this", "that", "for", "you", "your", "they",
+    "their", "have", "has", "from", "will", "would", "what", "when", "how", "which", "there",
+    "not", "been", "it", "its", "be", "our", "can", "could", "should", "does", "did", "new", "get",
+    "see", "just", "also", "about", "here", "before", "after", "please",
 ];
 
 /// Known API key / token prefixes that must always be excluded.
@@ -864,6 +896,47 @@ struct Candidate {
     display_priority: u8,
 }
 
+/// What the running text shows about its language.
+struct Prose {
+    /// Enough of its words are common English ones.
+    english: bool,
+    /// Few of the words inside its sentences are capitalised, so a capital there
+    /// points to a name. Not so in German, which capitalises every noun.
+    capitals_rare: bool,
+}
+
+fn judge_prose(text: &str) -> Prose {
+    let (mut words, mut markers, mut inside, mut capitals) = (0usize, 0usize, 0usize, 0usize);
+    for line in text.lines().map(str::trim) {
+        if !is_running_text_line(line) {
+            continue;
+        }
+        // Chinese and Japanese don't space their words; count characters.
+        inside += line.chars().filter(|&c| is_cjk(c)).count();
+        let mut at_start = true;
+        for chunk in line.split(|c: char| c.is_whitespace() || is_cjk(c)) {
+            let word = trim_edge_punct(chunk);
+            if !word.is_empty() && word.chars().all(|c| c.is_alphabetic() || c == '\'') {
+                words += 1;
+                markers +=
+                    usize::from(ENGLISH_MARKERS.contains(&word.to_ascii_lowercase().as_str()));
+                if !at_start {
+                    inside += 1;
+                    capitals += usize::from(is_single_initial_capital(word));
+                }
+            }
+            if !word.is_empty() {
+                at_start = false;
+            }
+            update_sentence_state(chunk, &mut at_start);
+        }
+    }
+    Prose {
+        english: markers > 0 && markers * 12 >= words,
+        capitals_rare: capitals * 8 <= inside,
+    }
+}
+
 /// Picks up to `limit` unusual words from `text`, skipping any case-insensitive
 /// match in `known`. Ranks by closeness to the end of `text`, then frequency,
 /// then how unusual each word looks.
@@ -893,6 +966,7 @@ pub fn pick_words_near(
         .filter(|w| !w.is_empty())
         .collect();
 
+    let prose = judge_prose(&scrubbed);
     let mut candidates: HashMap<String, Candidate> = HashMap::new();
     let mut in_pem_block = false;
     let mut pending_secret_label = false;
@@ -942,7 +1016,7 @@ pub fn pick_words_near(
     let mut ranked: Vec<(f64, usize, u32, u8, String)> = candidates
         .into_values()
         .filter_map(|c| {
-            let final_kind = resolve_kind(&c)?;
+            let final_kind = resolve_kind(&c, &prose)?;
             let proximity = 100.0 / (1.0 + (c.min_dist as f64) / 2_000.0);
             let frequency = (10.0 * (c.count as f64).ln_1p()).min(30.0);
             let unusualness = final_kind.unusualness();
@@ -966,7 +1040,23 @@ pub fn pick_words_near(
         .collect()
 }
 
-fn resolve_kind(c: &Candidate) -> Option<Kind> {
+fn resolve_kind(c: &Candidate, prose: &Prose) -> Option<Kind> {
+    if !prose.english {
+        // In another language only a clear shape counts.
+        let shaped = match c.kind {
+            Kind::FileName | Kind::Acronym => true,
+            Kind::Identifier => !is_plain_compound(&c.display),
+            Kind::RareWord => c.display.chars().any(|c| c.is_ascii_digit()),
+            Kind::ProperName | Kind::Plain => false,
+        };
+        if shaped {
+            return Some(c.kind);
+        }
+        let name = prose.capitals_rare
+            && c.mid_sentence_cap > 0
+            && c.mid_sentence_cap >= c.lowercase_count;
+        return name.then_some(Kind::ProperName);
+    }
     match c.kind {
         Kind::FileName | Kind::Identifier | Kind::Acronym | Kind::RareWord => Some(c.kind),
         Kind::ProperName => {
@@ -1079,7 +1169,10 @@ fn scrub_sensitive_text(text: &str) -> String {
             out.push('\r');
         }
     }
-    out
+    // Over the whole text: groups carry on across lines.
+    let mut bytes = out.as_bytes().to_vec();
+    scrub_grouped_secrets(&out, &mut bytes);
+    String::from_utf8(bytes).unwrap_or(out)
 }
 
 /// Blanks out runs of 12 or more plain lowercase 3..=8-letter words with no
@@ -1132,8 +1225,7 @@ fn scrub_recovery_phrases(text: &str, bytes: &mut [u8]) {
 }
 
 /// Applies whole-line span redactions (JSON/object secret values, home paths
-/// with spaces, query strings, joined `@` email chunks, Base32 groups, license
-/// keys, IBANs, and JWT chunks) BEFORE any punctuation trimming or splitting.
+/// with spaces and query strings) BEFORE any punctuation trimming or splitting.
 fn scrub_line_spans(line: &str, out: &mut String) {
     let mut bytes = line.as_bytes().to_vec();
     scrub_home_paths(line, &mut bytes);
@@ -1141,7 +1233,6 @@ fn scrub_line_spans(line: &str, out: &mut String) {
     let mut bytes = stage1.as_bytes().to_vec();
     scrub_structured_secret_values(&stage1, &mut bytes);
     scrub_query_spans(&stage1, &mut bytes);
-    scrub_grouped_secrets(&stage1, &mut bytes);
     let stage2 = String::from_utf8(bytes).unwrap_or(stage1);
     out.push_str(&stage2);
 }
@@ -1367,10 +1458,9 @@ fn scrub_query_spans(line: &str, bytes: &mut [u8]) {
         }
         if saw_eq && end > i + 2 {
             blank_range(bytes, i, end);
-            i = end;
-        } else {
-            i += 1;
         }
+        // A later `?` before `end` could find nothing this one didn't.
+        i = end;
     }
 }
 
@@ -1464,7 +1554,19 @@ fn scrub_grouped_secrets(line: &str, bytes: &mut [u8]) {
         }
     }
 
-    // 2. Multi-chunk runs separated by whitespace (IBANs, grouped Base32, spaced license keys).
+    // 2. Runs of groups split by spaces, line breaks or hyphens (IBANs, grouped
+    //    Base32, license keys).
+    let chunks: Vec<(usize, usize, &str)> = chunks
+        .iter()
+        .flat_map(|&(start, _, chunk)| {
+            chunk.split('-').scan(start, |at, part| {
+                let from = *at;
+                *at += part.len() + 1;
+                Some((from, from + part.len(), part))
+            })
+        })
+        .filter(|group| !group.2.is_empty())
+        .collect();
     fn clean_chunk(s: &str) -> &str {
         s.trim_matches(|c: char| {
             matches!(
@@ -1611,9 +1713,12 @@ fn scan_line(
 ) {
     let mut redact_next = *pending_secret_label;
     let mut redact_quote: Option<char> = None;
+    let mut previous = String::new();
 
     for (chunk_rel, raw_chunk) in split_whitespace_with_offsets(line) {
         let chunk_pos = line_offset + chunk_rel;
+        let word = trim_edge_punct(raw_chunk).to_ascii_lowercase();
+        let before = std::mem::replace(&mut previous, word);
 
         // If we are skipping a quoted secret value ("my secret phrase"), keep
         // skipping chunks until the closing quote on this line.
@@ -1627,38 +1732,27 @@ fn scan_line(
 
         // Handle inline assignments like `API_KEY=sk-disposable-123`,
         // `password:hunter2`, `"token":"abc"`, `--secret=foo`.
-        if let Some((lhs, sep, rhs)) = split_key_value_chunk(raw_chunk) {
-            let lhs_clean = trim_edge_punct(lhs);
-            let lhs_is_secret = is_strong_secret_label(lhs_clean) || is_key_secret_label(lhs_clean);
-            if lhs_is_secret {
+        if let Some((lhs, rhs)) = split_key_value_chunk(raw_chunk) {
+            if is_secret_label(&before, trim_edge_punct(lhs), true) {
                 // Drop the RHS value completely.
                 if rhs.is_empty() {
                     redact_next = true;
                 } else if let Some(open_q) = unclosed_quote(rhs) {
                     redact_quote = Some(open_q);
                 }
-                let _ = sep;
                 update_sentence_state(raw_chunk, at_sentence_start);
                 continue;
             }
         }
 
         if redact_next {
-            let trimmed = raw_chunk.trim_matches(|c: char| matches!(c, ',' | ';'));
-            // Skip assignment connectors like `=`, `:`, `=>`, `is`, `was`, `Bearer`, `Basic`.
-            if matches!(trimmed, "=" | ":" | "=>" | "->" | ":=")
-                || trimmed.eq_ignore_ascii_case("is")
-                || trimmed.eq_ignore_ascii_case("was")
-                || trimmed.eq_ignore_ascii_case("bearer")
-                || trimmed.eq_ignore_ascii_case("basic")
-            {
-                update_sentence_state(raw_chunk, at_sentence_start);
-                continue;
-            }
-            // If another secret label appears directly after a label, keep redacting.
-            let probe = trim_edge_punct(raw_chunk);
-            if is_strong_secret_label(probe)
-                && (raw_chunk.ends_with(':') || raw_chunk.ends_with('='))
+            // Still the label: `is`, `=`, `Bearer`, or more words ending in `:`.
+            let bare = raw_chunk.trim_matches([',', ';']);
+            if bare.ends_with([':', '='])
+                || matches!(bare, "=>" | "->")
+                || ["is", "was", "bearer", "basic"]
+                    .iter()
+                    .any(|word| bare.eq_ignore_ascii_case(word))
             {
                 update_sentence_state(raw_chunk, at_sentence_start);
                 continue;
@@ -1672,11 +1766,11 @@ fn scan_line(
         }
 
         // Check if this chunk itself is a secret label introducing the next token.
-        let label_probe = trim_edge_punct(raw_chunk);
-        let has_assign_punct = raw_chunk.ends_with(':') || raw_chunk.ends_with('=');
-        if is_strong_secret_label(label_probe)
-            || (has_assign_punct && is_key_secret_label(label_probe))
-        {
+        if is_secret_label(
+            &before,
+            trim_edge_punct(raw_chunk),
+            raw_chunk.ends_with([':', '=']),
+        ) {
             redact_next = true;
             update_sentence_state(raw_chunk, at_sentence_start);
             continue;
@@ -1723,7 +1817,7 @@ fn split_whitespace_with_offsets(line: &str) -> impl Iterator<Item = (usize, &st
     })
 }
 
-fn split_key_value_chunk(chunk: &str) -> Option<(&str, char, &str)> {
+fn split_key_value_chunk(chunk: &str) -> Option<(&str, &str)> {
     // Do not split URLs like `https://...` or Rust paths `std::sync`.
     let lower = chunk.to_ascii_lowercase();
     if lower.contains("://")
@@ -1748,7 +1842,7 @@ fn split_key_value_chunk(chunk: &str) -> Option<(&str, char, &str)> {
     if lhs.is_empty() {
         return None;
     }
-    Some((lhs, sep, rhs))
+    Some((lhs, rhs))
 }
 
 fn unclosed_quote(s: &str) -> Option<char> {
@@ -1763,12 +1857,29 @@ fn unclosed_quote(s: &str) -> Option<char> {
     None
 }
 
+/// Whether `word`, after `before`, announces a secret. `key` and `pass` alone
+/// do only when something is `assigned` to them.
+fn is_secret_label(before: &str, word: &str, assigned: bool) -> bool {
+    let lower = word.to_ascii_lowercase();
+    let singular = lower.strip_suffix('s').unwrap_or(&lower);
+    is_strong_secret_label(word)
+        || SECRET_PHRASES.contains(&(before, singular))
+        || (assigned && is_key_secret_label(word))
+}
+
 fn is_strong_secret_label(token: &str) -> bool {
     if token.is_empty() {
         return false;
     }
     let lower = token.trim_start_matches('-').to_ascii_lowercase();
     if STRONG_SECRET_LABELS.contains(&lower.as_str()) {
+        return true;
+    }
+    // Variable names such as `DB_PASS` or `smtp_pwd`.
+    if ["_pass", "_pwd", "_key"]
+        .iter()
+        .any(|end| lower.ends_with(end))
+    {
         return true;
     }
     // Identifiers ending in `_password`, `_secret`, `_token`, `_api_key`,
@@ -2422,12 +2533,21 @@ fn classify_token(
     Kind::Plain
 }
 
+/// A hyphenated word of the kind every language writes (`Online-Banking`,
+/// `rendez-vous`), rather than a name from code.
+fn is_plain_compound(word: &str) -> bool {
+    word.contains('-')
+        && !word.contains(['_', '.'])
+        && !word.chars().any(|c| c.is_ascii_digit())
+        && !has_internal_uppercase(word)
+        && (word.split('-').count() < 3 || word.chars().any(char::is_uppercase))
+}
+
+/// A capital inside a word, not merely after a hyphen.
 fn has_internal_uppercase(token: &str) -> bool {
-    let mut chars = token.chars();
-    let Some(_) = chars.next() else {
-        return false;
-    };
-    let has_later_upper = chars.any(char::is_uppercase);
+    let has_later_upper = token
+        .split('-')
+        .any(|part| part.chars().skip(1).any(char::is_uppercase));
     let has_lower = token.chars().any(char::is_lowercase);
     has_later_upper && has_lower
 }
@@ -2439,7 +2559,7 @@ fn is_snake_case(token: &str) -> bool {
 }
 
 fn is_code_kebab_case(token: &str) -> bool {
-    if !token.contains('-') {
+    if !token.contains('-') || !token.is_ascii() {
         return false;
     }
     let parts: Vec<&str> = token.split('-').collect();
@@ -2553,10 +2673,6 @@ fn is_rare_lowercase_shape(lower: &str, _in_code_context: bool) -> bool {
     let has_digit = lower.chars().any(|c| c.is_ascii_digit());
     if has_alpha && has_digit {
         return true;
-    }
-    // Non-ASCII alphabetic words (accented Latin, Cyrillic, Greek, etc.).
-    if lower.chars().any(|c| c.is_alphabetic() && !c.is_ascii()) {
-        return len >= 4;
     }
     if !lower.chars().all(|c| c.is_ascii_lowercase()) {
         return false;
@@ -2718,6 +2834,17 @@ fn looks_secret_or_private(token: &str) -> bool {
     }
     if !has_alpha || max_digit_run >= 4 || total_digits >= 5 {
         return true;
+    }
+
+    // Unlabelled passwords such as `DemoSunset42`.
+    if !token.contains(['_', '-', '.']) && total_digits >= 2 {
+        let usual = ["8", "16", "32", "64", "128", "256", "512"];
+        let mut runs = token
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|run| !run.is_empty());
+        if !(runs.next().is_some_and(|run| usual.contains(&run)) && runs.next().is_none()) {
+            return true;
+        }
     }
 
     // UUID / GUID (e.g. `550e8400-e29b-41d4-a716-446655440000`).
@@ -2984,6 +3111,167 @@ mod tests {
             !words.iter().any(|w| w.contains("HiddenSecret")),
             "{words:?}"
         );
+    }
+
+    /// Every way of writing `label` must hide `MarigoldHarbor`, which would
+    /// otherwise be picked. A label whose value is already blanked may take the
+    /// word after it, so a filler stands before the word that must survive.
+    fn hidden(text: &str) {
+        let words = pick_words(&format!("{text}\nthen SafeSymbolOne"), &[], 50);
+        assert!(
+            words.iter().any(|w| w == "SafeSymbolOne"),
+            "{text:?} {words:?}"
+        );
+        assert!(
+            !words.iter().any(|w| w.contains("Marigold")),
+            "{text:?} -> {words:?}"
+        );
+    }
+
+    #[test]
+    fn a_labelled_secret_is_hidden_however_the_label_is_written() {
+        for label in [
+            "Password is:",
+            "Password:",
+            "The API key is",
+            "API key\n",
+            "API key\n\n",
+            "Secret key:",
+            "Access keys",
+            "Access key ID:",
+            "Recovery code\n",
+            "Backup codes:",
+            "Recovery code is:",
+            "Passcode",
+        ] {
+            hidden(&format!("{label} MarigoldHarbor"));
+        }
+        hidden("recovery code:MarigoldHarbor");
+        for end in [
+            "_PASS",
+            "_PASSWORD",
+            "_PWD",
+            "_SECRET",
+            "_TOKEN",
+            "_KEY",
+            "_CREDENTIALS",
+        ] {
+            for name in [format!("SMTP{end}"), format!("smtp{}", end.to_lowercase())] {
+                for joined in [" ", "=", ": ", " = ", "\n", " is "] {
+                    hidden(&format!("{name}{joined}MarigoldHarbor"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_secrets_are_found_across_line_breaks() {
+        for (text, parts) in [
+            (
+                "JBSW Y3DP\nEHPK 3PXP",
+                &["JBSW", "Y3DP", "EHPK", "3PXP"][..],
+            ),
+            ("jbsw\ny3dp\nehpk\n3pxp", &["jbsw", "y3dp", "ehpk", "3pxp"]),
+            (
+                "X7KQP-AMNQZ-HRTVW-\nKWYZA-BCDEF",
+                &["X7KQP", "AMNQZ", "HRTVW", "KWYZA", "BCDEF"],
+            ),
+            (
+                "AXKQP BMNQZ\nCRTVW DWYZA",
+                &["AXKQP", "BMNQZ", "CRTVW", "DWYZA"],
+            ),
+        ] {
+            let words = pick_words(&format!("{text}\nSafeSymbolOne"), &[], 50);
+            assert_eq!(words, vec!["SafeSymbolOne"], "{text:?} {parts:?}");
+        }
+    }
+
+    #[test]
+    fn two_digits_without_a_separator_look_like_a_password_unless_a_usual_size() {
+        for kept in [
+            "u32",
+            "Int64",
+            "SHA256",
+            "base64",
+            "u8",
+            "objc2",
+            "HAN-69",
+            "screen_v12.rs",
+            "linear_time_on_200k_characters",
+        ] {
+            assert!(!looks_secret_or_private(kept), "{kept}");
+        }
+        for dropped in [
+            "DemoSunset42",
+            "Harbor19x",
+            "a1b2word",
+            "Summer2024",
+            "x256y16",
+        ] {
+            assert!(looks_secret_or_private(dropped), "{dropped}");
+        }
+        let words = pick_words(
+            "Then DemoSunset42! opens the SHA256 and Int64 page.",
+            &[],
+            20,
+        );
+        assert!(!words.iter().any(|w| w.contains("Sunset")), "{words:?}");
+        assert!(words.iter().any(|w| w == "SHA256"), "{words:?}");
+    }
+
+    #[test]
+    fn many_question_marks_take_no_time() {
+        let text = "?".repeat(20_000);
+        let start = Instant::now();
+        assert!(pick_words(&text, &[], 20).is_empty());
+        let elapsed = start.elapsed();
+        assert!(elapsed.as_millis() < 100, "{elapsed:?}");
+    }
+
+    const FOREIGN: &[(&str, &str)] = &[
+        ("Russian", "Вчера мы долго обсуждали новый план и решили перенести встречу на следующую неделю, потому что многие коллеги ещё в отпуске."),
+        ("Arabic", "ناقشنا أمس الخطة الجديدة وقررنا تأجيل الاجتماع إلى الأسبوع القادم لأن كثيرا من الزملاء في إجازة."),
+        ("German", "Gestern haben wir lange über den neuen Plan gesprochen und das Treffen auf die nächste Woche verschoben, weil viele Kollegen noch im Urlaub sind."),
+        ("German", "Zwischen den Jahren bleibt das Büro geschlossen. Bitte prüfen Sie vorher Ihre E-Mail-Adresse beim Online-Banking."),
+        ("Spanish", "Ayer hablamos mucho sobre el nuevo plan y decidimos aplazar la reunión hasta la semana que viene porque muchos compañeros todavía están de vacaciones."),
+        ("Polish", "Wczoraj długo rozmawialiśmy o nowym planie i postanowiliśmy przełożyć spotkanie na przyszły tydzień, ponieważ wielu kolegów jest jeszcze na urlopie."),
+        ("Polish", "Zmiany w umowie polsko-niemieckiej to dla nas bardzo ważna sprawa, więc my to przeczytamy jeszcze raz."),
+        ("Chinese", "昨天我们讨论了很久新的计划，决定把会议推迟到下个星期，因为很多同事还在休假。"),
+    ];
+
+    #[test]
+    fn ordinary_sentences_in_other_languages_give_no_words() {
+        for (language, sentence) in FOREIGN {
+            let words = pick_words(sentence, &[], 40);
+            println!("{language}: {words:?}");
+            assert!(words.is_empty(), "{language}: {words:?}");
+            // With a file name in the middle, that and nothing else.
+            let middle = sentence
+                .char_indices()
+                .filter(|(_, c)| *c == ' ' || *c == '，')
+                .nth(1)
+                .map_or(0, |(at, c)| at + c.len_utf8());
+            let (head, tail) = sentence.split_at(middle);
+            let text = format!("{head}liveTranscription.ts {tail}");
+            let words = pick_words(&text, &[], 40);
+            println!("{language} + file: {words:?}");
+            assert_eq!(words, vec!["liveTranscription.ts"], "{language}");
+        }
+    }
+
+    #[test]
+    fn a_name_counts_by_its_place_in_the_sentence_not_its_letters() {
+        let english = pick_words(
+            "Please send the report to Muñoz and Łukasz before the meeting.",
+            &[],
+            20,
+        );
+        for name in ["Muñoz", "Łukasz"] {
+            assert!(english.iter().any(|w| w == name), "{english:?}");
+        }
+        // Where capitals are rare, a capital inside a sentence marks a name.
+        let russian = "Вчера мы долго обсуждали новый план и решили, что Ирина перенесет встречу на следующую неделю.";
+        assert_eq!(pick_words(russian, &[], 20), vec!["Ирина"]);
     }
 
     #[test]
