@@ -23,6 +23,8 @@ export interface DictationServices extends WordServices {
   /** Remembers where the cursor is. `again` insists after a refusal there. */
   rememberPlace(id: string, again: boolean): Promise<void>;
   forgetPlace(id: string): Promise<void>;
+  /** Drops on-screen words held in native memory for this dictation. */
+  forgetScreenWords(id: string): Promise<void>;
   paste(id: string, text: string): Promise<PasteResult>;
   /** Learns if the user corrects these words soon. */
   watchCorrections(text: string): Promise<void>;
@@ -317,6 +319,8 @@ export class Dictations {
     return work.finally(() => {
       this.settled.delete(dictation.id);
       this.remove(dictation);
+      if (!this.kept.some((item) => item.dictation === dictation))
+        this.forgetScreenWords(dictation);
       this.around.changed();
     });
   }
@@ -416,6 +420,7 @@ export class Dictations {
         this.around.worked();
         finished = this.enter(dictation, result);
         this.kept = this.kept.filter((other) => other !== item);
+        this.forgetScreenWords(dictation);
       } else {
         const code =
           result.kind === "trouble" ? result.code : "transcription_empty";
@@ -453,6 +458,7 @@ export class Dictations {
   discard(dictation: Dictation): void {
     this.kept = this.kept.filter((item) => item.dictation !== dictation);
     this.remove(dictation);
+    this.forgetScreenWords(dictation);
     dictation.cancel();
     this.around.log("Recording discarded");
     this.around.changed();
@@ -635,7 +641,12 @@ export class Dictations {
   private drop(dictation: Dictation) {
     dictation.cancel();
     this.remove(dictation);
+    this.forgetScreenWords(dictation);
     this.around.changed();
+  }
+
+  private forgetScreenWords(dictation: Dictation) {
+    void this.services.forgetScreenWords(dictation.id).catch(ignore);
   }
 
   private remove(dictation: Dictation) {

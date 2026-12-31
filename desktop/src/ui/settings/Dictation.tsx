@@ -42,14 +42,27 @@ export function DictationPanel() {
         onChange={(value) => app.setPreferences({ check: value })}
       />
       {app.vocabulary && (
-        <Switch
-          name="Match the app I'm in"
-          hint="Casual in chat, exact in code, with programming terms in coding apps."
-          on={app.vocabulary.appContext}
-          onChange={(on) =>
-            void app.changeVocabulary((data) => ({ ...data, appContext: on }))
-          }
-        />
+        <>
+          <Switch
+            name="Match the app I'm in"
+            hint="Casual in chat, exact in code, with programming terms in coding apps."
+            on={app.vocabulary.appContext}
+            onChange={(on) =>
+              void app.changeVocabulary((data) => ({ ...data, appContext: on }))
+            }
+          />
+          <Switch
+            name="Use words on my screen"
+            hint="Helps with names and code. Only the unusual words are sent to OpenAI."
+            on={app.vocabulary.screenWords}
+            onChange={(on) =>
+              void app.changeVocabulary((data) => ({
+                ...data,
+                screenWords: on,
+              }))
+            }
+          />
+        </>
       )}
       <div className="sends">
         <button
@@ -69,7 +82,12 @@ export function DictationPanel() {
               With Match the app I'm in on, the kind of app you're in, plus
               common programming terms in coding apps.
             </li>
-            <li>Never window titles or what's in the text box.</li>
+            <li>
+              With Use words on my screen on, up to 40 unusual words from the
+              window you're in, like names and file names. The rest of the text
+              stays on your device. Anything that looks like a password or key is
+              left out, but YapYap can't recognise every one.
+            </li>
           </ul>
         )}
       </div>

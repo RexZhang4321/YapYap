@@ -882,6 +882,10 @@ nav button[aria-current="page"] {
   background: var(--mist);
   overflow-wrap: anywhere;
 }
+.chips.plain li {
+  padding: 3px 10px;
+  font-size: var(--small);
+}
 .chips button {
   flex: none;
   width: 24px;

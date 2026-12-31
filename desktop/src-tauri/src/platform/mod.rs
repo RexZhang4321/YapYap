@@ -20,3 +20,4 @@ pub(crate) use insertion_macos as insertion;
 pub(crate) mod insertion;
 #[cfg(target_os = "macos")]
 pub(crate) mod screen_macos;
+pub(crate) mod screen_text;

@@ -9,12 +9,18 @@ import { Timings } from "./timings.ts";
 
 export interface WordServices {
   live: StreamingSTT;
-  transcribe(wav: Uint8Array, profile: string): Promise<string>;
+  transcribe(
+    wav: Uint8Array,
+    profile: string,
+    sessionId?: string,
+  ): Promise<string>;
   tidy(text: string, profile: string): Promise<string>;
   /** Applies learned fixes. Returns the text unchanged if it can't. */
   personalize(text: string): Promise<string>;
   /** The kind of app in front, so tidying can match it. */
   appProfile(): Promise<string>;
+  /** Starts reading the words on screen in the background, as spelling hints. */
+  readScreenWords(sessionId: string): Promise<void>;
 }
 
 export type Outcome =
@@ -112,6 +118,14 @@ export class Dictation {
       },
       ended: reports.ended,
     });
+    // Only once the microphone really runs: a refused one means nothing is read.
+    void this.take.opened.then(
+      () => {
+        if (this.phase !== "over")
+          void services.readScreenWords(this.id).catch(() => {});
+      },
+      () => {},
+    );
     this.profile = within(
       clock,
       PROFILE_PATIENCE,
@@ -128,6 +142,8 @@ export class Dictation {
               clock,
               this.profile,
               "today",
+              undefined,
+              this.id,
             )
           : null;
     } else {
@@ -137,6 +153,8 @@ export class Dictation {
         clock,
         this.profile,
         this.effectiveEngine,
+        undefined,
+        this.id,
       );
       this.live = preferences.showWords
         ? new LiveTranscription(
@@ -145,6 +163,8 @@ export class Dictation {
             clock,
             this.profile,
             "today",
+            undefined,
+            this.id,
           )
         : null;
     }
@@ -374,7 +394,7 @@ export class Dictation {
         const words: unknown = await within(
           this.clock,
           TRANSCRIPTION_PATIENCE,
-          this.services.transcribe(audio, profile),
+          this.services.transcribe(audio, profile, this.id),
           "transcription_timeout",
         );
         this.check(attempt);

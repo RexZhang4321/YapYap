@@ -351,3 +351,36 @@ test("the menus open Settings", async ({ page }) => {
   await expect(button(page, "General")).toHaveAttribute("aria-current", "page");
   await expect(button(page, "Dev")).toHaveCount(0);
 });
+
+test("Use words on my screen defaults on, toggles independently, and is explained in What YapYap sends to OpenAI", async ({
+  page,
+}) => {
+  await settings(page, "Dictation");
+  const appMatch = page.getByRole("switch", { name: "Match the app I'm in" });
+  const screenWords = page.getByRole("switch", {
+    name: "Use words on my screen",
+  });
+  await expect(screenWords).toBeChecked();
+  await expect(
+    page.getByText(
+      "Helps with names and code. Only the unusual words are sent to OpenAI.",
+    ),
+  ).toBeVisible();
+
+  // Turning off "Match the app I'm in" leaves "Use words on my screen" on.
+  await appMatch.click();
+  await expect(appMatch).not.toBeChecked();
+  await expect(screenWords).toBeChecked();
+
+  // Turning off "Use words on my screen" saves immediately.
+  await screenWords.click();
+  await expect(screenWords).not.toBeChecked();
+  expect(await page.evaluate(() => fake.vocabulary.screenWords)).toBe(false);
+  expect(await page.evaluate(() => fake.vocabulary.appContext)).toBe(false);
+
+  await button(page, "What YapYap sends to OpenAI").click();
+  const sends = page.locator(".sends ul");
+  await expect(sends).toContainText(
+    "With Use words on my screen on, up to 40 unusual words from the window you're in, like names and file names. The rest of the text stays on your device. Anything that looks like a password or key is left out, but YapYap can't recognise every one.",
+  );
+});

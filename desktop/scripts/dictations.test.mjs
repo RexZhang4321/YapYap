@@ -2292,3 +2292,144 @@ test("realtime reply requires live-words speech confirmation when live words are
   assert.deepEqual(liveOff.native.pasted, ["Used directly without live words."]);
   assert.equal(liveOff.app.dictations.last.fallback, false);
 });
+
+test("each dictation passes its own session id for screen words and forgets them only when truly over", async () => {
+  const w = await open({ preferences: { welcomed: true, check: "always" } });
+
+  // 1. Normal completion: session id matches across readScreenWords, rememberPlace, transcribe, and forgetScreenWords.
+  await w.talk("Finished cleanly.");
+  const firstProfile = w.native.calls.find((c) => c.name === "readScreenWords");
+  const firstId = firstProfile.args[0];
+  assert.ok(typeof firstId === "string" && firstId.length > 0);
+  assert.equal(
+    w.native.calls.find((c) => c.name === "rememberPlace").args[0],
+    firstId,
+  );
+  assert.equal(
+    w.native.calls.find((c) => c.name === "transcribe").args[2],
+    firstId,
+  );
+  assert.deepEqual(
+    w.native.calls
+      .filter((c) => c.name === "forgetScreenWords")
+      .map((c) => c.args[0]),
+    [firstId],
+  );
+
+  // 2. Failed upload kept for Try again: screen words stay until retry succeeds.
+  w.native.calls.length = 0;
+  w.native.fail("transcribe", "transcription_network_failed");
+  await w.talk();
+  const keptId = w.native.calls.find((c) => c.name === "readScreenWords").args[0];
+  assert.notEqual(keptId, firstId);
+  assert.equal(w.app.dictations.kept.length, 1);
+  assert.equal(
+    w.native.count("forgetScreenWords"),
+    0,
+    "kept recording must retain its screen words for Try again",
+  );
+
+  // Retrying passes the same session id and forgets screen words once retry succeeds.
+  w.native.reply("transcribe", () => "Recovered.");
+  await w.app.dictations.retry();
+  await settle();
+  const retryCall = w.native.calls
+    .filter((c) => c.name === "transcribe")
+    .at(-1);
+  assert.equal(retryCall.args[2], keptId);
+  assert.deepEqual(
+    w.native.calls
+      .filter((c) => c.name === "forgetScreenWords")
+      .map((c) => c.args[0]),
+    [keptId],
+  );
+
+  // 3. Discarded kept recording also forgets its screen words.
+  w.native.calls.length = 0;
+  w.native.fail("transcribe", "transcription_network_failed");
+  await w.talk();
+  const discardedId = w.native.calls.find((c) => c.name === "readScreenWords").args[0];
+  assert.equal(w.native.count("forgetScreenWords"), 0);
+  w.app.dictations.discard(w.app.dictations.kept[0].dictation);
+  await settle();
+  assert.deepEqual(
+    w.native.calls
+      .filter((c) => c.name === "forgetScreenWords")
+      .map((c) => c.args[0]),
+    [discardedId],
+  );
+
+  // 4. Overlapping dictations pass distinct session ids to live.start.
+  const overlap = await open({ preferences: { welcomed: true, check: "needed" } });
+  const slowFinish = overlap.native.hold("live.finish");
+  await overlap.press();
+  await overlap.speak(1);
+  await overlap.release();
+  await overlap.press();
+  await overlap.speak(1);
+  await overlap.release();
+  const liveIds = overlap.native.calls
+    .filter((c) => c.name === "live.start")
+    .map((c) => c.args[4]);
+  assert.equal(liveIds.length, 2);
+  assert.notEqual(liveIds[0], liveIds[1]);
+  slowFinish.answer();
+  await settle();
+});
+
+test("recording, release and paste timings are unchanged when the screen read never answers", async () => {
+  async function run({ hang }) {
+    const w = await open({ preferences: { welcomed: true, check: "needed" } });
+    if (hang) w.native.hold("readScreenWords");
+    const pressedAt = w.clock.now();
+    await w.press();
+    const at = (name) => w.native.calls.find((c) => c.name === name).at;
+    const delays = {
+      mic: at("capture.start") - pressedAt,
+      profile: at("appProfile") - pressedAt,
+      target: at("rememberPlace") - pressedAt,
+      live: at("live.start") - pressedAt,
+    };
+    await w.speak(1);
+    const releasedAt = w.clock.now();
+    await w.release();
+    assert.equal(w.native.count("readScreenWords"), 1);
+    return {
+      ...delays,
+      pasteAfterRelease: at("paste") - releasedAt,
+      pasted: w.native.pasted,
+    };
+  }
+
+  const normal = await run({ hang: false });
+  const hung = await run({ hang: true });
+  assert.deepEqual(hung, normal);
+  assert.equal(hung.mic, 0);
+  assert.equal(hung.pasteAfterRelease, 0);
+  assert.deepEqual(hung.pasted, ["Let's meet at ten."]);
+});
+
+test("the screen is read once, and only after the microphone has started", async () => {
+  const w = await open({ preferences: { welcomed: true, check: "needed" } });
+  const microphone = w.native.hold("capture.start");
+  await w.press();
+  assert.equal(w.native.count("capture.start"), 1);
+  assert.equal(w.native.count("readScreenWords"), 0);
+  microphone.answer({ deviceName: "Built-in microphone" });
+  await settle();
+  const calls = w.native.calls.filter((c) => c.name === "readScreenWords");
+  assert.equal(calls.length, 1);
+  assert.equal(
+    calls[0].args[0],
+    w.native.calls.find((c) => c.name === "rememberPlace").args[0],
+  );
+});
+
+test("a refused microphone means the screen is not read", async () => {
+  const w = await open({ preferences: { welcomed: true, check: "needed" } });
+  w.native.fail("capture.start", "microphone_permission_denied");
+  await w.press();
+  await w.release();
+  assert.equal(w.native.count("capture.start"), 1);
+  assert.equal(w.native.count("readScreenWords"), 0);
+});

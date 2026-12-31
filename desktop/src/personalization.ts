@@ -1,6 +1,9 @@
-// Local personalization: vocabulary, learned fixes and app context. Everything
-// is stored by native code in the app's data folder; nothing leaves the device
-// except keyword hints and a one-line app profile sent with OpenAI requests.
+// Local personalization: vocabulary, learned fixes, app context and on-screen
+// word hints. Vocabulary and fixes are stored by native code in the app's data
+// folder; on-screen words stay in native memory only for that dictation (YapYap
+// Dev also keeps the last list for its Dev tab). Only
+// keyword hints and a one-line app profile are sent with OpenAI requests—never
+// surrounding sentences, app names or window titles.
 
 export interface Term {
   text: string;
@@ -14,6 +17,7 @@ export interface Correction {
 }
 export interface Personalization {
   appContext: boolean;
+  screenWords: boolean;
   learnCorrections: boolean;
   terms: Term[];
   corrections: Correction[];

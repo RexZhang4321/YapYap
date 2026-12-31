@@ -123,3 +123,61 @@ test("Dev tab appears last in dev builds, persists speech model, warns when Tidy
   // Whole-screen layout, contrast, font, and accessible-name check.
   expect(await look(page)).toEqual([]);
 });
+
+test("Dev tab shows Words on your screen with picked words, counts, duration, and plain-English skip reasons", async ({
+  page,
+}) => {
+  await open(page);
+  await button(page, "Settings").click();
+  await button(page, "Dev").click();
+  await expect(page.getByText("Words on your screen")).toBeVisible();
+  await expect(
+    page.getByText("No screen read yet since YapYap opened."),
+  ).toBeVisible();
+
+  // After a dictation that read visible text and picked words:
+  await button(page, "Back").click();
+  await page.evaluate(() => {
+    fake.screenWords = {
+      words: ["liveTranscription.ts", "Priya", "HAN-69"],
+      charsRead: 1420,
+      tookMs: 28,
+      reason: null,
+    };
+  });
+  await say(page, "Check liveTranscription.ts with Priya.");
+  await button(page, "Settings").click();
+  await button(page, "Dev").click();
+  await expect(page.getByText("3 words · 1,420 chars read · 28 ms")).toBeVisible();
+  const chips = page.getByRole("list", {
+    name: "Words picked from the screen",
+  });
+  await expect(chips.locator("li")).toHaveText([
+    "liveTranscription.ts",
+    "Priya",
+    "HAN-69",
+  ]);
+  expect(await look(page)).toEqual([]);
+
+  // When nothing was read (e.g. private app): shows plain-English reason and no chips.
+  await button(page, "Back").click();
+  await page.evaluate(() => {
+    fake.screenWords = {
+      words: [],
+      charsRead: 0,
+      tookMs: 2,
+      reason: "Skipped because this app is on the private list.",
+    };
+  });
+  await say(page, "In a password manager.");
+  await button(page, "Settings").click();
+  await button(page, "Dev").click();
+  await expect(page.getByText("0 words · 0 chars read · 2 ms")).toBeVisible();
+  await expect(
+    page.getByText("Skipped because this app is on the private list."),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("list", { name: "Words picked from the screen" }),
+  ).toHaveCount(0);
+  expect(await look(page)).toEqual([]);
+});

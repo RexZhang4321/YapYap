@@ -264,7 +264,7 @@ pub fn watch_corrections(app: tauri::AppHandle, text: String) {
 }
 
 /// Apps whose fields are never read, even when not marked as passwords.
-fn private_app(id: &str) -> bool {
+pub(crate) fn private_app(id: &str) -> bool {
     let id = id.to_lowercase();
     [
         "1password",

@@ -10,6 +10,7 @@ import type {
   Native,
   Page,
   Permission,
+  ScreenWordsReport,
   SystemStatus,
 } from "./native.ts";
 import { OverlayController } from "./overlayState.ts";
@@ -112,6 +113,7 @@ export class App {
   microphoneTest: MicrophoneTest | null = null;
   pasteTest: { countdown: number } | { result: string } | null = null;
   vocabulary: Personalization | null = null;
+  lastScreenWords: ScreenWordsReport | null = null;
   update: UpdateStatus = { state: "idle" };
   updateCheck: Checked | { state: "checking" } | null = null;
   version = "";
@@ -131,6 +133,7 @@ export class App {
   private revision = 0;
   private warm: string | null = null;
   private take: Take | null = null;
+  private hadActiveDictation = false;
 
   constructor(
     private readonly native: Native,
@@ -240,6 +243,11 @@ export class App {
     void this.escape.setActive(this.dictations.cancellable !== null);
     this.dictations.reportUnfinishedWork();
     this.keepWarm();
+    const activeNow = this.dictations.active.length > 0;
+    if (this.isDev && this.hadActiveDictation && !activeNow) {
+      void this.loadLastScreenWords();
+    }
+    this.hadActiveDictation = activeNow;
     for (const watcher of this.watchers) watcher();
   }
 
@@ -337,6 +345,7 @@ export class App {
     }
     if (screen === "vocabulary" || screen === "dictation")
       void this.loadVocabulary();
+    if (screen === "dev") void this.loadLastScreenWords();
     this.changed();
   }
 
@@ -347,6 +356,7 @@ export class App {
     if (this.key === "locked" || this.key === "unreadable")
       void this.lookForKey();
     if (this.screen === "general") void this.listMicrophones();
+    if (this.screen === "dev") void this.loadLastScreenWords();
   }
 
   // ---- What dictation needs ----
@@ -693,6 +703,16 @@ export class App {
     }
   }
 
+  async loadLastScreenWords(): Promise<void> {
+    if (!this.isDev) return;
+    try {
+      this.lastScreenWords = await this.native.lastScreenWords();
+      this.changed();
+    } catch {
+      // Dev diagnostics only.
+    }
+  }
+
   async changeVocabulary(
     change: (data: Personalization) => Personalization,
   ): Promise<boolean> {
@@ -701,6 +721,9 @@ export class App {
       this.vocabulary = await this.native.saveVocabulary(
         change(this.vocabulary),
       );
+      if (this.isDev && !this.vocabulary.screenWords) {
+        this.lastScreenWords = null;
+      }
       return true;
     } catch {
       return false;

@@ -7,17 +7,26 @@ const BOUNDARY: &str = "yapyap-wav-boundary";
 static REQUESTS: Semaphore = Semaphore::const_new(3);
 
 // Provider-independent transport seam for deterministic probes and later providers.
+/// `hints` are asked for once nothing slow is left before the request.
 trait FinalSTT {
-    fn transcribe(&self, audio: &[u8]) -> Result<String, String>;
+    fn transcribe(
+        &self,
+        audio: &[u8],
+        hints: &dyn Fn() -> crate::personalization::Hints,
+    ) -> Result<String, String>;
 }
 
-struct OpenAiFinalSTT {
-    hints: crate::personalization::Hints,
-}
+struct OpenAiFinalSTT;
 impl FinalSTT for OpenAiFinalSTT {
-    fn transcribe(&self, audio: &[u8]) -> Result<String, String> {
-        let body = multipart_with(audio, &self.hints)?;
+    fn transcribe(
+        &self,
+        audio: &[u8],
+        hints: &dyn Fn() -> crate::personalization::Hints,
+    ) -> Result<String, String> {
+        // Reading the key can wait on the system, so the hints come after it:
+        // screen words switched off meanwhile are then left out.
         let response = crate::credentials::with_api_key(|key| {
+            let body = multipart_with(audio, &hints())?;
             crate::openai::request(
                 key,
                 "POST",
@@ -130,9 +139,16 @@ fn parse_transcript(response: &[u8]) -> Result<String, String> {
     Ok(text.to_owned())
 }
 
-fn finalize(audio: &[u8], provider: &impl FinalSTT) -> Result<String, String> {
+fn finalize(
+    audio: &[u8],
+    provider: &impl FinalSTT,
+    profile: &str,
+    session_id: Option<&str>,
+) -> Result<String, String> {
     validate_audio(audio)?;
-    provider.transcribe(audio)
+    provider.transcribe(audio, &|| {
+        crate::personalization::hints_for_dictation(profile, session_id)
+    })
 }
 
 #[tauri::command]
@@ -148,14 +164,19 @@ pub async fn transcribe_recording(request: tauri::ipc::Request<'_>) -> Result<St
         .headers()
         .get("x-dictation-profile")
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("general");
-    let hints = crate::personalization::hints_for_profile(profile);
+        .unwrap_or("general")
+        .to_owned();
+    let session_id = request
+        .headers()
+        .get("x-dictation-session")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
     let permit = REQUESTS
         .try_acquire()
         .map_err(|_| "transcription_busy".to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
         let _permit = permit;
-        finalize(&audio, &OpenAiFinalSTT { hints })
+        finalize(&audio, &OpenAiFinalSTT, &profile, session_id.as_deref())
     })
     .await
     .map_err(|_| "transcription_operation_failed".to_string())?
@@ -217,16 +238,20 @@ mod tests {
     fn invalid_empty_and_oversized_audio_never_reach_provider() {
         struct NeverCalled;
         impl FinalSTT for NeverCalled {
-            fn transcribe(&self, _: &[u8]) -> Result<String, String> {
+            fn transcribe(
+                &self,
+                _: &[u8],
+                _: &dyn Fn() -> crate::personalization::Hints,
+            ) -> Result<String, String> {
                 panic!("Invalid upload reached provider");
             }
         }
         for audio in [vec![], vec![0; 44], vec![0; MAX_AUDIO_BYTES + 1]] {
-            assert!(finalize(&audio, &NeverCalled).is_err());
+            assert!(finalize(&audio, &NeverCalled, "general", None).is_err());
         }
         let mut audio = wav();
         audio[40] = 8;
-        assert!(finalize(&audio, &NeverCalled).is_err());
+        assert!(finalize(&audio, &NeverCalled, "general", None).is_err());
     }
 
     #[test]
@@ -260,7 +285,11 @@ mod tests {
         use std::cell::Cell;
         struct RetryFake(Cell<bool>);
         impl FinalSTT for RetryFake {
-            fn transcribe(&self, audio: &[u8]) -> Result<String, String> {
+            fn transcribe(
+                &self,
+                audio: &[u8],
+                _: &dyn Fn() -> crate::personalization::Hints,
+            ) -> Result<String, String> {
                 assert_eq!(audio, wav());
                 if self.0.replace(true) {
                     Ok("Recovered dictation".into())
@@ -271,8 +300,11 @@ mod tests {
         }
         let audio = wav();
         let provider = RetryFake(Cell::new(false));
-        assert!(finalize(&audio, &provider).is_err());
-        assert_eq!(finalize(&audio, &provider).unwrap(), "Recovered dictation");
+        assert!(finalize(&audio, &provider, "general", None).is_err());
+        assert_eq!(
+            finalize(&audio, &provider, "general", None).unwrap(),
+            "Recovered dictation"
+        );
         assert_eq!(audio, wav());
     }
 
@@ -318,6 +350,89 @@ mod tests {
             assert!(!body.contains("custom prompt injection"));
             assert!(!body.contains("TypeScript"));
         }
+    }
+
+    #[test]
+    fn upload_and_try_again_use_live_session_screen_words_until_forgotten_or_disabled() {
+        let _shared = crate::screen_words::test_guard();
+        let sid = "transcribe-retry-session-1";
+        crate::screen_words::seed_session_for_test(
+            sid,
+            vec!["liveTranscription.ts".into(), "Priya".into()],
+        );
+
+        // Try again may come after many other dictations.
+        for other in 0..10 {
+            crate::screen_words::seed_session_for_test(
+                &format!("transcribe-other-{other}"),
+                vec![format!("OtherWord{other}")],
+            );
+        }
+
+        // Initial upload and Try again both resolve hints through the real session store.
+        let first_hints = crate::personalization::hints_for_dictation("code", Some(sid));
+        let retry_hints = crate::personalization::hints_for_dictation("code", Some(sid));
+        let first_body =
+            String::from_utf8_lossy(&multipart_with(&wav(), &first_hints).unwrap()).into_owned();
+        let retry_body =
+            String::from_utf8_lossy(&multipart_with(&wav(), &retry_hints).unwrap()).into_owned();
+        for body in [&first_body, &retry_body] {
+            assert!(body.contains("name=\"keywords[]\"\r\n\r\nliveTranscription.ts\r\n"));
+            assert!(body.contains("name=\"keywords[]\"\r\n\r\nPriya\r\n"));
+        }
+
+        // Forgetting the session removes its words from subsequent uploads.
+        crate::screen_words::forget_screen_words(sid.into());
+        let after_forget = crate::personalization::hints_for_dictation("code", Some(sid));
+        let body_forgotten =
+            String::from_utf8_lossy(&multipart_with(&wav(), &after_forget).unwrap()).into_owned();
+        assert!(!body_forgotten.contains("liveTranscription.ts"));
+        assert!(!body_forgotten.contains("Priya"));
+
+        // Revoking/disabling clears another kept session before its retry runs.
+        let sid2 = "transcribe-retry-session-2";
+        crate::screen_words::seed_session_for_test(sid2, vec!["Kowalski".into()]);
+        assert!(
+            crate::personalization::hints_for_dictation("general", Some(sid2))
+                .keywords
+                .iter()
+                .any(|k| k == "Kowalski")
+        );
+        crate::screen_words::disable_and_clear();
+        let after_disable = crate::personalization::hints_for_dictation("general", Some(sid2));
+        let body_disabled =
+            String::from_utf8_lossy(&multipart_with(&wav(), &after_disable).unwrap()).into_owned();
+        assert!(!body_disabled.contains("Kowalski"));
+    }
+
+    /// Stands in for the request: waits for the key while the switch may go
+    /// off, then reports the hints it would be built with.
+    struct SlowKey {
+        switched_off: bool,
+    }
+    impl FinalSTT for SlowKey {
+        fn transcribe(
+            &self,
+            _: &[u8],
+            hints: &dyn Fn() -> crate::personalization::Hints,
+        ) -> Result<String, String> {
+            if self.switched_off {
+                crate::screen_words::disable_and_clear();
+            }
+            Ok(hints().keywords.join(" "))
+        }
+    }
+
+    #[test]
+    fn words_switched_off_while_the_key_is_read_are_not_uploaded() {
+        let _shared = crate::screen_words::test_guard();
+        let sid = "transcribe-waiting";
+        crate::screen_words::seed_session_for_test(sid, vec!["Kowalski".into()]);
+        let upload = |switched_off| {
+            finalize(&wav(), &SlowKey { switched_off }, "general", Some(sid)).unwrap()
+        };
+        assert!(upload(false).contains("Kowalski"));
+        assert!(!upload(true).contains("Kowalski"));
     }
 
     #[test]
