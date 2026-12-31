@@ -16,7 +16,7 @@ Your words arrive sooner, and more names and technical terms come out right. You
 
 ### Changed
 
-- **Faster, and better with names and terms.** `gpt-realtime-2.1-mini` now writes the final, tidied text in one step. In tests with a synthetic voice on one PC, the typical wait after letting go went from 0.96 to 0.54 seconds, and 54 of 58 names, numbers and terms came out right, compared with 43 of 60 before. You still see live words while you talk, and YapYap uses them if the new model fails.
+- **Faster, and better with names and terms.** `gpt-realtime-2.1-mini` now writes the final, tidied text in one step. In tests with a synthetic voice on one PC, the typical wait after letting go went from 0.96 to 0.54 seconds, and 54 of 58 names, numbers and terms came out right, compared with 43 of 60 before. With **Show words while I talk** on, you still see live words while you talk, and YapYap uses them if the new model fails. With it off, YapYap transcribes the full recording if the new model fails, unless **Double-check the full recording** is **Never**.
 - **The cost per minute changes.** By our estimate, it goes from about 1.8¢ to about 2.4¢ with **Show words while I talk** on, or to about 0.7¢ with it off.
 - With **Tidy up what I say** off, or **Double-check the full recording** set to **Always**, YapYap uses the same models as before.
 
