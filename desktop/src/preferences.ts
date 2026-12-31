@@ -7,7 +7,7 @@ export type Talk = "hold" | "tap";
 /** When the whole recording is transcribed, instead of using the live words. */
 export type Check = "never" | "needed" | "always";
 /** Speech model pipeline; non-default values apply in YapYap Dev builds only. */
-export type Engine = "today" | "realtime-mini" | "realtime";
+export type Engine = "live" | "realtime-mini" | "realtime";
 
 // The only thing the frontend stores. Audio, words and the key never enter it.
 export interface Preferences {
@@ -37,7 +37,7 @@ export const defaultPreferences: Readonly<Preferences> = Object.freeze({
   showWords: true,
   tidy: true,
   check: "needed",
-  engine: "today",
+  engine: "realtime-mini",
   microphone: "",
   welcomed: false,
 });
@@ -93,9 +93,12 @@ export function readPreferences(
           ? check
           : earlierCheck(saved),
       engine:
-        allowDev && (engine === "realtime-mini" || engine === "realtime")
+        allowDev &&
+        (engine === "live" ||
+          engine === "realtime-mini" ||
+          engine === "realtime")
           ? engine
-          : "today",
+          : defaultPreferences.engine,
       microphone: text("microphoneName"),
       welcomed: flag(["welcomed"], false),
     },

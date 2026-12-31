@@ -100,7 +100,7 @@ export function fakeNative(clock) {
     "capture.release"() {
       native.microphone = null;
     },
-    "live.start"(id, receive, _profile, engine = "today") {
+    "live.start"(id, receive, _profile, engine = "live") {
       native.streams.set(id, receive);
       native.streamEngines.set(id, engine);
       setImmediate(() => receive({ streamId: id, kind: "ready", warm: true }));
@@ -206,11 +206,11 @@ export function fakeNative(clock) {
   native.emit = (event, payload) => native.listeners.get(event)?.(payload);
   /** Sends the final words of a live connection. */
   native.finishWords = (id, text) => {
-    const engine = native.streamEngines.get(id) ?? "today";
+    const engine = native.streamEngines.get(id) ?? "live";
     const resolved =
       text !== undefined
         ? text
-        : engine !== "today" && native.realtimeSaid !== undefined
+        : engine !== "live" && native.realtimeSaid !== undefined
           ? native.realtimeSaid
           : native.said;
     return setImmediate(() => {
@@ -218,7 +218,7 @@ export function fakeNative(clock) {
       receive?.({
         streamId: id,
         kind: "completed",
-        itemId: engine === "today" ? "a" : "response",
+        itemId: engine === "live" ? "a" : "response",
         text: resolved,
       });
       receive?.({ streamId: id, kind: "closed" });
@@ -346,7 +346,7 @@ export async function open({
     /** Live words arrive. */
     async hears(text) {
       for (const [id, receive] of [...native.streams]
-        .filter(([id]) => (native.streamEngines.get(id) ?? "today") === "today")
+        .filter(([id]) => (native.streamEngines.get(id) ?? "live") === "live")
         .slice(-1))
         receive({ streamId: id, kind: "delta", itemId: "a", text });
       await settle();

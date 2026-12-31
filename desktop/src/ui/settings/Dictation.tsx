@@ -10,6 +10,7 @@ export function DictationPanel() {
     <>
       <Switch
         name="Show words while I talk"
+        hint="Also keeps background noise from turning into words."
         on={showWords}
         onChange={(on) => app.setPreferences({ showWords: on })}
       />
@@ -26,17 +27,17 @@ export function DictationPanel() {
           {
             value: "never",
             label: "Never",
-            hint: "Fastest. Uses the live words as they are.",
+            hint: "Fastest. Skips the full recording.",
           },
           {
             value: "needed",
             label: "When needed",
-            hint: "Only when the live words look incomplete.",
+            hint: "Only when the first result is missing or fails.",
           },
           {
             value: "always",
             label: "Always",
-            hint: "Most accurate, and a little slower.",
+            hint: "Transcribes the full recording every time. A little slower.",
           },
         ]}
         onChange={(value) => app.setPreferences({ check: value })}

@@ -61,6 +61,30 @@ export function isKeyProblem(code: string): boolean {
   );
 }
 
+/** The speech route used for a dictation under these preferences. */
+export function effectiveEngine(
+  preferences: Pick<Preferences, "engine" | "tidy" | "check">,
+): Engine {
+  return preferences.tidy &&
+    preferences.check !== "always" &&
+    preferences.engine !== "live"
+    ? preferences.engine
+    : "live";
+}
+
+/** Stream engines a dictation opens, and pre-warming keeps ready. */
+export function streamEngines(
+  preferences: Pick<Preferences, "engine" | "tidy" | "check" | "showWords">,
+): Engine[] {
+  const effective = effectiveEngine(preferences);
+  if (effective === "live") {
+    return preferences.showWords || preferences.check !== "always"
+      ? ["live"]
+      : [];
+  }
+  return preferences.showWords ? ["live", effective] : [effective];
+}
+
 function usableTidying(text: unknown): text is string {
   return (
     typeof text === "string" &&
@@ -101,10 +125,7 @@ export class Dictation {
   ) {
     this.pressedAt = clock.now();
     this.timings = new Timings(clock.now);
-    this.effectiveEngine =
-      preferences.tidy && preferences.engine !== "today"
-        ? preferences.engine
-        : "today";
+    this.effectiveEngine = effectiveEngine(preferences);
     // The microphone goes first: every millisecond it waits is a lost syllable.
     this.take = recorder.record(preferences.microphone, {
       level: reports.level,
@@ -132,42 +153,30 @@ export class Dictation {
       services.appProfile(),
       "profile_timeout",
     ).catch(() => "general");
-    if (this.effectiveEngine === "today") {
-      this.realtime = null;
-      this.live =
-        preferences.showWords || preferences.check !== "always"
-          ? new LiveTranscription(
-              services.live,
-              reports.changed,
-              clock,
-              this.profile,
-              "today",
-              undefined,
-              this.id,
-            )
-          : null;
-    } else {
-      this.realtime = new LiveTranscription(
-        services.live,
-        () => {},
-        clock,
-        this.profile,
-        this.effectiveEngine,
-        undefined,
-        this.id,
-      );
-      this.live = preferences.showWords
+    const streams = streamEngines(preferences);
+    this.realtime =
+      this.effectiveEngine !== "live"
         ? new LiveTranscription(
             services.live,
-            reports.changed,
+            () => {},
             clock,
             this.profile,
-            "today",
+            this.effectiveEngine,
             undefined,
             this.id,
           )
         : null;
-    }
+    this.live = streams.includes("live")
+      ? new LiveTranscription(
+          services.live,
+          reports.changed,
+          clock,
+          this.profile,
+          "live",
+          undefined,
+          this.id,
+        )
+      : null;
   }
 
   /** Nothing in it was loud enough to be speech. */
@@ -259,6 +268,7 @@ export class Dictation {
     await take.handedOver;
     this.check(attempt);
     timings.mark("closing");
+    timings.engine = this.effectiveEngine;
 
     if (realtime) {
       if (this.silent) {
@@ -290,7 +300,6 @@ export class Dictation {
         if (trimmed && usableTidying(trimmed)) {
           if (!live || HAS_WORD.test(live.text)) {
             live?.cancel();
-            timings.engine = this.effectiveEngine;
             timings.fallback = false;
             return await this.polish(trimmed, attempt, true);
           }
@@ -307,15 +316,6 @@ export class Dictation {
         realtimeProblem = String(code);
       }
 
-      if (realtimeProblem && isKeyProblem(realtimeProblem)) {
-        live?.cancel();
-        const recording = await stopped;
-        this.check(attempt);
-        if (!recording || this.silent) return { kind: "nothing" };
-        return { kind: "trouble", code: realtimeProblem };
-      }
-
-      timings.engine = this.effectiveEngine;
       let problem: string | null = realtimeProblem;
       if (livePromise) {
         const liveResult = await livePromise;
@@ -331,8 +331,15 @@ export class Dictation {
             timings.fallback = true;
             return await this.polish(liveResult.words.trim(), attempt, false);
           }
+          // Live finished cleanly without speech, so a realtime-only error
+          // (such as a restricted key) does not turn silence into trouble.
+          problem = null;
         } else {
-          problem = liveResult.code;
+          // Preserve a key problem if either stream reported one.
+          problem =
+            isKeyProblem(liveResult.code) || !problem || !isKeyProblem(problem)
+              ? liveResult.code
+              : problem;
         }
       }
       const recording = await stopped;

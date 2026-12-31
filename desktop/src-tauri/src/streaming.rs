@@ -64,7 +64,7 @@ impl StreamKind {
 
     fn parse(engine: &str) -> Result<Self, String> {
         match engine {
-            "today" => Ok(Self::Live),
+            "live" => Ok(Self::Live),
             "realtime-mini" => Ok(Self::RealtimeMini),
             "realtime" => Ok(Self::Realtime),
             _ => Err("live_request_rejected".into()),
@@ -246,6 +246,7 @@ pub fn start_live_stream(
     // Never part of the first configuration: they follow as one optional update.
     let screen_words =
         session_id.and_then(|session| ScreenWordsUpdate::for_session(&session, profile));
+    let start_generation = slot(kind).generation();
     ACTIVE.fetch_add(1, Ordering::AcqRel);
     tauri::async_runtime::spawn(async move {
         let id = worker.id.clone();
@@ -279,6 +280,7 @@ pub fn start_live_stream(
                 stream_with_screen_words(socket, receiver, &id, &emit, setup, screen_words).await
             } => {
                 if let Err(code) = result {
+                    slot(kind).note_dictation_error(start_generation, &code);
                     let mut event = LiveEvent::status(&id, "error"); event.code = Some(code);
                     let _ = emit(event);
                 } else { let _ = emit(LiveEvent::status(&id, "closed")); }
@@ -995,6 +997,13 @@ impl SlotControl {
     fn note_dictation_ready(&mut self) {
         self.retry.reset();
     }
+
+    fn note_dictation_error(&mut self, generation: u64, code: &str) {
+        if generation == self.generation && !retryable(code) {
+            self.retry.stopped = true;
+            self.retry.not_before = None;
+        }
+    }
 }
 
 /// One pre-warmed slot per `StreamKind`. No audio is ever sent on an idle
@@ -1059,6 +1068,12 @@ impl<S> WarmSlot<S> {
     fn note_dictation_ready(&self) {
         if let Ok(mut control) = self.control.lock() {
             control.note_dictation_ready();
+        }
+    }
+
+    fn note_dictation_error(&self, generation: u64, code: &str) {
+        if let Ok(mut control) = self.control.lock() {
+            control.note_dictation_error(generation, code);
         }
     }
 
@@ -1273,7 +1288,7 @@ fn apply_wanted<S>(slots: &[WarmSlot<S>; 3], engines: &[String]) -> Result<[bool
 }
 
 /// The UI reports which stream kinds should be kept ready (for example
-/// `["today"]`, `["realtime-mini"]`, or `["today", "realtime-mini"]`). Any
+/// `["live"]`, `["realtime-mini"]`, or `["live", "realtime-mini"]`). Any
 /// kind no longer in the list is closed immediately.
 #[tauri::command]
 pub fn prewarm_live_stream(engines: Vec<String>) -> Result<(), String> {
@@ -1566,7 +1581,7 @@ mod tests {
 
         // Dictation A uses its captured "chat" profile regardless of the store's profile.
         let (kind_a, _worker_a, receiver_a, _cancel_a, context_a) =
-            prepare_live_start("stream-a".into(), "today", &state, || {
+            prepare_live_start("stream-a".into(), "live", &state, || {
                 store.stream_context_for_profile("chat")
             })
             .unwrap();
@@ -1574,7 +1589,7 @@ mod tests {
 
         // Before A connects, dictation B starts with its captured "assistant" profile.
         let (kind_b, _worker_b, receiver_b, _cancel_b, context_b) =
-            prepare_live_start("stream-b".into(), "today", &state, || {
+            prepare_live_start("stream-b".into(), "live", &state, || {
                 store.stream_context_for_profile("assistant")
             })
             .unwrap();
@@ -1642,7 +1657,7 @@ mod tests {
         // Invalid stream ids, unknown engines, and duplicate ids must not touch state.
         let mut touched = false;
         assert_eq!(
-            prepare_live_start("bad id!".into(), "today", &state, || {
+            prepare_live_start("bad id!".into(), "live", &state, || {
                 touched = true;
                 Default::default()
             })
@@ -1660,7 +1675,7 @@ mod tests {
             Some("live_request_rejected")
         );
         assert_eq!(
-            prepare_live_start("stream-a".into(), "today", &state, || {
+            prepare_live_start("stream-a".into(), "live", &state, || {
                 touched = true;
                 Default::default()
             })
@@ -1986,7 +2001,7 @@ mod tests {
 
         // Becoming wanted again resets a stopped/backed-off slot; staying wanted keeps it.
         let slots: [WarmSlot<()>; 3] = [WarmSlot::new(), WarmSlot::new(), WarmSlot::new()];
-        apply_wanted(&slots, &["today".into()]).unwrap();
+        apply_wanted(&slots, &["live".into()]).unwrap();
         let g1 = slots[StreamKind::Live.index()].try_begin_warm(t0).unwrap();
         assert_eq!(
             slots[StreamKind::Live.index()].finish_connect_err(g1, "live_model_unavailable", t0),
@@ -1996,14 +2011,55 @@ mod tests {
             .try_begin_warm(t0 + Duration::from_secs(3600))
             .is_none());
         // Still wanted: stays stopped.
-        apply_wanted(&slots, &["today".into()]).unwrap();
+        apply_wanted(&slots, &["live".into()]).unwrap();
         assert!(slots[StreamKind::Live.index()]
             .try_begin_warm(t0 + Duration::from_secs(3600))
             .is_none());
         // Turned off then wanted again: resets retry state.
         apply_wanted(&slots, &[]).unwrap();
-        apply_wanted(&slots, &["today".into()]).unwrap();
+        apply_wanted(&slots, &["live".into()]).unwrap();
         assert!(slots[StreamKind::Live.index()].try_begin_warm(t0).is_some());
+
+        // Permanently refusing a realtime model stops only that model's pre-warming
+        // (via connect or dictation error) and leaves the live stream's slot untouched.
+        for code in [
+            "live_model_unavailable",
+            "live_forbidden",
+            "live_unauthorized",
+        ] {
+            let pair: [WarmSlot<()>; 3] = [WarmSlot::new(), WarmSlot::new(), WarmSlot::new()];
+            apply_wanted(&pair, &["live".into(), "realtime-mini".into()]).unwrap();
+            let mini = &pair[StreamKind::RealtimeMini.index()];
+            let live = &pair[StreamKind::Live.index()];
+            let mg = mini.try_begin_warm(t0).unwrap();
+            assert_eq!(mini.finish_connect_err(mg, code, t0), None);
+            assert!(mini
+                .try_begin_warm(t0 + Duration::from_secs(86_400))
+                .is_none());
+            // Re-affirming the same wanted set keeps mini stopped.
+            apply_wanted(&pair, &["live".into(), "realtime-mini".into()]).unwrap();
+            assert!(mini
+                .try_begin_warm(t0 + Duration::from_secs(86_400))
+                .is_none());
+            // Live stream can still pre-warm normally.
+            assert!(live.try_begin_warm(t0).is_some());
+
+            // A dictation permanent error also stops pre-warming for its own generation only.
+            let pair2: [WarmSlot<()>; 3] = [WarmSlot::new(), WarmSlot::new(), WarmSlot::new()];
+            apply_wanted(&pair2, &["live".into(), "realtime-mini".into()]).unwrap();
+            let mini2 = &pair2[StreamKind::RealtimeMini.index()];
+            let live2 = &pair2[StreamKind::Live.index()];
+            let g_before = mini2.generation();
+            mini2.note_dictation_error(g_before, code);
+            assert!(mini2
+                .try_begin_warm(t0 + Duration::from_secs(86_400))
+                .is_none());
+            assert!(live2.try_begin_warm(t0).is_some());
+            // Key change bumps generation and clears the stop; stale error doesn't re-stop it.
+            mini2.bump_generation();
+            mini2.note_dictation_error(g_before, code);
+            assert!(mini2.try_begin_warm(t0).is_some());
+        }
     }
 
     #[test]
@@ -2354,12 +2410,16 @@ mod tests {
             StreamKind::Realtime.url(),
             "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1"
         );
-        assert_eq!(StreamKind::parse("today").unwrap(), StreamKind::Live);
+        assert_eq!(StreamKind::parse("live").unwrap(), StreamKind::Live);
         assert_eq!(
             StreamKind::parse("realtime-mini").unwrap(),
             StreamKind::RealtimeMini
         );
         assert_eq!(StreamKind::parse("realtime").unwrap(), StreamKind::Realtime);
+        assert_eq!(
+            StreamKind::parse("today").unwrap_err(),
+            "live_request_rejected"
+        );
         assert_eq!(
             StreamKind::parse("gpt-live-1.2").unwrap_err(),
             "live_request_rejected"
@@ -3012,14 +3072,14 @@ mod tests {
 
         // Unknown engine is rejected without changing any slot.
         assert_eq!(
-            apply_wanted(&slots, &["today".into(), "bogus".into()]).unwrap_err(),
+            apply_wanted(&slots, &["live".into(), "bogus".into()]).unwrap_err(),
             "live_request_rejected"
         );
         assert!(!slots[StreamKind::Live.index()]
             .wanted
             .load(Ordering::Acquire));
 
-        apply_wanted(&slots, &["today".into(), "realtime-mini".into()]).unwrap();
+        apply_wanted(&slots, &["live".into(), "realtime-mini".into()]).unwrap();
         let live_gen = slots[StreamKind::Live.index()].generation();
         let mini_gen = slots[StreamKind::RealtimeMini.index()].generation();
         let (live_client, _live_server) = sockets().await;
@@ -3028,7 +3088,7 @@ mod tests {
         let mini_keeper = put(StreamKind::RealtimeMini, mini_gen, mini_client);
 
         // Switching from realtime-mini to realtime (with showWords on) keeps Live warm and drops mini.
-        let wanted = apply_wanted(&slots, &["today".into(), "realtime".into()]).unwrap();
+        let wanted = apply_wanted(&slots, &["live".into(), "realtime".into()]).unwrap();
         assert_eq!(wanted, [true, false, true]);
         assert_eq!(mini_keeper.await.unwrap(), Kept::Dropped);
         assert!(!slots[StreamKind::RealtimeMini.index()].available());
@@ -3424,6 +3484,7 @@ mod tests {
             parse_probe_engine(Some("realtime")).unwrap(),
             StreamKind::Realtime
         );
+        assert!(parse_probe_engine(Some("live")).is_err());
         assert!(parse_probe_engine(Some("today")).is_err());
         assert!(parse_probe_engine(Some("bogus")).is_err());
 
@@ -4348,7 +4409,7 @@ mod tests {
                     "engine": match kind {
                         StreamKind::RealtimeMini => "realtime-mini",
                         StreamKind::Realtime => "realtime",
-                        StreamKind::Live => "today",
+                        StreamKind::Live => "live",
                     },
                     "audioSeconds": pcm.len() as f64 / PROBE_BYTES_PER_SEC as f64,
                     "finishToCompletedMs": outcome.finish_to_completed_ms,

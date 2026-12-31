@@ -5,24 +5,24 @@ import { useApp } from "../useApp.ts";
 
 const models: readonly { value: Engine; name: string; hint: string }[] = [
   {
-    value: "today",
-    name: "Today's models",
-    hint: "Live words, then a clean-up when needed. About 1.8¢ a minute.",
-  },
-  {
     value: "realtime-mini",
     name: "GPT Realtime 2.1 mini",
-    hint: "Writes the final text in one step. About 2.4¢ a minute with live words, 0.7¢ without.",
+    hint: "Default. Writes the final text in one step. About 2.4¢ a minute with live words, 0.7¢ without.",
   },
   {
     value: "realtime",
     name: "GPT Realtime 2.1",
     hint: "The same with the bigger model. About 5¢ a minute with live words, 3.3¢ without.",
   },
+  {
+    value: "live",
+    name: "Live model and clean-up",
+    hint: "The earlier default: live words, then a clean-up when needed. About 1.8¢ a minute.",
+  },
 ];
 
 const modelName: Record<Engine, string> = {
-  today: "Today's models",
+  live: "Live model and clean-up",
   "realtime-mini": "GPT Realtime 2.1 mini",
   realtime: "GPT Realtime 2.1",
 };
@@ -30,7 +30,7 @@ const modelName: Record<Engine, string> = {
 export function Dev() {
   const app = useApp();
   const groupId = useId();
-  const { engine, showWords, tidy } = app.preferences;
+  const { check, engine, showWords, tidy } = app.preferences;
   const { recent } = app.dictations;
   const screenWords = app.lastScreenWords;
   return (
@@ -67,20 +67,30 @@ export function Dev() {
                 );
               })}
             </div>
-            {!tidy ? (
-              <p className="problem" role="status">
-                Tidy up what I say is off, so today's models are used until it
-                is on.
-              </p>
-            ) : (
-              engine !== "today" &&
-              !showWords && (
+            {engine !== "live" &&
+              (!tidy && check === "always" ? (
                 <p className="problem" role="status">
-                  Show words while I talk is off, so noise without speech can
-                  turn into made-up text.
+                  Tidy up what I say is off and Double-check the full recording
+                  is set to Always, so the full recording is used instead.
                 </p>
-              )
-            )}
+              ) : !tidy ? (
+                <p className="problem" role="status">
+                  Tidy up what I say is off, so the live model is used until it
+                  is on.
+                </p>
+              ) : check === "always" ? (
+                <p className="problem" role="status">
+                  Double-check the full recording is set to Always, so the full
+                  recording is used instead.
+                </p>
+              ) : (
+                !showWords && (
+                  <p className="problem" role="status">
+                    Show words while I talk is off, so noise without speech can
+                    turn into made-up text.
+                  </p>
+                )
+              ))}
           </>
         }
       />
@@ -96,7 +106,7 @@ export function Dev() {
             <ul className="rows">
               {recent.map((item, index) => {
                 const notes: string[] = [];
-                if (item.fallback) notes.push("fell back to today's models");
+                if (item.fallback) notes.push("fell back to the live model");
                 if (item.tidied) notes.push("tidied");
                 const label =
                   notes.length > 0

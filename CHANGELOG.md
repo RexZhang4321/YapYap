@@ -10,6 +10,11 @@ All notable changes to YapYap are recorded here. The format follows [Keep a Chan
 - Recognises AI coding assistants (T3 Code, ChatGPT, Codex, Claude Desktop, Antigravity, Grok Bot) and more code editors and terminals (VSCodium, Kiro, Neovide, Arduino IDE, Tabby, Hyper) when **Match the app I'm in** is on.
 - Sends a built-in list of common programming terms as transcription spelling hints in code editors, terminals and coding assistants. Your own vocabulary always comes first.
 
+### Changed
+
+- **Faster, more accurate dictation by default (`gpt-realtime-2.1-mini`).** With **Tidy up what I say** on and **Double-check the full recording** not set to **Always**, YapYap now uses `gpt-realtime-2.1-mini` to write the final tidied text in one step, alongside live words while you talk (which also keep background noise from turning into words and act as an immediate fallback if your API key can't reach the realtime model). In tests with a synthetic voice on one PC (not tried with a real voice yet), typical wait after letting go dropped from **0.96 s** to **0.54 s**, terms/names/numbers got right rose from **43 of 60** to **54 of 58**, and unusual words with on-screen hints rose from **34 of 48** to **43 of 48**. Estimated OpenAI API cost changes from about **1.8¢ a minute** before to about **2.4¢ a minute** with **Show words while I talk** on, or about **0.7¢ a minute** with it off.
+- Setting **Double-check the full recording** to **Always** (or turning **Tidy up what I say** off) uses the full-recording / live-model route instead of the realtime model. Updated the hints in **Settings › Dictation** to match.
+
 ### Fixed
 
 - Each dictation now checks the app in front once and keeps that same app context across live words, full-recording uploads, retries and cleanup, instead of picking up the previous or next dictation's app when switching quickly. Turning **Match the app I'm in** off also takes effect right away for retries and cleanup.

@@ -22,10 +22,6 @@ test("Dev tab appears last in dev builds, persists speech model, warns when Tidy
   ]);
 
   await button(page, "Dev").click();
-  const today = page.getByRole("radio", {
-    name: "Today's models",
-    exact: true,
-  });
   const mini = page.getByRole("radio", {
     name: "GPT Realtime 2.1 mini",
     exact: true,
@@ -34,19 +30,27 @@ test("Dev tab appears last in dev builds, persists speech model, warns when Tidy
     name: "GPT Realtime 2.1",
     exact: true,
   });
-  await expect(today).toBeChecked();
+  const live = page.getByRole("radio", {
+    name: "Live model and clean-up",
+    exact: true,
+  });
+  await expect(mini).toBeChecked();
   await expect(
     page.getByText("Nothing yet since YapYap opened."),
   ).toBeVisible();
 
-  await mini.check();
-  await expect(mini).toBeChecked();
-  expect((await stored(page)).engine).toBe("realtime-mini");
+  await live.check();
+  await expect(live).toBeChecked();
+  expect((await stored(page)).engine).toBe("live");
 
   await page.reload();
   await button(page, "Settings").click();
   await button(page, "Dev").click();
+  await expect(live).toBeChecked();
+
+  await mini.check();
   await expect(mini).toBeChecked();
+  expect((await stored(page)).engine).toBe("realtime-mini");
 
   // Dictate with GPT Realtime 2.1 mini (self-correction triggers tidying).
   await button(page, "Back").click();
@@ -58,7 +62,7 @@ test("Dev tab appears last in dev builds, persists speech model, warns when Tidy
     tidied: "Second secret.",
   });
 
-  // Dictate again with realtime failing so it falls back to today's models.
+  // Dictate again with realtime failing so it falls back to the live model.
   await page.evaluate(() => {
     fake.realtimeError = "live_disconnected";
     fake.said = "Another private phrase.";
@@ -89,7 +93,7 @@ test("Dev tab appears last in dev builds, persists speech model, warns when Tidy
   await expect(rows.nth(0)).toContainText("GPT Realtime 2.1 mini");
   await expect(rows.nth(0)).not.toContainText("tidied");
   await expect(rows.nth(1)).toContainText("GPT Realtime 2.1 mini");
-  await expect(rows.nth(1)).toContainText("fell back to today's models");
+  await expect(rows.nth(1)).toContainText("fell back to the live model");
   await expect(rows.nth(2)).toContainText("GPT Realtime 2.1 mini");
   await expect(rows.nth(2)).toContainText("tidied");
   const panelText = await page.locator("main.panel").innerText();
@@ -106,17 +110,35 @@ test("Dev tab appears last in dev builds, persists speech model, warns when Tidy
     ),
   ).toBeVisible();
 
-  // Switching Today's models hides the live-words-off note.
-  await today.check();
+  // Switching to Live model and clean-up hides the live-words-off note.
+  await live.check();
   await expect(page.getByText(/noise without speech/)).toHaveCount(0);
   await full.check();
   await expect(page.getByText(/noise without speech/)).toBeVisible();
 
-  // Switching Tidy up what I say off as well shows only the tidying note.
+  // Switching Double-check to Always shows the Always note instead of the noise note.
+  await button(page, "Dictation").click();
+  await button(page, "Always").click();
+  await button(page, "Dev").click();
+  await expect(
+    page.getByText(/Double-check the full recording is set to Always/),
+  ).toBeVisible();
+  await expect(page.getByText(/noise without speech/)).toHaveCount(0);
+
+  // Switching Tidy up what I say off with Always on mentions both; with When needed, only Tidy up.
   await button(page, "Dictation").click();
   await page.getByRole("switch", { name: "Tidy up what I say" }).click();
   await button(page, "Dev").click();
   await expect(page.getByText(/Tidy up what I say is off/)).toBeVisible();
+  await expect(page.getByText(/Always/)).toBeVisible();
+  await button(page, "Dictation").click();
+  await button(page, "When needed").click();
+  await button(page, "Dev").click();
+  await expect(
+    page.getByText(
+      "Tidy up what I say is off, so the live model is used until it is on.",
+    ),
+  ).toBeVisible();
   await expect(page.getByText(/noise without speech/)).toHaveCount(0);
   expect((await stored(page)).engine).toBe("realtime");
 

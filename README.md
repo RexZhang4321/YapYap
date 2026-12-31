@@ -35,7 +35,7 @@ Hold your shortcut, talk, let go. Your words appear where your cursor is.
 ## Why YapYap
 
 - **Bring your own key.** Audio goes straight to OpenAI. There is no dictation backend in between, and no analytics.
-- **Fast.** Live words show up in a small overlay while you talk, and the final text is usually there a moment after you let go. If the live words look incomplete, YapYap transcribes the full recording. You can also have it do that always, or never.
+- **Fast.** Live words show up in a small overlay while you talk, and `gpt-realtime-2.1-mini` writes the final tidied text right after you let go. If it misses or fails, YapYap falls back to the live words or transcribes the full recording. You can also transcribe the full recording always, or never.
 - **Tidied up, not rewritten.** An optional light pass drops filler words and fixes punctuation. Numbers, identifiers, URLs and filenames are left as you said them.
 - **Learns your words.** Add names and terms YapYap should get right, or just fix a word it misheard. After the same fix twice, it corrects that word by itself.
 - **Your words aren't lost.** If OpenAI can't be reached or a paste isn't possible, YapYap keeps the recording and the words in memory until you've used them. The shortcut keeps working meanwhile.
@@ -46,15 +46,17 @@ Hold your shortcut, talk, let go. Your words appear where your cursor is.
 
 ```mermaid
 flowchart LR
-    A[🎙️ Hold shortcut<br/>record in memory] --> B[gpt-live-transcribe<br/>words while you talk]
-    B -->|complete| D[gpt-6-luna<br/>tidy up, if needed]
-    B -->|incomplete,<br/>or always| C[gpt-transcribe<br/>the full recording]
+    A["🎙️ Hold shortcut<br/>record in memory"] --> R["gpt-realtime-2.1-mini<br/>final tidied text"]
+    A --> B["gpt-live-transcribe<br/>words while you talk"]
+    R -->|done| D["gpt-6-luna<br/>tidy up, if needed"]
+    R -.->|fallback| B
+    B -->|fallback, or<br/>Always double-check| C["gpt-transcribe<br/>the full recording"]
     C --> D
-    D --> E[Guarded paste<br/>at the cursor]
+    D --> E["Guarded paste<br/>at the cursor"]
 ```
 
 When they disagree, YapYap trusts them in this order:
-**original audio › final transcript › tidied transcript › live words while you talk**.
+**original audio › full-recording transcript › single-step realtime reply › tidied transcript › live words while you talk**.
 Unfinished live words are never pasted. You choose what runs in **Settings › Dictation**.
 
 ## Platforms
@@ -100,11 +102,12 @@ YapYap updates itself. Each time it opens, it checks for a new version and, if t
 
 YapYap is free. OpenAI bills your API account directly for each dictation:
 
-- streaming transcription while you talk. It is left out only when **Show words while I talk** is off and **Double-check the full recording** is set to **Always**;
-- a transcription of the full recording, always, only when needed, or never, depending on **Double-check the full recording**;
-- a short text request, when **Tidy up what I say** is on and the words need it.
+- single-step streaming dictation (`gpt-realtime-2.1-mini`, when **Tidy up what I say** is on and **Double-check the full recording** isn't **Always**);
+- live streaming words while you talk (`gpt-live-transcribe`), when **Show words while I talk** is on, or when **Tidy up what I say** is off and **Double-check the full recording** isn't **Always**;
+- a transcription of the full recording (`gpt-transcribe`), always, only when needed, or never, depending on **Double-check the full recording**;
+- a short text request (`gpt-6-luna`), when **Tidy up what I say** is on and a self-correction phrase remains (or on the live/full-recording route when the words need it).
 
-All of these are under **Settings › Dictation**. See [OpenAI pricing](https://developers.openai.com/api/docs/pricing) for current rates, and consider setting a usage limit in your OpenAI account.
+In synthetic-voice tests on one PC (not tried with a real voice yet), the default costs about 2.4¢ a minute with **Show words while I talk** on, or about 0.7¢ a minute with it off. All of these are under **Settings › Dictation**. See [OpenAI pricing](https://developers.openai.com/api/docs/pricing) for current rates, and consider setting a usage limit in your OpenAI account.
 
 ## Develop
 

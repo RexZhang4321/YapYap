@@ -18,7 +18,7 @@ const screens = {
   "nothing said yet": {},
   "some words": {
     async act(page) {
-      await say(page, "um it went out on Tuesday", {
+      await say(page, "It went out Monday, no wait, Tuesday.", {
         tidied: "It went out on Tuesday.",
       });
       await say(page, long);

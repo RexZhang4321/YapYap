@@ -20,7 +20,7 @@ test("settings are the same after storing and reading them", () => {
     showWords: false,
     tidy: false,
     check: "never",
-    engine: "today",
+    engine: "realtime-mini",
     microphone: "Desk microphone",
     welcomed: true,
   };
@@ -30,17 +30,29 @@ test("settings are the same after storing and reading them", () => {
   assert.equal(stored.browserMicrophone, "");
 });
 
-test("speech model engine round-trips in a dev build and is forced to today outside one", () => {
-  for (const engine of ["today", "realtime-mini", "realtime"]) {
+test("speech model engine defaults to realtime-mini, migrates today, and is forced outside dev builds", () => {
+  assert.equal(defaultPreferences.engine, "realtime-mini");
+  for (const engine of ["live", "realtime-mini", "realtime"]) {
     const raw = writePreferences({ ...defaultPreferences, engine });
     assert.equal(readPreferences(raw, false, true).preferences.engine, engine);
-    assert.equal(readPreferences(raw, false, false).preferences.engine, "today");
-    assert.equal(readPreferences(raw).preferences.engine, "today");
+    assert.equal(
+      readPreferences(raw, false, false).preferences.engine,
+      "realtime-mini",
+    );
+    assert.equal(readPreferences(raw).preferences.engine, "realtime-mini");
   }
-  assert.equal(
-    readPreferences(JSON.stringify({ engine: "gpt-live-1.2" }), false, true).preferences.engine,
-    "today",
-  );
+  // Earlier stored "today" and any unknown value map to the new default in both build kinds.
+  for (const stored of ["today", "gpt-live-1.2", "", 42, null]) {
+    const raw = JSON.stringify({ engine: stored });
+    assert.equal(
+      readPreferences(raw, false, true).preferences.engine,
+      "realtime-mini",
+    );
+    assert.equal(
+      readPreferences(raw, false, false).preferences.engine,
+      "realtime-mini",
+    );
+  }
 });
 
 test("settings from version 0.2 keep their meaning", () => {

@@ -56,8 +56,10 @@
       name ?? fake.shortcuts.find((other) => !other.endsWith("Escape"));
     shortcuts.get(shortcut)?.onmessage({ shortcut, state });
   }
-  const send = (event) =>
-    live?.events.onmessage({ streamId: live.streamId, ...event });
+  const send = (event, streamId) => {
+    const target = (streamId && streams.get(streamId)) || live;
+    target?.events.onmessage({ streamId: target.streamId, ...event });
+  };
 
   /** What each command answers. Throwing a code makes it fail with that code. */
   const answers = {
@@ -116,17 +118,17 @@
     },
     download_recording: () => "C:\\Downloads\\YapYap recording.wav",
 
-    start_live_stream({ streamId, events, engine = "today" }) {
+    start_live_stream({ streamId, events, engine = "live" }) {
       const entry = { streamId, events, engine };
       streams.set(streamId, entry);
-      if (engine === "today" || !live) live = entry;
+      if (engine === "live" || !live) live = entry;
       later(() => events.onmessage({ streamId, kind: "ready", warm: true }));
     },
     finish_live_stream({ streamId } = {}) {
       const entry = (streamId && streams.get(streamId)) || live;
       if (!entry) return;
       later(() => {
-        if (entry.engine !== "today" && fake.realtimeError) {
+        if (entry.engine !== "live" && fake.realtimeError) {
           entry.events.onmessage({
             streamId: entry.streamId,
             kind: "error",
@@ -135,13 +137,13 @@
           return;
         }
         const text =
-          entry.engine !== "today" && fake.realtimeSaid !== null
+          entry.engine !== "live" && fake.realtimeSaid !== null
             ? fake.realtimeSaid
             : fake.said;
         entry.events.onmessage({
           streamId: entry.streamId,
           kind: "completed",
-          itemId: entry.engine === "today" ? "words" : "response",
+          itemId: entry.engine === "live" ? "words" : "response",
           text,
         });
         entry.events.onmessage({ streamId: entry.streamId, kind: "closed" });
@@ -298,7 +300,7 @@
     },
     /** Live words, or anything else a connection can say. */
     words: (text) => send({ kind: "delta", itemId: "words", text }),
-    live: (event) => send(event),
+    live: (event, streamId) => send(event, streamId),
     microphoneEnds: (reason) =>
       capture?.events.onmessage({ type: "ended", reason }),
   };

@@ -68,8 +68,10 @@ export async function say(page, words, { tidied = null, seconds = 1 } = {}) {
 /** A recording OpenAI doesn't turn into words, for this reason. */
 export async function fail(page, code, seconds = 6) {
   await page.evaluate((reason) => {
-    fake.answer("finish_live_stream", () =>
-      setTimeout(() => fake.live({ kind: "error", code: "live_disconnected" })),
+    fake.answer("finish_live_stream", ({ streamId } = {}) =>
+      setTimeout(() =>
+        fake.live({ kind: "error", code: "live_disconnected" }, streamId),
+      ),
     );
     fake.refuse("transcribe_recording", reason);
   }, code);
