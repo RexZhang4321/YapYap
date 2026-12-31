@@ -368,7 +368,7 @@ native conflict helpers were removed. Insertion and the full pipeline remain ope
 - **Evidence (synthetic voice benchmark on one PC):**
   - Typical post-release wait: **0.96 s** today (`gpt-live-transcribe` + conditional `gpt-6-luna`), **0.54 s** `gpt-realtime-2.1-mini`, **0.69 s** `gpt-realtime-2.1`, and **7.85 s** `gpt-live-1.2` (which is why `gpt-live-1.2` is not offered).
   - Estimated cost per minute: **$0.018** today, **$0.007** `gpt-realtime-2.1-mini` (audio-only, or ~$0.024 alongside live words), **$0.033** `gpt-realtime-2.1` (audio-only, or ~$0.050 alongside live words), and **$0.101** `gpt-live-1.2`.
-  - Self-corrections: `gpt-realtime-2.1-mini` kept retracted words in **3 of 10** self-correction runs, so after a realtime reply YapYap still runs `gpt-6-luna` when `decideCleanup(text).reason === "self_correction"` (and skips it for other reasons).
+  - Self-corrections: `gpt-realtime-2.1-mini` kept retracted words in **3 of 9** self-correction runs, so after a realtime reply YapYap still runs `gpt-6-luna` when `decideCleanup(text).reason === "self_correction"` (and skips it for other reasons).
   - Non-speech hallucinations: in repeated real-API runs on 2 s of synthetic low noise and clicks, both realtime models occasionally invented text despite the `[no speech]` instruction (1 word from mini; 15–19 words from `gpt-realtime-2.1`), so when **Show words while I talk** is on, a realtime reply is accepted only if `gpt-live-transcribe` also heard speech.
 - **Why dev-only first:** A synthetic-voice benchmark on one PC shows clear latency and cost trade-offs, but real microphone audio, live-preview pairing, fallback reliability, and perceived quality need daily-driver feel in YapYap Dev before changing the released app's models or UX.
 - **Revisit when:** Daily use in YapYap Dev settles whether one of the realtime models should graduate into the released app or remain behind a setting.
@@ -385,6 +385,6 @@ native conflict helpers were removed. Insertion and the full pipeline remain ope
   - Unusual words with on-screen hints right: **34 of 48** before, **43 of 48** now.
   - Estimated cost per minute: about **1.8¢** before; about **2.4¢** now with **Show words while I talk** on, or about **0.7¢** with it off.
   - Instruction-following guard: **0 of 88** dictated questions or commands were answered instead of written down.
-  - Self-corrections: `gpt-realtime-2.1-mini` kept a retracted word in **3 of 10** self-correction runs, so `gpt-6-luna` still runs when `decideCleanup(text).reason === "self_correction"`.
+  - Self-corrections: `gpt-realtime-2.1-mini` kept a retracted word in **3 of 9** self-correction runs (counted without the extra `gpt-6-luna` step), so `gpt-6-luna` still runs when `decideCleanup(text).reason === "self_correction"`. On the three sentences that were run on both, the earlier pipeline kept the retracted word in **2 of 6** runs and mini in **2 of 5**, so there is no measured difference.
   - Non-speech hallucinations: on noise without speech `gpt-realtime-2.1-mini` once invented one word, which the live-words stream catches when **Show words while I talk** is on.
 - **Revisit when:** Real-voice daily use shows realtime stalls, or real-voice daily use or pricing/model updates show regressions in latency, accuracy, hallucination rate, or cost.

@@ -107,7 +107,7 @@ YapYap is free. OpenAI bills your API account directly for each dictation:
 - a transcription of the full recording (`gpt-transcribe`), always, only when needed, or never, depending on **Double-check the full recording**;
 - a short text request (`gpt-6-luna`), when **Tidy up what I say** is on and a self-correction phrase remains (or on the live/full-recording route when the words need it).
 
-In synthetic-voice tests on one PC (not tried with a real voice yet), the default costs about 2.4¢ a minute with **Show words while I talk** on, or about 0.7¢ a minute with it off. All of these are under **Settings › Dictation**. See [OpenAI pricing](https://developers.openai.com/api/docs/pricing) for current rates, and consider setting a usage limit in your OpenAI account.
+In synthetic-voice tests on one PC, the default costs about 2.4¢ a minute with **Show words while I talk** on, or about 0.7¢ a minute with it off. All of these are under **Settings › Dictation**. See [OpenAI pricing](https://developers.openai.com/api/docs/pricing) for current rates, and consider setting a usage limit in your OpenAI account.
 
 ## Develop
 
