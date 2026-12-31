@@ -10,15 +10,15 @@ Your words arrive sooner, and more names and technical terms come out right. You
 
 ### Added
 
-- **Use words on my screen**, on by default. When you start dictating, YapYap reads the text in the window you're in, on your device, and sends up to 40 unusual single words from it, such as names and file names, to OpenAI as spelling hints. The rest of the text stays on your device. YapYap skips password fields and leaves out anything that looks like a password, key or email address, but it can't recognise every one. Turn it off in **Settings › Dictation**.
-- **Programming terms.** In code editors, terminals and AI coding assistants, YapYap also sends a built-in list of common programming terms as spelling hints. Your own vocabulary always comes first.
-- **Match the app I'm in** now recognises AI coding assistants (T3 Code, ChatGPT, Codex, Claude Desktop, Antigravity, Grok Bot) and more code editors and terminals (VSCodium, Kiro, Neovide, Arduino IDE, Tabby, Hyper).
+- **Use words on my screen**, on by default. When you start dictating, YapYap reads the text in the window you're in, on your device, and sends up to 40 unusual single words from it, such as names and file names, to OpenAI as spelling hints. The rest of the text stays on your device. YapYap skips password fields and password managers, and leaves out anything that looks like a password, key or email address, but it can't recognise every one. Turn it off in **Settings › Dictation**.
+- **Programming terms.** With **Match the app I'm in** on, YapYap also sends a built-in list of common programming terms as spelling hints in code editors, terminals and AI coding assistants. Your own vocabulary always comes first.
+- **Match the app I'm in** now recognises AI coding assistants (T3 Code, ChatGPT, Codex, Claude Desktop, Antigravity, and Grok Bot on the Mac) and more code editors and terminals (VSCodium, Kiro, Neovide, Arduino IDE, Tabby, Hyper).
 
 ### Changed
 
 - **Faster, and better with names and terms.** `gpt-realtime-2.1-mini` now writes the final, tidied text in one step. In tests with a synthetic voice on one PC, the typical wait after letting go went from 0.96 to 0.54 seconds, and 54 of 58 names, numbers and terms came out right, compared with 43 of 60 before. You still see live words while you talk, and YapYap uses them if the new model fails.
 - **The cost per minute changes.** By our estimate, it goes from about 1.8¢ to about 2.4¢ with **Show words while I talk** on, or to about 0.7¢ with it off.
-- With **Tidy up what I say** off, or **Double-check the full recording** set to **Always**, YapYap uses the same models as before. The hints in **Settings › Dictation** say so.
+- With **Tidy up what I say** off, or **Double-check the full recording** set to **Always**, YapYap uses the same models as before.
 
 ### Fixed
 
