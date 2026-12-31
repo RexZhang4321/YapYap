@@ -14,8 +14,8 @@ export class Timings {
   /** From letting go to the paste. Null when nothing was pasted. */
   total: number | null = null;
   /** Which speech engine was chosen for this dictation. */
-  engine: Engine = "today";
-  /** Whether a realtime choice fell back to today's models. */
+  engine: Engine = "live";
+  /** Whether a realtime choice fell back to the live model. */
   fallback = false;
   /** Whether clean-up returned usable text that was used. */
   tidied = false;

@@ -73,7 +73,7 @@ export class LiveTranscription {
     private readonly changed: () => void,
     private readonly clock: Clock = systemClock,
     profile: Promise<string> = Promise.resolve("general"),
-    readonly engine: Engine = "today",
+    readonly engine: Engine = "live",
     newId: () => string = () => crypto.randomUUID(),
     private readonly sessionId?: string,
   ) {

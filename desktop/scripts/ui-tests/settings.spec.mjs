@@ -164,9 +164,19 @@ test("switches have names, work from the keyboard and are remembered", async ({
     await expect(control).not.toBeChecked();
     expect((await stored(page))[key]).toBe(false);
   }
+  await expect(
+    page.getByText("Also keeps background noise from turning into words."),
+  ).toBeVisible();
+  await expect(
+    page.getByText("Only when the first result is missing or fails."),
+  ).toBeVisible();
+  await button(page, "Never").click();
+  await expect(
+    page.getByText("Fastest. Skips the full recording."),
+  ).toBeVisible();
   await button(page, "Always").click();
   await expect(
-    page.getByText("Most accurate, and a little slower."),
+    page.getByText("Transcribes the full recording every time. A little slower."),
   ).toBeVisible();
   await page.reload();
   await button(page, "Settings").click();
@@ -350,6 +360,42 @@ test("the menus open Settings", async ({ page }) => {
   await expect(page.getByRole("heading", { name: "Settings" })).toBeVisible();
   await expect(button(page, "General")).toHaveAttribute("aria-current", "page");
   await expect(button(page, "Dev")).toHaveCount(0);
+});
+
+test("production Settings omits Dev tab and ignores stored realtime engine override", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    localStorage.setItem(
+      "com.jingxuan-zhang.yapyap/preferences",
+      JSON.stringify({ welcomed: true, engine: "realtime" }),
+    );
+  });
+  await open(page);
+  await button(page, "Settings").click();
+  await expect(page.locator("nav button")).toHaveText([
+    "General",
+    "Dictation",
+    "Vocabulary",
+    "Advanced",
+  ]);
+  await button(page, "Back").click();
+  await say(page, "Production stays on mini.");
+  const { started, prewarmed } = await page.evaluate(() => ({
+    started: fake.calls
+      .filter((call) => call.command === "start_live_stream")
+      .map((call) => call.args.engine)
+      .sort(),
+    prewarmed: fake.calls
+      .filter((call) => call.command === "prewarm_live_stream")
+      .flatMap((call) => call.args.engines),
+  }));
+  expect(started).toEqual(["live", "realtime-mini"]);
+  expect(prewarmed).not.toContain("realtime");
+  await button(page, "Settings").click();
+  await button(page, "Dictation").click();
+  await page.getByRole("switch", { name: "Show words while I talk" }).click();
+  expect((await stored(page)).engine).toBe("realtime-mini");
 });
 
 test("Use words on my screen defaults on, toggles independently, and is explained in What YapYap sends to OpenAI", async ({

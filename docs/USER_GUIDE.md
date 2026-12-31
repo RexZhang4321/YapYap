@@ -73,12 +73,12 @@ Recordings and words exist only in memory. If you quit with something unfinished
 
 ### Dictation
 
-- **Show words while I talk** — the live words in the bar.
-- **Tidy up what I say** — fixes punctuation, drops "um" and repeated words, and keeps only the corrected version when you correct yourself. Numbers, names, links and file names stay as you said them. YapYap skips this step when the words already read well.
+- **Show words while I talk** — the live words in the bar while you speak. Also keeps background noise from turning into words.
+- **Tidy up what I say** — fixes punctuation, drops "um" and repeated words, and keeps only the corrected version when you correct yourself. Numbers, names, links and file names stay as you said them. When this is off, YapYap uses the live words as they are.
 - **Double-check the full recording** — sends the whole recording once more after you let go:
-  - **Never** is the fastest. If the live words fail, the recording is kept, and **Try again** sends it.
-  - **When needed** does it only if the live words fail or look incomplete.
-  - **Always** is the most accurate, and a little slower.
+  - **Never** — fastest. Skips the full recording. If the first result fails, the recording is kept, and **Try again** sends it.
+  - **When needed** — only when the first result is missing or fails.
+  - **Always** — transcribes the full recording every time. A little slower.
 - **Match the app I'm in** — casual in chat, exact in code. OpenAI is told only the kind of app (code editor, terminal, coding assistant, chat, email or document), never its name or window title. In code editors, terminals and coding assistants, YapYap also sends a built-in list of common programming terms after your own vocabulary and any on-screen words.
 - **Use words on my screen** — on by default, and separate from **Match the app I'm in**. When you start dictating, YapYap reads the text in the window you're in, on your device, and picks up to 40 unusual single words (names, identifiers, file names, acronyms) to send to OpenAI as spelling hints. The rest of the text stays on your device. In text that isn't English it picks less: mostly identifiers, file names and acronyms. It skips browser tabs, address bars and toolbars, password fields, password managers and other private apps, and YapYap itself. YapYap leaves out anything that looks like a password, key or email address, but it can't recognise every one. The words are kept in memory for that dictation only, and dropped when it's done, when a retry succeeds or when you discard it. Turning the switch off stops running reads and drops the words. On a Mac it works only if Accessibility is already allowed, and it never asks. Some apps built with Chromium or Electron keep accessibility on until restarted, which may use a little more memory. On a Mac, YapYap also turns it on to find the text box to paste into, even with this switch off.
 

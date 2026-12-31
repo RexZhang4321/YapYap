@@ -57,6 +57,7 @@ test("the keys on screen work like the real ones, by mouse and by keyboard", asy
   await keys.hover();
   await page.mouse.down();
   await expect(page.getByText("Listening…")).toBeVisible();
+  await page.evaluate(() => fake.hear(0.1));
   // Moving away while talking doesn't end it.
   await page.mouse.move(300, 600);
   await page.waitForTimeout(400);
@@ -67,6 +68,7 @@ test("the keys on screen work like the real ones, by mouse and by keyboard", asy
   await keys.focus();
   await page.keyboard.down("Space");
   await expect(page.getByText("Listening…")).toBeVisible();
+  await page.evaluate(() => fake.hear(0.1));
   await page.waitForTimeout(400);
   await page.keyboard.up("Space");
   await expect.poll(() => page.evaluate(() => fake.pasted.length)).toBe(2);
@@ -248,16 +250,17 @@ test("words can be copied, unfolded and compared with what was said", async ({
 }) => {
   await open(page);
   const long = "All of this was said in one go. ".repeat(20).trim();
-  await say(page, `um ${long}`, { tidied: long });
+  const original = `Draft, no wait, ${long}`;
+  await say(page, original, { tidied: long });
   const words = page.locator(".said p");
   const folded = (await words.boundingBox()).height;
   await button(page, "Show all").click();
   expect((await words.boundingBox()).height).toBeGreaterThan(folded * 2);
   await button(page, "Show original").click();
-  await expect(words).toHaveText(`um ${long}`);
+  await expect(words).toHaveText(original);
   await button(page, "Copy").click();
   await expect(button(page, "Copied")).toBeVisible();
-  expect(await page.evaluate(() => fake.copied)).toEqual([`um ${long}`]);
+  expect(await page.evaluate(() => fake.copied)).toEqual([original]);
   await expect(button(page, "Copy")).toBeVisible();
 });
 

@@ -6,7 +6,7 @@ import { FakeClock, settle } from "./fakes.mjs";
 function setup(
   overrides = {},
   profile = Promise.resolve("general"),
-  engine = "today",
+  engine = "live",
 ) {
   const calls = [];
   const clock = new FakeClock();
@@ -238,7 +238,7 @@ test("finishing before the app profile arrives still sends queued audio and retu
 });
 
 test("passes the selected engine through to provider.start", async () => {
-  for (const engine of ["today", "realtime-mini", "realtime"]) {
+  for (const engine of ["live", "realtime-mini", "realtime"]) {
     const s = setup({}, Promise.resolve("code"), engine);
     await settle();
     assert.deepEqual(s.calls, [["start", "one", "code", engine]]);

@@ -13,7 +13,10 @@ const panels: Record<Panel, { name: string; content: ReactNode }> = {
   dictation: { name: "Dictation", content: <DictationPanel /> },
   vocabulary: { name: "Vocabulary", content: <Vocabulary /> },
   advanced: { name: "Advanced", content: <Advanced /> },
-  dev: { name: "Dev", content: <Dev /> },
+  dev:
+    import.meta.env.MODE === "dev-build"
+      ? { name: "Dev", content: <Dev /> }
+      : { name: "", content: null },
 };
 
 export function Settings({ panel }: { panel: Panel }) {

@@ -2,7 +2,7 @@
 import * as platform from "#platform";
 import { devBuild } from "./build.ts";
 import { type Clock, pause, systemClock } from "./clock.ts";
-import { isKeyProblem } from "./dictation.ts";
+import { isKeyProblem, streamEngines } from "./dictation.ts";
 import { Dictations, type Entry } from "./dictations.ts";
 import { microphoneNotice, type Notice, pasteTestResult } from "./messages.ts";
 import type {
@@ -21,8 +21,8 @@ import {
   type Personalization,
 } from "./personalization.ts";
 import {
+  defaultPreferences,
   earlierUseKey,
-  type Engine,
   type Preferences,
   preferencesKey,
   readPreferences,
@@ -316,7 +316,7 @@ export class App {
   setPreferences(patch: Partial<Preferences>): void {
     const { talk } = this.preferences;
     const next = { ...this.preferences, ...patch };
-    if (!this.isDev) next.engine = "today";
+    if (!this.isDev) next.engine = defaultPreferences.engine;
     this.preferences = next;
     try {
       this.browser.storage.setItem(
@@ -536,18 +536,8 @@ export class App {
   /** Connections that stay ready before the shortcut is pressed. */
   private keepWarm() {
     if (this.key === "loading") return;
-    const { showWords, check, tidy, engine } = this.preferences;
     const ready = this.key === "saved" || this.key === "working";
-    const effective: Engine = tidy && engine !== "today" ? engine : "today";
-    const engines: Engine[] = [];
-    if (ready) {
-      if (effective === "today") {
-        if (showWords || check !== "always") engines.push("today");
-      } else {
-        if (showWords) engines.push("today");
-        engines.push(effective);
-      }
-    }
+    const engines = ready ? streamEngines(this.preferences) : [];
     const key = engines.join(",");
     if (key === this.warm) return;
     this.warm = key;

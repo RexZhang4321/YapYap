@@ -214,15 +214,15 @@ test("a connection is kept ready only while it's of use", async () => {
       .filter((call) => call.name === "live.prewarm")
       .map((call) => call.args[0]);
   const w = await open();
-  assert.deepEqual(asked(w), [["today"]]);
+  assert.deepEqual(asked(w), [["live", "realtime-mini"]]);
   await w.app.removeKey();
-  assert.deepEqual(asked(w), [["today"], []]);
+  assert.deepEqual(asked(w), [["live", "realtime-mini"], []]);
   const full = await open({
     preferences: { welcomed: true, check: "always", showWords: false },
   });
   assert.deepEqual(asked(full), [[]]);
   full.app.setPreferences({ showWords: true });
-  assert.deepEqual(asked(full), [[], ["today"]]);
+  assert.deepEqual(asked(full), [[], ["live"]]);
 });
 
 test("switching the Dev speech model prewarms only the needed kinds and is ignored outside dev builds", async () => {
@@ -235,30 +235,48 @@ test("switching the Dev speech model prewarms only the needed kinds and is ignor
       .map((call) => call.args[0]);
 
   const dev = await open({ dev: true });
-  assert.deepEqual(asked(dev), [["today"]]);
-  dev.app.setPreferences({ engine: "realtime-mini" });
-  assert.deepEqual(asked(dev).at(-1), ["today", "realtime-mini"]);
+  assert.equal(dev.app.preferences.engine, "realtime-mini");
+  assert.deepEqual(asked(dev), [["live", "realtime-mini"]]);
   dev.app.setPreferences({ engine: "realtime" });
-  assert.deepEqual(asked(dev).at(-1), ["today", "realtime"]);
+  assert.deepEqual(asked(dev).at(-1), ["live", "realtime"]);
   dev.app.setPreferences({ showWords: false });
   assert.deepEqual(asked(dev).at(-1), ["realtime"]);
   dev.app.setPreferences({ tidy: false });
-  assert.deepEqual(asked(dev).at(-1), ["today"]);
+  assert.deepEqual(asked(dev).at(-1), ["live"]);
   dev.app.setPreferences({ tidy: true });
   assert.deepEqual(asked(dev).at(-1), ["realtime"]);
+  dev.app.setPreferences({ check: "always" });
+  assert.deepEqual(asked(dev).at(-1), []);
+  dev.app.setPreferences({ showWords: true });
+  assert.deepEqual(asked(dev).at(-1), ["live"]);
+  dev.app.setPreferences({ check: "needed" });
+  assert.deepEqual(asked(dev).at(-1), ["live", "realtime"]);
+  dev.app.setPreferences({ engine: "live" });
+  assert.deepEqual(asked(dev).at(-1), ["live"]);
   await dev.app.removeKey();
   assert.deepEqual(asked(dev).at(-1), []);
 
-  const prod = await open({
-    dev: false,
-    preferences: { welcomed: true, engine: "realtime" },
-  });
-  assert.equal(prod.app.preferences.engine, "today");
-  assert.deepEqual(asked(prod), [["today"]]);
-  prod.app.setPreferences({ engine: "realtime-mini" });
-  assert.equal(prod.app.preferences.engine, "today");
-  prod.app.go("dev");
-  assert.equal(prod.app.screen, "home");
+  // Released builds always use realtime-mini, regardless of stored engine or setPreferences.
+  for (const storedEngine of ["live", "today", "realtime", "bogus"]) {
+    const prod = await open({
+      dev: false,
+      preferences: { welcomed: true, engine: storedEngine },
+    });
+    assert.equal(prod.app.preferences.engine, "realtime-mini");
+    assert.deepEqual(asked(prod), [["live", "realtime-mini"]]);
+    prod.app.setPreferences({ engine: "realtime" });
+    assert.equal(prod.app.preferences.engine, "realtime-mini");
+    prod.app.setPreferences({ engine: "live" });
+    assert.equal(prod.app.preferences.engine, "realtime-mini");
+    prod.app.setPreferences({ check: "always", showWords: false });
+    assert.deepEqual(asked(prod).at(-1), []);
+    prod.app.setPreferences({ showWords: true });
+    assert.deepEqual(asked(prod).at(-1), ["live"]);
+    prod.app.setPreferences({ check: "needed", tidy: false });
+    assert.deepEqual(asked(prod).at(-1), ["live"]);
+    prod.app.go("dev");
+    assert.equal(prod.app.screen, "home");
+  }
 });
 
 test("a shortcut another app has is reported, and the old one keeps working", async () => {
