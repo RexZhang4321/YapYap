@@ -74,7 +74,7 @@ Recordings and words exist only in memory. If you quit with something unfinished
 ### Dictation
 
 - **Show words while I talk** — the live words in the bar while you speak. Also keeps background noise from turning into words.
-- **Tidy up what I say** — fixes punctuation, drops "um" and repeated words, and keeps only the corrected version when you correct yourself. Numbers, names, links and file names stay as you said them. When this is off, YapYap uses the live words as they are.
+- **Tidy up what I say** — fixes punctuation, drops "um" and repeated words, and keeps only the corrected version when you correct yourself. Numbers, names, links and file names stay as you said them. When this is off, YapYap uses the live words as they are (or the full recording as transcribed, if **Double-check the full recording** is set to **Always**).
 - **Double-check the full recording** — sends the whole recording once more after you let go:
   - **Never** — fastest. Skips the full recording. If the first result fails, the recording is kept, and **Try again** sends it.
   - **When needed** — only when the first result is missing or fails.

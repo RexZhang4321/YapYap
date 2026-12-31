@@ -103,7 +103,7 @@ YapYap updates itself. Each time it opens, it checks for a new version and, if t
 YapYap is free. OpenAI bills your API account directly for each dictation:
 
 - single-step streaming dictation (`gpt-realtime-2.1-mini`, when **Tidy up what I say** is on and **Double-check the full recording** isn't **Always**);
-- live streaming words while you talk (`gpt-live-transcribe`), when **Show words while I talk** is on or **Tidy up what I say** is off;
+- live streaming words while you talk (`gpt-live-transcribe`), when **Show words while I talk** is on, or when **Tidy up what I say** is off and **Double-check the full recording** isn't **Always**;
 - a transcription of the full recording (`gpt-transcribe`), always, only when needed, or never, depending on **Double-check the full recording**;
 - a short text request (`gpt-6-luna`), when **Tidy up what I say** is on and a self-correction phrase remains (or on the live/full-recording route when the words need it).
 
