@@ -55,7 +55,7 @@ OS Hardware / Security / Accessibility        Overlay Webview (overlay.html)
 
 ---
 
-## 3. Compiled Models, Defaults & App Identities (v0.3.0)
+## 3. Compiled Models, Defaults & App Identities (v0.4.0)
 
 ### OpenAI Models (`desktop/src-tauri/src/models.rs`)
 

@@ -4,25 +4,30 @@ All notable changes to YapYap are recorded here. The format follows [Keep a Chan
 
 ## [Unreleased]
 
+## [0.4.0] — 2026-12-30
+
+Your words arrive sooner, and more names and technical terms come out right. Your settings, key and vocabulary carry over.
+
 ### Added
 
-- **Use words on my screen** (on by default under **Settings › Dictation**): when you start dictating, YapYap reads the text in the window you're in, on your device, and sends up to 40 unusual single words, such as names and file names, to OpenAI as spelling hints. The rest of the text stays on your device. YapYap leaves out anything that looks like a password, key or email address, but it can't recognise every one.
-- Recognises AI coding assistants (T3 Code, ChatGPT, Codex, Claude Desktop, Antigravity, Grok Bot) and more code editors and terminals (VSCodium, Kiro, Neovide, Arduino IDE, Tabby, Hyper) when **Match the app I'm in** is on.
-- Sends a built-in list of common programming terms as transcription spelling hints in code editors, terminals and coding assistants. Your own vocabulary always comes first.
+- **Use words on my screen**, on by default. When you start dictating, YapYap reads the text in the window you're in, on your device, and sends up to 40 unusual single words from it, such as names and file names, to OpenAI as spelling hints. The rest of the text stays on your device. YapYap skips password fields and leaves out anything that looks like a password, key or email address, but it can't recognise every one. Turn it off in **Settings › Dictation**.
+- **Programming terms.** In code editors, terminals and AI coding assistants, YapYap also sends a built-in list of common programming terms as spelling hints. Your own vocabulary always comes first.
+- **Match the app I'm in** now recognises AI coding assistants (T3 Code, ChatGPT, Codex, Claude Desktop, Antigravity, Grok Bot) and more code editors and terminals (VSCodium, Kiro, Neovide, Arduino IDE, Tabby, Hyper).
 
 ### Changed
 
-- **Faster, more accurate dictation by default (`gpt-realtime-2.1-mini`).** With **Tidy up what I say** on and **Double-check the full recording** not set to **Always**, YapYap now uses `gpt-realtime-2.1-mini` to write the final tidied text in one step, alongside live words while you talk (which also keep background noise from turning into words and act as an immediate fallback if your API key can't reach the realtime model). In tests with a synthetic voice on one PC (not tried with a real voice yet), typical wait after letting go dropped from **0.96 s** to **0.54 s**, terms/names/numbers got right rose from **43 of 60** to **54 of 58**, and unusual words with on-screen hints rose from **34 of 48** to **43 of 48**. Estimated OpenAI API cost changes from about **1.8¢ a minute** before to about **2.4¢ a minute** with **Show words while I talk** on, or about **0.7¢ a minute** with it off.
-- Setting **Double-check the full recording** to **Always** (or turning **Tidy up what I say** off) uses the full-recording / live-model route instead of the realtime model. Updated the hints in **Settings › Dictation** to match.
+- **Faster, and better with names and terms.** `gpt-realtime-2.1-mini` now writes the final, tidied text in one step. In tests with a synthetic voice on one PC, the typical wait after letting go went from 0.96 to 0.54 seconds, and 54 of 58 names, numbers and terms came out right, compared with 43 of 60 before. You still see live words while you talk, and YapYap uses them if the new model fails.
+- **The cost per minute changes.** By our estimate, it goes from about 1.8¢ to about 2.4¢ with **Show words while I talk** on, or to about 0.7¢ with it off.
+- With **Tidy up what I say** off, or **Double-check the full recording** set to **Always**, YapYap uses the same models as before. The hints in **Settings › Dictation** say so.
 
 ### Fixed
 
-- Each dictation now checks the app in front once and keeps that same app context across live words, full-recording uploads, retries and cleanup, instead of picking up the previous or next dictation's app when switching quickly. Turning **Match the app I'm in** off also takes effect right away for retries and cleanup.
-- Pressing Esc while YapYap was still waiting for the live words could still send the cancelled recording to OpenAI. Nothing new is sent after Esc now.
-- **Try again** now skips any kept recording you discarded before its turn, stops on Esc during the first three seconds while keeping your recordings safe, and offers **Stop waiting** once a retry has taken longer than 12 seconds. **Stop waiting** only stops what has waited 12 seconds, without interrupting a newer dictation.
-- Pressing Esc or discarding a dictation while YapYap is still checking the target text box no longer pastes those words afterwards.
-- Background live-connection pre-warming now respects exponential back-off and stops retrying after a permanent error (such as a rejected key) instead of reconnecting every second.
-- Recognises "actually, make that" and "actually, make it" as spoken self-corrections that trigger clean-up.
+- Pressing Esc while YapYap was waiting for the last live words could still send the cancelled recording to OpenAI.
+- Pressing Esc, or discarding a dictation, while YapYap was checking the text box could still paste the words.
+- **Try again** could still send a recording you had just discarded, and Esc didn't stop it. Esc now stops it during the first three seconds and keeps your recordings. If a retry takes longer than 12 seconds, you can choose **Stop waiting**, which leaves newer dictations alone.
+- When you switched apps quickly between two dictations, one could be handled as if you were in the other app. Turning **Match the app I'm in** off now also applies right away to retries and tidying up.
+- After an error such as a rejected key, YapYap tried to reconnect every second. It now waits longer after each failure, and stops if the error is permanent.
+- "Actually, make that…" and "actually, make it…" now count as correcting yourself.
 
 ## [0.3.0] — 2026-12-26
 
@@ -121,7 +126,8 @@ First public release.
 
 - A strict Content Security Policy for packaged builds.
 
-[Unreleased]: https://github.com/RexZhang4321/YapYap/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/RexZhang4321/YapYap/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/RexZhang4321/YapYap/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/RexZhang4321/YapYap/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/RexZhang4321/YapYap/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/RexZhang4321/YapYap/releases/tag/v0.1.0
